@@ -2,6 +2,8 @@
 
 > 分支：`feature/workbench-institution-b-proxy-access`（PR #116，基于 PR #115）。只提供创建排查任务和查询任务最终结果两个接口。原有机构嵌入页、其他工作台场景和 OpenCode 能力保持不变。真实内网模型/数据库/网络尚须现场验收。
 
+> 2026-12-04 更新：机构页面和创建任务接口均新增必填“网管服务名” `gatewayServiceName`。B 平台调用方须同步增加该字段；缺失、空白、超过 256 字符或包含控制字符时返回 HTTP 400。服务会自动为旧 SQLite 增加可空字段，历史任务和排查结果保留，不需要手动建表。
+
 ## 1. 适用场景与网络
 
 ```text
@@ -24,13 +26,15 @@ X-Workbench-User-Id: customer-001
 {
   "date": "2026-11-22",
   "msgSn": "000012345678",
+  "gatewayServiceName": "institution-gateway-service",
   "requestId": "B-20261122-001"
 }
 ```
 
 - `date`：严格的 YYYY-MM-DD，按 Asia/Shanghai UTC+08:00 计算全天 [00:00:00, 次日 00:00:00)。
 - `msgSn`：1–256 位字符串，保留前导 0；允许英文字母、数字、下划线、点、冒号、连字符。
-- `requestId`：1–128 位调用方幂等号。同一用户+同一请求号+相同 date/msgSn 复用旧任务，不重复执行；同号不同参数返回 409。
+- `gatewayServiceName`：必填网管服务名，1–256 字符，允许中文；自动去除首尾空格，不能为全空白或包含控制字符。作为排查条件传给绑定 Skill，管理员任务详情可查看。
+- `requestId`：1–128 位调用方幂等号。同一用户+同一请求号+相同 date/msgSn/gatewayServiceName 复用旧任务，不重复执行；同号不同参数返回 409。网管服务名比较使用去除首尾空格后的值，区分大小写。
 - `X-Workbench-User-Id`：B 后端根据已登录用户生成的稳定业务标识。**C 不认证此标识**；仍以 SHA-256 摘要执行任务归属匹配。自新增管理员接入查询功能起，新任务还将保存调用方声明的原始用户标识，供 C 本机管理员查看；旧任务只有不可逆摘要，不能恢复原始 ID。可达 C 的调用方可以伪造该标识。
 
 新任务 HTTP 202；相同幂等号重复提交 HTTP 200。响应例：
@@ -112,7 +116,7 @@ set "HARNESS_PUBLIC_ORIGIN=http://10.20.30.40:4176"
 curl -X POST 'http://10.20.30.40:4176/api/v1/integrations/institution/investigations' \
   -H 'Content-Type: application/json' \
   -H 'X-Workbench-User-Id: customer-001' \
-  -d '{"date":"2026-11-22","msgSn":"000012345678","requestId":"B-20261122-001"}'
+  -d '{"date":"2026-11-22","msgSn":"000012345678","gatewayServiceName":"institution-gateway-service","requestId":"B-20261122-001"}'
 ```
 
 得到 taskId 后：
@@ -123,6 +127,8 @@ curl 'http://10.20.30.40:4176/api/v1/integrations/institution/investigations/<ta
 ```
 
 B 请求 POST 网络超时，应使用原 `requestId` 和完全相同参数幂等重试，不要换号造成重复执行。B 自己负责客户登录、机构数据访问权限及审计。
+
+升级前已创建的任务仍可用原 taskId 查询；其网管服务名显示为“历史任务未记录”。旧请求没有保存网管服务名，不能把同一 requestId 加上新服务名当作旧请求重放（返回 409）。如果需要发起新的排查，请使用新 requestId。
 
 ## 5. 权限与风险边界
 

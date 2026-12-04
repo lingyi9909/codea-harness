@@ -131,7 +131,8 @@ export function institutionDayRange(day:string){
  * 生成发给 OpenCode 的完整任务说明（不是返回给 B 的结果）。
  * 为什么包含 JSON 和毫秒时间戳：防止模型猜测日期范围，保留 msgSn 前导零。
  */
-export function institutionPrompt(day:string,msgSn:string){
+export function institutionPrompt(day:string,msgSn:string,gatewayServiceName:string|null){
+  if(!gatewayServiceName)throw new AuthProblem(400,'INSTITUTION_GATEWAY_SERVICE_REQUIRED');
   const {from,to}=institutionDayRange(day);
   return [
     '机构报文排查：使用本场景绑定的 Skill，按以下条件查询并分析报文。',
@@ -143,8 +144,9 @@ export function institutionPrompt(day:string,msgSn:string){
     '查询日期：'+day,
     '开始时间：'+day+' 00:00:00',
     '结束时间：'+day+' 23:59:59',
+    '网管服务名：'+gatewayServiceName,
     '查询条件 JSON（含 from 不含 to，毫秒时间戳；msgSn 必须作为原始字符串处理）：',
-    JSON.stringify({day,from,to,msgSn}),
+    JSON.stringify({day,from,to,msgSn,gatewayServiceName}),
   ].join('\n');
 }
 /**
@@ -195,8 +197,8 @@ export class InstitutionIntegration {
    * API 创建任务：Repository.create() 先落库，再通知 pump() 消费。
    * 幂等重放不会重复创建 Session；调用方拿到 taskId 后即可异步轮询。
    */
-  create(userHash:string,requestId:string,day:string,msgSn:string,externalUserId:string){
-    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,externalUserId);
+  create(userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string){
+    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName,externalUserId);
     if(created.created)this.pump();
     return {data:status(created.row),created:created.created};
   }
@@ -412,7 +414,7 @@ export class InstitutionIntegration {
         try{
           await client.session.prompt({
             sessionID:session.id,
-            text:institutionPrompt(task.day,task.msg_sn),
+            text:institutionPrompt(task.day,task.msg_sn,task.gateway_service_name),
             skills:[{id:matches[0].id}],
             delivery:'queue',
           });
@@ -636,21 +638,23 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     return reply.header('Cache-Control','no-store')
       .send({data:getManager().detailAdmin(req.params.id),requestId:randomUUID()});
   });
-  // -------- B 平台的外部接口：保持原有 POST/GET 协议和返回结构 --------
-  app.post<{Body:{date:string;msgSn:string;requestId:string}}>(API_ROOT,{
-    schema:{body:{type:'object',additionalProperties:false,required:['date','msgSn','requestId'],properties:{
+  // -------- B 平台的外部接口：创建任务须同时提供网管服务名 --------
+  app.post<{Body:{date:string;msgSn:string;requestId:string;gatewayServiceName:string}}>(API_ROOT,{
+    schema:{body:{type:'object',additionalProperties:false,required:['date','msgSn','requestId','gatewayServiceName'],properties:{
       date:{type:'string',minLength:10,maxLength:10},msgSn:{type:'string',minLength:1,maxLength:256},
       requestId:{type:'string',minLength:1,maxLength:128},
+      gatewayServiceName:{type:'string',minLength:1,maxLength:256},
     }}},
   },async(req,reply)=>{
     const service=getManager();
     const user=service.ownerFor(req);
-    const {date,msgSn,requestId}=req.body;
+    const {date,msgSn,requestId,gatewayServiceName}=req.body;
     institutionDayRange(date);
     if(typeof msgSn!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(msgSn)||
-      typeof requestId!=='string'||!validId(requestId))
+      typeof requestId!=='string'||!validId(requestId)||
+      typeof gatewayServiceName!=='string'||!gatewayServiceName.trim()||/[\u0000-\u001f\u007f-\u009f]/.test(gatewayServiceName))
       throw new AuthProblem(400,'INSTITUTION_PARAMETERS_INVALID');
-    const result=service.create(user,requestId,date,msgSn,req.headers['x-workbench-user-id'] as string);
+    const result=service.create(user,requestId,date,msgSn,gatewayServiceName.trim(),req.headers['x-workbench-user-id'] as string);
     return reply.code(result.created?202:200).header('Cache-Control','no-store')
       .send({data:result.data,requestId:randomUUID()});
   });
