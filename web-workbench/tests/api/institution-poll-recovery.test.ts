@@ -63,7 +63,7 @@ async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream
     auth:new LocalAuth('unused',4176),execution,nativeConnection:connection,
   },tasks);
   try{
-    const created=service.create('user-hash','req-1','2026-11-25','000123','customer-001');
+    const created=service.create('user-hash','req-1','2026-11-25','000123','gateway-service','customer-001');
     const start=Date.now();
     let state:FinalState|undefined;
     while(Date.now()-start<9000){
@@ -167,7 +167,7 @@ test('a native completion event wakes the shared observer before slow polling fa
   },tasks);
   try{
     const start=Date.now();
-    const taskId=service.create('user-hash','request-1','2026-11-26','000123','customer-001').data.taskId;
+    const taskId=service.create('user-hash','request-1','2026-11-26','000123','gateway-service','customer-001').data.taskId;
     let state:string|undefined;
     while(Date.now()-start<3000){
       state=tasks.listAdmin(undefined,undefined,0).items.find(row=>row.taskId===taskId)?.status;

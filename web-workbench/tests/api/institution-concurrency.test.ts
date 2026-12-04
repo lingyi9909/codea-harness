@@ -78,7 +78,7 @@ test('bounded concurrency 3/5/10/15, user aggregation, restart persistence and A
     const submit=async(i:number,user:string)=>{
       const result=await app!.inject({url:rootRoute,method:'POST',remoteAddress:'10.20.10.11',
         headers:{host:'10.20.40.50:4176','x-workbench-user-id':user},
-        payload:{date:'2026-11-23',msgSn:'MSG-'+i,requestId:'request-'+i}});
+        payload:{date:'2026-11-23',gatewayServiceName:'gateway-service',msgSn:'MSG-'+i,requestId:'request-'+i}});
       assert.equal(result.statusCode,202,result.body);
       return result.json().data.taskId as string;
     };

@@ -15,7 +15,7 @@ test('standalone config: no workbench mount, independent URL, same saved institu
     embedded:new EmbeddedAuth(f.config,f.store),embeddedBindings:f.store.bindings,embeddedStorageCheck:()=>f.store.check()});
   let browser:Awaited<ReturnType<typeof chromium.launch>>|undefined;
   try{
-    await app.listen({host:'127.0.0.1',port});browser=await chromium.launch({headless:true});const page=await browser.newPage();
+    await app.listen({host:'127.0.0.1',port});browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE}:{})});const page=await browser.newPage();
     // Main conversation transport is outside this editor test; configuration,
     // login, filesystem persistence and the anonymous page use the real app.
     await page.route('**/api/v1/chat/models',route=>route.fulfill({json:{data:[]}}));
@@ -70,6 +70,7 @@ test('standalone config: no workbench mount, independent URL, same saved institu
     });assert.equal(effective,401);
     await expect(visit.getByRole('button',{name:'开始排查',exact:true})).toBeDisabled();
     await visit.getByLabel('日期',{exact:true}).fill('2026-11-19');await visit.getByLabel('msgSn',{exact:true}).fill('MSG-001');
+    await visit.getByLabel('网管服务名',{exact:true}).fill('gateway-service');
     for(const label of ['账号','密码','验证码'])await expect(visit.getByLabel(label,{exact:true})).toHaveCount(0);
     await visit.getByRole('button',{name:'开始排查',exact:true}).click();await expect(visit.getByText(/仅本会话结果：/)).toBeVisible();
     assert.equal(f.calls.length,1);assert.equal([...f.nativeSessions.values()][0].metadata.harnessScenario,'institution-message-inspection');

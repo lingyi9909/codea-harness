@@ -11,9 +11,9 @@ test('institution task/group lists paginate in SQL without duplicating records',
   const store=new InstitutionTaskStore(join(root,'tasks.sqlite'));
   try{
     for(let i=0;i<125;i++)
-      store.create('platform-b','hash-main','request-'+i,'2026-11-25','000123','customer-001');
+      store.create('platform-b','hash-main','request-'+i,'2026-11-25','000123','gateway-service','customer-001');
     for(let i=0;i<57;i++)
-      store.create('platform-b','user-hash-'+i,'group-'+i,'2026-11-25','000456',i===1?'customer-001':'customer-'+i);
+      store.create('platform-b','user-hash-'+i,'group-'+i,'2026-11-25','000456','gateway-service',i===1?'customer-001':'customer-'+i);
     const a=store.listAdmin(undefined,undefined,0,undefined,20);
     const b=store.listAdmin(undefined,undefined,20,undefined,20);
     const c=store.listAdmin(undefined,undefined,150,undefined,50);
@@ -46,7 +46,7 @@ test('diagnostic events are retained, deduplicated and paginated without leaking
   const database=join(root,'tasks.sqlite');
   const store=new InstitutionTaskStore(database);
   try{
-    const task=store.create('platform-b','person-a','request-1','2026-11-26','000123').row;
+    const task=store.create('platform-b','person-a','request-1','2026-11-26','000123','gateway-service').row;
     for(let n=0;n<65;n++)store.appendEvent(task.id,'NATIVE_TOOL_CALLED','INFO',undefined,'native-'+n);
     store.appendEvent(task.id,'NATIVE_TOOL_CALLED','INFO',undefined,'native-0');
     const first=store.eventsAdmin(task.id,0,20);
@@ -78,11 +78,11 @@ test('diagnostic storage failures cannot alter existing task submission, executi
     // Simulate an optional diagnostic-storage fault after the core task DB has opened.
     const raw=(store as unknown as {db:{exec:(sql:string)=>void}}).db;
     raw.exec('DROP TABLE institution_api_task_events');
-    const first=store.create('b','owner','request-1','2026-11-26','000123');
-    const second=store.create('b','owner','request-2','2026-11-26','000124');
+    const first=store.create('b','owner','request-1','2026-11-26','000123','gateway-service');
+    const second=store.create('b','owner','request-2','2026-11-26','000124','gateway-service');
     assert.equal(first.created,true);
     assert.equal(second.created,true);
-    assert.equal(store.create('b','owner','request-1','2026-11-26','000123').created,false,
+    assert.equal(store.create('b','owner','request-1','2026-11-26','000123','gateway-service').created,false,
       'idempotency must remain intact if the event table is unavailable');
     const claimed=store.take();
     assert.ok([first.row.id,second.row.id].includes(claimed?.id??''),
@@ -107,8 +107,8 @@ test('new failed-tool events preserve original errors across SQLite reopen and r
   const error="DBHub SQL error: SELECT * FROM institution_log WHERE trace_id='original-secret';\\nConnection refused at 10.1.2.3";
   const one=new InstitutionTaskStore(db);
   try{
-    const a=one.create('b','owner','request-1','2026-11-26','000123');
-    const b=one.create('b','owner','request-2','2026-11-26','000456');
+    const a=one.create('b','owner','request-1','2026-11-26','000123','gateway-service');
+    const b=one.create('b','owner','request-2','2026-11-26','000456','gateway-service');
     id=a.row.id;
     one.appendEvent(id,'NATIVE_TOOL_FAILED','ERROR',
       encodeSafeFailure({type:'ToolError',message:error,stack:'ToolError at dbhub.ts:42'},

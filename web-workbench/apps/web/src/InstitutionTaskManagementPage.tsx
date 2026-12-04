@@ -369,6 +369,7 @@ export function InstitutionTaskManagementPage(){
               <span>业务用户 ID</span><span>{detail.externalUserId??'历史记录仅保存摘要'}</span>
               <span>用户标识摘要</span><span>{detail.userHash}…</span>
               <span>排查日期</span><span>{detail.day}</span>
+              <span>网管服务名</span><span>{detail.gatewayServiceName??'历史任务未记录'}</span>
               <span>报文编号</span><span>{detail.msgSn??'已清理（任务结束后不保留）'}</span>
               <span>创建时间</span><span>{formatTime(detail.createdAt)}</span>
               <span>最后更新</span><span>{formatTime(detail.updatedAt)}</span>

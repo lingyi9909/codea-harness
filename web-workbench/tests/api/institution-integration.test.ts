@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {SceneConfigStore} from '../../apps/server/src/scene-config.ts';
 import {SceneAccessStore} from '../../apps/server/src/scene-access.ts';
@@ -42,13 +42,13 @@ test('persistent store deduplicates requests and never automatically retries aft
   try{
     const db=join(root,'tasks.sqlite');
     const first=new InstitutionTaskStore(db);
-    const a=first.create('b','user-hash','req-1','2026-11-22','000123','customer-001');
-    const b=first.create('b','user-hash','req-1','2026-11-22','000123');
+    const a=first.create('b','user-hash','req-1','2026-11-22','000123','gateway-service','customer-001');
+    const b=first.create('b','user-hash','req-1','2026-11-22','000123','gateway-service');
     assert.equal(a.created,true);
     assert.equal(a.row.external_user_id,'customer-001');
     assert.equal(b.created,false);
     assert.equal(b.row.id,a.row.id);
-    assert.throws(()=>first.create('b','user-hash','req-1','2026-11-22','000124'),/REQUEST_ID_PAYLOAD_CONFLICT/);
+    assert.throws(()=>first.create('b','user-hash','req-1','2026-11-22','000124','gateway-service'),/REQUEST_ID_PAYLOAD_CONFLICT/);
     assert.equal(first.take()?.id,a.row.id);
     first.close();
     const restored=new InstitutionTaskStore(db);
@@ -58,6 +58,23 @@ test('persistent store deduplicates requests and never automatically retries aft
     assert.equal(restored.usageAdmin().users[0].externalUserId,'customer-001');
     restored.close();
   }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('gateway service survives storage reopen and participates in requestId deduplication',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'institution-gateway-'));
+  const path=join(root,'tasks.sqlite');
+  let store=new InstitutionTaskStore(path);
+  try{
+    const first=store.create('b','owner','req-1','2026-11-22','000123','gateway-a','customer-001');
+    assert.equal(first.row.gateway_service_name,'gateway-a');
+    assert.equal(first.row.external_user_id,'customer-001');
+    assert.equal(store.create('b','owner','req-1','2026-11-22','000123','gateway-a','customer-001').created,false);
+    assert.throws(()=>store.create('b','owner','req-1','2026-11-22','000123','gateway-b','customer-001'),/REQUEST_ID_PAYLOAD_CONFLICT/);
+    store.close();store=new InstitutionTaskStore(path);
+    assert.equal(store.detailAdmin(first.row.id).gatewayServiceName,'gateway-a');
+    assert.equal(store.get('b','owner',first.row.id)?.status,'UNKNOWN','reopen must not rerun pending tasks');
+    assert.equal(store.create('b','owner','req-1','2026-11-22','000123','gateway-a','customer-001').row.id,first.row.id);
+  }finally{store.close();await rm(root,{recursive:true,force:true});}
 });
 
 test('upgrade of legacy institution API database preserves tasks and previous irrecoverable hashes',async()=>{
@@ -71,11 +88,19 @@ test('upgrade of legacy institution API database preserves tasks and previous ir
       "status TEXT NOT NULL,session_id TEXT,result_text TEXT,error_code TEXT,"+
       "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"+
       "UNIQUE(client_id,user_hash,request_id));");
+    const oldHash=createHash('sha256').update(JSON.stringify(['2026-11-22','000111'])).digest('hex');
+    const savedId=randomUUID(),now=Date.now();
+    legacy.prepare("INSERT INTO institution_api_tasks VALUES(?,?,?,?,?,?,?,'SUCCEEDED',NULL,?,NULL,?,?)")
+      .run(savedId,'b','legacy-hash','saved-request',oldHash,'2026-11-22','', '原有排查结论',now,now);
     legacy.close();
     const migrated=new InstitutionTaskStore(path);
-    const recorded=migrated.create('b','legacy-hash','legacy-req','2026-11-22','000111');
+    const old=migrated.get('b','legacy-hash',savedId);
+    assert.equal(old?.result_text,'原有排查结论');
+    assert.equal(old?.payload_hash,oldHash,'migration must preserve previous deduplication fingerprints');
+    assert.equal(migrated.detailAdmin(savedId).gatewayServiceName,null,'old tasks have no recoverable gateway name');
+    const recorded=migrated.create('b','legacy-hash','legacy-req','2026-11-22','000111','gateway-service');
     assert.equal(recorded.row.external_user_id,null,'old caller ID cannot be recovered');
-    const newRecord=migrated.create('b','new-hash','new-req','2026-11-23','000222','customer-002');
+    const newRecord=migrated.create('b','new-hash','new-req','2026-11-23','000222','gateway-service','customer-002');
     assert.equal(newRecord.row.external_user_id,'customer-002');
     assert.equal(migrated.usageAdmin().users.length,2);
     migrated.close();
@@ -144,15 +169,23 @@ test('B creates and reads only its own institution result; admin usage is separa
       host:'10.10.40.50:4176',
       'x-workbench-user-id':'customer-01',
     };
-    const submit=(requestId:string,msgSn:string,extra:Record<string,string>={})=>app!.inject({
+    const submit=(requestId:string,msgSn:string,extra:Record<string,string>={},gatewayServiceName='  网管-gateway-01  ')=>app!.inject({
       method:'POST',url:prefix,remoteAddress:'10.10.20.30',
       headers:{...headers,...extra},
-      payload:{date:'2026-11-22',msgSn,requestId},
+      payload:{date:'2026-11-22',msgSn,requestId,gatewayServiceName},
     });
     // The API accepts direct requests regardless of originating client IP.
     // Source access must be controlled by network infrastructure, not this app.
     assert.equal(Object.hasOwn(headers,'authorization'),false);
     assert.equal(process.env.HARNESS_INSTITUTION_API_ALLOWED_IPS,undefined);
+    const missing=await app.inject({method:'POST',url:prefix,headers,
+      payload:{date:'2026-11-22',msgSn:'0000123',requestId:'missing-gateway'}});
+    assert.equal(missing.statusCode,400,missing.body);
+    for(const invalid of ['', '   ', 'x'.repeat(257), 'gateway\nother', 'gateway\u0085other']){
+      const rejected=await submit('invalid-gateway','0000123',{},invalid);
+      assert.equal(rejected.statusCode,400,rejected.body);
+    }
+    assert.equal(sessions.size,0,'invalid gateway names must not create native sessions');
     const created=await submit('r1','0000123');
     assert.equal(created.statusCode,202,created.body);
     const taskId=created.json().data.taskId as string;
@@ -165,6 +198,11 @@ test('B creates and reads only its own institution result; admin usage is separa
     const replay=await submit('r1','0000123');
     assert.equal(replay.statusCode,200,replay.body);
     assert.equal(replay.json().data.taskId,taskId);
+    const normalizedReplay=await submit('r1','0000123',{},'网管-gateway-01');
+    assert.equal(normalizedReplay.statusCode,200,normalizedReplay.body);
+    assert.equal(normalizedReplay.json().data.taskId,taskId);
+    const gatewayConflict=await submit('r1','0000123',{},'gateway-02');
+    assert.equal(gatewayConflict.statusCode,409,gatewayConflict.body);
     const conflict=await submit('r1','0000124');
     assert.equal(conflict.statusCode,409,conflict.body);
     const anotherUser=await app.inject({url:prefix+'/'+taskId,remoteAddress:'10.10.20.30',
@@ -184,6 +222,8 @@ test('B creates and reads only its own institution result; admin usage is separa
     assert.equal(calls.count,1,'idempotent replay must not rerun native prompt');
     assert.deepEqual((calls.prompt as {skills:unknown}).skills,[{id:'institution-skill'}]);
     assert.match(String(calls.prompt?.text),/0000123/);
+    const query=JSON.parse(String(calls.prompt?.text).split('\n').find(line=>line.startsWith('{'))!);
+    assert.equal(query.gatewayServiceName,'网管-gateway-01');
     assert.equal(JSON.stringify(final).includes('native-'),false);
     assert.deepEqual(calls.created?.permissions,singleServicePermissions);
     assert.equal((calls.created?.metadata as Record<string,string>).harnessScenario,'institution-message-inspection');
@@ -272,6 +312,7 @@ test('B creates and reads only its own institution result; admin usage is separa
     assert.equal(detail.statusCode,200,detail.body);
     assert.equal(detail.json().data.result.summary,'报文 0000123 的最终排查结论');
     assert.equal(detail.json().data.externalUserId,'customer-01');
+    assert.equal(detail.json().data.gatewayServiceName,'网管-gateway-01');
     assert.equal(JSON.stringify(detail.json()).includes('native-'),false);
     const invalidFilter=await app.inject({url:'/api/v1/institution-tasks?status=ANYTHING',
       remoteAddress:'127.0.0.1',headers:adminHeaders});

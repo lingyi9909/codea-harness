@@ -27,10 +27,22 @@ test('anonymous institution: Kimi default, direct bound Skill without adapter, t
     await mkdir('screenshots',{recursive:true});await pages[0].screenshot({path:'screenshots/anonymous-institution-fresh.png'});
     await Promise.all(frames.map(async(frame,i)=>{
       await frame.getByLabel('日期',{exact:true}).fill('2026-11-19');await frame.getByLabel('msgSn',{exact:true}).fill('000'+i);
+      const start=frame.getByRole('button',{name:'开始排查',exact:true});
+      await expect(start).toBeDisabled();
+      const gateway=frame.getByLabel('网管服务名',{exact:true});
+      await expect(gateway).toHaveAttribute('required','');
+      await gateway.fill('   ');await expect(start).toBeDisabled();
+      await gateway.fill('gateway\u0085service');await expect(start).toBeDisabled();
+      await gateway.fill('  gateway-service-'+i+'  ');
       await expect(frame.getByRole('button',{name:'开始排查',exact:true})).toBeEnabled();
       await frame.getByRole('button',{name:'开始排查',exact:true}).click();await expect(frame.getByText(/仅本会话结果：/)).toBeVisible({timeout:20000});
     }));
     assert.equal(f.calls.length,3);assert.equal(f.prompts.length,3);
+    for(const input of f.prompts){
+      const conditions=JSON.parse(input.text.split('\n').find((line:string)=>line.startsWith('{'))!);
+      assert.equal(conditions.gatewayServiceName,'gateway-service-'+Number(conditions.msgSn));
+      assert.ok(input.text.includes('网管服务名：'+conditions.gatewayServiceName));
+    }
     const sessionFor=(index:number)=>{
       const expected='000'+index;
       const input=f.prompts.find(prompt=>{
@@ -147,16 +159,26 @@ test('anonymous institution: Kimi default, direct bound Skill without adapter, t
       data:{sessionID:secondSession}});
     await expect(frames[1].getByText('OpenCode 已确认本轮执行结束。')).toBeVisible({timeout:10000});
     await expect(frames[0].getByText('OpenCode 已确认本轮执行结束。')).toHaveCount(0);
-    // A completed investigation can adjust date/msgSn using the same native session.
+    // Cancel restores all applied conditions; an empty gateway cannot start a new run.
     const thirdSession=sessionFor(2);
     await frames[2].getByRole('button',{name:'调整排查条件'}).click();
     const drawer=frames[2].getByRole('dialog',{name:'调整排查条件'});
+    await expect(drawer.getByLabel('调整网管服务名')).toHaveValue('gateway-service-2');
+    await drawer.getByLabel('调整网管服务名').fill('discarded-service');
+    await drawer.getByRole('button',{name:'取消调整',exact:true}).click();
+    assert.equal(f.calls.length,4,'cancelling must not submit a new investigation');
+    await frames[2].getByRole('button',{name:'调整排查条件'}).click();
+    await expect(drawer.getByLabel('调整网管服务名')).toHaveValue('gateway-service-2');
     await drawer.getByLabel('调整日期').fill('2026-11-18');
     await drawer.getByLabel('调整 msgSn').fill('000099');
+    await drawer.getByLabel('调整网管服务名').fill('   ');
+    await expect(drawer.getByRole('button',{name:'应用并重新排查'})).toBeDisabled();
+    await drawer.getByLabel('调整网管服务名').fill('  网管-service-new  ');
     await drawer.getByRole('button',{name:'应用并重新排查'}).click();
     await expect.poll(()=>f.calls.length).toBe(5);
     assert.equal(f.calls.at(-1),thirdSession);
     assert.equal(JSON.parse(f.prompts.at(-1).text.split('\n').find((line:string)=>line.startsWith('{'))!).msgSn,'000099');
+    assert.equal(JSON.parse(f.prompts.at(-1).text.split('\n').find((line:string)=>line.startsWith('{'))!).gatewayServiceName,'网管-service-new');
     await expect(drawer).toHaveCount(0);
     for(const page of pages){const frame=page.frames().find(v=>v.url().startsWith(origin))!;assert.deepEqual(await frame.evaluate(()=>({local:Object.keys(localStorage),session:Object.keys(sessionStorage)})),{local:[],session:[]});}
     const captured=await Promise.all(requests);assert.ok(captured.every(r=>r.cookie===''));assert.ok(captured.every(r=>!r.url.includes('token=')&&!r.url.includes('ticket=')));assert.equal(captured.filter(r=>r.url.endsWith('/institution-query')).length,0);

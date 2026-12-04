@@ -8,6 +8,7 @@ on:
       - feature/workbench-analytics-lan-permissions-component-lab
       - feature/workbench-institution-b-proxy-access
       - feature/workbench-task-diagnostics-p0-20261126
+      - feature/institution-gateway-service-name-20261204
     paths:
       - 'web-workbench/**'
       - '.github/workflows/workbench-offline-windows.yml'
