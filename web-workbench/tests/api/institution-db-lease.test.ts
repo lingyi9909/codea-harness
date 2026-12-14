@@ -12,7 +12,7 @@ test('second workbench instance cannot reset another live institution task in sh
   await Promise.all([mkdir(a),mkdir(b)]);
   const first=new InstitutionTaskStore(path,a);
   try{
-    const record=first.create('platform-b','hash','request-1','2026-11-25','MSG-001','customer-001');
+    const record=first.create('platform-b','hash','request-1','2026-11-25','MSG-001','gateway-service','customer-001');
     assert.equal(first.take()?.id,record.row.id);
     assert.equal(first.get('platform-b','hash',record.row.id)?.status,'RUNNING');
 

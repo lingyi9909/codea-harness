@@ -45,13 +45,17 @@ const taskFailureReason:Record<string,string>={
   INSTITUTION_PERMISSION_REQUIRED:'任务执行期间需要人工权限授权，已停止等待',
   INSTITUTION_EMPTY_RESULT:'原生会话执行完毕，但没有返回有效结论',
   INSTITUTION_SKILL_NOT_CONFIGURED:'机构排查 Skill 尚未配置',
-  INSTITUTION_SKILL_NOT_FOUND:'配置的机构排查 Skill 不存在',
+  INSTITUTION_SKILL_NOT_FOUND:'多次查询后，OpenCode 仍未发现配置的机构排查 Skill；请查看任务诊断记录',
+  INSTITUTION_SKILL_AMBIGUOUS:'OpenCode 返回多个同名机构排查 Skill；请检查重复安装',
+  INSTITUTION_SKILL_CATALOG_UNAVAILABLE:'OpenCode 返回的 Skill 列表无效或工作目录不匹配',
   INSTITUTION_MODEL_NOT_CONFIGURED:'没有可用的配置模型',
 };
 const diagnosticLabels:Record<string,string>={
   TASK_CREATED:'任务已提交',TASK_RUNNING:'领取执行任务',
   NATIVE_CONNECTING:'连接 OpenCode',NATIVE_CONNECTED:'OpenCode 已连接',
   SKILL_READY:'Skill 加载完成',MODEL_READY:'模型已选定',NATIVE_SESSION_CREATED:'执行会话已创建',
+  SKILL_LOOKUP_RESULT:'Skill 列表匹配结果',SKILL_LOOKUP_RETRY:'重新查询 Skill 列表',
+  SKILL_LOOKUP_RECOVERED:'Skill 列表查询已恢复',SKILL_LOOKUP_UNAVAILABLE:'Skill 列表无效',
   PROMPT_ACCEPTED:'模型请求已受理',NATIVE_EXECUTION_STARTED:'原生执行开始',
   NATIVE_EXECUTION_SUCCEEDED:'原生执行完成',NATIVE_EXECUTION_FAILED:'原生执行失败',
   NATIVE_EXECUTION_INTERRUPTED:'原生执行被中断',
@@ -369,6 +373,7 @@ export function InstitutionTaskManagementPage(){
               <span>业务用户 ID</span><span>{detail.externalUserId??'历史记录仅保存摘要'}</span>
               <span>用户标识摘要</span><span>{detail.userHash}…</span>
               <span>排查日期</span><span>{detail.day}</span>
+              <span>网管服务名</span><span>{detail.gatewayServiceName??'历史任务未记录'}</span>
               <span>报文编号</span><span>{detail.msgSn??'已清理（任务结束后不保留）'}</span>
               <span>创建时间</span><span>{formatTime(detail.createdAt)}</span>
               <span>最后更新</span><span>{formatTime(detail.updatedAt)}</span>

@@ -29,7 +29,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {AuthProblem,type LocalAuth} from './auth.ts';
 
 import {type ExecutionRegistry} from './execution-registry.ts';
-import {type SceneConfigStore} from './scene-config.ts';
+import {type Binding,type SceneConfigStore} from './scene-config.ts';
 import {type SceneAccessStore,applyToolPolicy} from './scene-access.ts';
 import type {chatConnection} from './modules/chat/connection.ts';
 import {InstitutionTaskStore,validConcurrency} from './institution-task-store.ts';
@@ -45,6 +45,9 @@ const TIMEOUT_MS=10*60*1000;
 const MAX_CONSECUTIVE_POLL_ERRORS=5;
 const FALLBACK_POLL_MS=6500;
 const NO_EVENT_POLL_MS=1200;
+// Only catalog reads are retried. A missing entry can be temporary while native
+// Skill sources refresh; never retry session.create() or session.prompt().
+const SKILL_LOOKUP_RETRY_MS=[300,900] as const;
 // Event names are fixed; tool arguments, output, reasoning and SQL are NEVER persisted.
 const DIAGNOSTIC_NATIVE_EVENTS:Record<string,{label:string;level:'INFO'|'WARN'|'ERROR';wake:boolean}>={
   'session.execution.started':{label:'NATIVE_EXECUTION_STARTED',level:'INFO',wake:false},
@@ -131,7 +134,8 @@ export function institutionDayRange(day:string){
  * 生成发给 OpenCode 的完整任务说明（不是返回给 B 的结果）。
  * 为什么包含 JSON 和毫秒时间戳：防止模型猜测日期范围，保留 msgSn 前导零。
  */
-export function institutionPrompt(day:string,msgSn:string){
+export function institutionPrompt(day:string,msgSn:string,gatewayServiceName:string|null){
+  if(!gatewayServiceName)throw new AuthProblem(400,'INSTITUTION_GATEWAY_SERVICE_REQUIRED');
   const {from,to}=institutionDayRange(day);
   return [
     '机构报文排查：使用本场景绑定的 Skill，按以下条件查询并分析报文。',
@@ -143,8 +147,9 @@ export function institutionPrompt(day:string,msgSn:string){
     '查询日期：'+day,
     '开始时间：'+day+' 00:00:00',
     '结束时间：'+day+' 23:59:59',
+    '网管服务名：'+gatewayServiceName,
     '查询条件 JSON（含 from 不含 to，毫秒时间戳；msgSn 必须作为原始字符串处理）：',
-    JSON.stringify({day,from,to,msgSn}),
+    JSON.stringify({day,from,to,msgSn,gatewayServiceName}),
   ].join('\n');
 }
 /**
@@ -195,8 +200,8 @@ export class InstitutionIntegration {
    * API 创建任务：Repository.create() 先落库，再通知 pump() 消费。
    * 幂等重放不会重复创建 Session；调用方拿到 taskId 后即可异步轮询。
    */
-  create(userHash:string,requestId:string,day:string,msgSn:string,externalUserId:string){
-    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,externalUserId);
+  create(userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string){
+    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName,externalUserId);
     if(created.created)this.pump();
     return {data:status(created.row),created:created.created};
   }
@@ -321,6 +326,46 @@ export class InstitutionIntegration {
       this.active.add(job);
     }
   }
+  private async resolveSkill(taskId:string,client:Awaited<ReturnType<ReturnType<typeof chatConnection>>>,binding:Binding){
+    // Freeze the validated scene binding for all attempts of this task. Do not
+    // reuse another task's Skill ID or fall back to a different workspace.
+    const context={skill:binding.executor.name,directoryFingerprint:DIGEST(binding.directory).slice(0,16)};
+    for(let attempt=1;;attempt++){
+      this.stop.signal.throwIfAborted();
+      let retryReason:string;
+      try{
+        const catalog=await client.skill.list({location:{directory:binding.directory}});
+        this.stop.signal.throwIfAborted();
+        if(catalog?.location?.directory!==binding.directory||!Array.isArray(catalog.data)){
+          this.note(taskId,'SKILL_LOOKUP_UNAVAILABLE','ERROR',JSON.stringify({...context,attempt}));
+          throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+        }
+        const matches=catalog.data.filter(skill=>skill?.name===binding.executor.name);
+        this.note(taskId,'SKILL_LOOKUP_RESULT','INFO',JSON.stringify({
+          ...context,attempt,totalSkills:catalog.data.length,nameMatches:matches.length,
+        }));
+        // Multiple same-name Skills must not be reported as missing or selected
+        // by catalog order: the intended implementation cannot be determined.
+        if(matches.length>1)throw new AuthProblem(409,'INSTITUTION_SKILL_AMBIGUOUS');
+        if(matches.length===1){
+          if(typeof matches[0].id!=='string'||!matches[0].id.trim())
+            throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+          if(attempt>1)this.note(taskId,'SKILL_LOOKUP_RECOVERED','INFO',JSON.stringify({...context,attempt}));
+          return {id:matches[0].id};
+        }
+        retryReason='INSTITUTION_SKILL_NOT_FOUND';
+      }catch(error){
+        // Bad catalog shapes/locations, ambiguity and definite HTTP 4xx do not
+        // improve with retries. Only native transport/service failures qualify.
+        if(error instanceof AuthProblem&&error.code==='INSTITUTION_SKILL_CATALOG_UNAVAILABLE')throw error;
+        if(!transientInstitutionPollError(error)||attempt>SKILL_LOOKUP_RETRY_MS.length)throw error;
+        retryReason=error instanceof AuthProblem?error.code:'NATIVE_TRANSPORT_UNAVAILABLE';
+      }
+      if(attempt>SKILL_LOOKUP_RETRY_MS.length)throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_FOUND');
+      this.note(taskId,'SKILL_LOOKUP_RETRY','WARN',JSON.stringify({...context,attempt,reason:retryReason}));
+      await delay(SKILL_LOOKUP_RETRY_MS[attempt-1],undefined,{signal:this.stop.signal});
+    }
+  }
   /**
    * 单任务全生命周期：选 Skill/模型 -> 创建 Session -> 投递 Prompt ->
    * 等待模型执行 -> 读取最终消息 -> SQLite 落库。
@@ -352,12 +397,7 @@ export class InstitutionIntegration {
         if(binding.executor.type!=='skill'){
           throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_CONFIGURED');
         }
-        const catalog=await client.skill.list({location:{directory:binding.directory}});
-        if(catalog.location?.directory!==binding.directory||!Array.isArray(catalog.data)){
-          throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
-        }
-        const matches=catalog.data.filter(skill=>skill.name===binding.executor.name&&Boolean(skill.id));
-        if(matches.length!==1)throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_FOUND');
+        const skill=await this.resolveSkill(task.id,client,binding);
         this.note(task.id,'SKILL_READY');
 
         // 2. 在可用模型中选择 Kimi（也允许管理员通过环境变量指定）。
@@ -412,8 +452,8 @@ export class InstitutionIntegration {
         try{
           await client.session.prompt({
             sessionID:session.id,
-            text:institutionPrompt(task.day,task.msg_sn),
-            skills:[{id:matches[0].id}],
+            text:institutionPrompt(task.day,task.msg_sn,task.gateway_service_name),
+            skills:[skill],
             delivery:'queue',
           });
         }catch(error){
@@ -636,21 +676,23 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     return reply.header('Cache-Control','no-store')
       .send({data:getManager().detailAdmin(req.params.id),requestId:randomUUID()});
   });
-  // -------- B 平台的外部接口：保持原有 POST/GET 协议和返回结构 --------
-  app.post<{Body:{date:string;msgSn:string;requestId:string}}>(API_ROOT,{
-    schema:{body:{type:'object',additionalProperties:false,required:['date','msgSn','requestId'],properties:{
+  // -------- B 平台的外部接口：创建任务须同时提供网管服务名 --------
+  app.post<{Body:{date:string;msgSn:string;requestId:string;gatewayServiceName:string}}>(API_ROOT,{
+    schema:{body:{type:'object',additionalProperties:false,required:['date','msgSn','requestId','gatewayServiceName'],properties:{
       date:{type:'string',minLength:10,maxLength:10},msgSn:{type:'string',minLength:1,maxLength:256},
       requestId:{type:'string',minLength:1,maxLength:128},
+      gatewayServiceName:{type:'string',minLength:1,maxLength:256},
     }}},
   },async(req,reply)=>{
     const service=getManager();
     const user=service.ownerFor(req);
-    const {date,msgSn,requestId}=req.body;
+    const {date,msgSn,requestId,gatewayServiceName}=req.body;
     institutionDayRange(date);
     if(typeof msgSn!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(msgSn)||
-      typeof requestId!=='string'||!validId(requestId))
+      typeof requestId!=='string'||!validId(requestId)||
+      typeof gatewayServiceName!=='string'||!gatewayServiceName.trim()||/[\u0000-\u001f\u007f-\u009f]/.test(gatewayServiceName))
       throw new AuthProblem(400,'INSTITUTION_PARAMETERS_INVALID');
-    const result=service.create(user,requestId,date,msgSn,req.headers['x-workbench-user-id'] as string);
+    const result=service.create(user,requestId,date,msgSn,gatewayServiceName.trim(),req.headers['x-workbench-user-id'] as string);
     return reply.code(result.created?202:200).header('Cache-Control','no-store')
       .send({data:result.data,requestId:randomUUID()});
   });

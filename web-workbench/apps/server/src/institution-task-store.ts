@@ -34,7 +34,7 @@ export type TaskStatus='QUEUED'|'RUNNING'|'SUCCEEDED'|'FAILED'|'UNKNOWN';
 /** 数据库实体：snake_case 字段与 institution_api_tasks 的列名一一对应。 */
 export type TaskRow={
   id:string;client_id:string;user_hash:string;request_id:string;payload_hash:string;
-  day:string;msg_sn:string;external_user_id:string|null;status:TaskStatus;session_id:string|null;
+  day:string;msg_sn:string;gateway_service_name:string|null;external_user_id:string|null;status:TaskStatus;session_id:string|null;
   result_text:string|null;error_code:string|null;created_at:number;updated_at:number;
 };
 
@@ -82,6 +82,7 @@ export class InstitutionTaskStore {
       "CREATE TABLE IF NOT EXISTS institution_api_tasks ("+
       "id TEXT PRIMARY KEY,client_id TEXT NOT NULL,user_hash TEXT NOT NULL,"+
       "request_id TEXT NOT NULL,payload_hash TEXT NOT NULL,day TEXT NOT NULL,msg_sn TEXT NOT NULL,"+
+      "gateway_service_name TEXT,"+
       "status TEXT NOT NULL,session_id TEXT,result_text TEXT,error_code TEXT,external_user_id TEXT,"+
       "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,"+
       "UNIQUE(client_id,user_hash,request_id));"+
@@ -101,6 +102,9 @@ export class InstitutionTaskStore {
     const columns=this.db.prepare("PRAGMA table_info(institution_api_tasks)").all() as Array<{name:string}>;
     if(!columns.some(c=>c.name==='external_user_id'))
       this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN external_user_id TEXT");
+    // 历史任务没有网管服务名，保留 NULL；不能猜测或重写已有请求摘要和排查结果。
+    if(!columns.some(c=>c.name==='gateway_service_name'))
+      this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN gateway_service_name TEXT");
     // Logging is non-critical: a broken diagnostics table must never prevent
     // the pre-existing UNKNOWN reconciliation or leave a task executable twice.
     try{
@@ -165,18 +169,18 @@ export class InstitutionTaskStore {
    *
    * 唯一键 client_id + user_hash + request_id：
    *  - 同一个业务用户重复提交相同请求 -> 返回原任务，不重复跑模型
-   *  - requestId 相同但日期/msgSn 不同 -> 返回 409，避免请求号被错误复用
+   *  - requestId 相同但日期/msgSn/网管服务名不同 -> 返回 409，避免请求号被错误复用
    */
-  create(clientId:string,userHash:string,requestId:string,day:string,msgSn:string,externalUserId?:string){
-    const payloadHash=DIGEST(JSON.stringify([day,msgSn]));
+  create(clientId:string,userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId?:string){
+    const payloadHash=DIGEST(JSON.stringify([day,msgSn,gatewayServiceName]));
     const id=randomUUID(),now=Date.now();
     this.prune();
     // INSERT OR IGNORE + 唯一约束：避免两个调用方提交相同请求号产生重复任务。
     const change=this.db.prepare(
       "INSERT OR IGNORE INTO institution_api_tasks "+
-      "(id,client_id,user_hash,request_id,payload_hash,day,msg_sn,external_user_id,status,created_at,updated_at) "+
-      "VALUES (?,?,?,?,?,?,?,?,'QUEUED',?,?)"
-    ).run(id,clientId,userHash,requestId,payloadHash,day,msgSn,externalUserId??null,now,now);
+      "(id,client_id,user_hash,request_id,payload_hash,day,msg_sn,gateway_service_name,external_user_id,status,created_at,updated_at) "+
+      "VALUES (?,?,?,?,?,?,?,?,?,'QUEUED',?,?)"
+    ).run(id,clientId,userHash,requestId,payloadHash,day,msgSn,gatewayServiceName,externalUserId??null,now,now);
     const row=this.db.prepare('SELECT * FROM institution_api_tasks WHERE client_id=? AND user_hash=? AND request_id=?')
       .get(clientId,userHash,requestId) as TaskRow|undefined;
     if(!row)throw new Error('INSTITUTION_API_TASK_NOT_SAVED');
@@ -254,15 +258,15 @@ export class InstitutionTaskStore {
     const where=clauses.length?' WHERE '+clauses.join(' AND '):'';
     const total=(this.db.prepare('SELECT COUNT(*) AS n FROM institution_api_tasks'+where)
       .get(...params) as {n:number}).n;
-    const rows=this.db.prepare('SELECT id,client_id,user_hash,external_user_id,request_id,day,msg_sn,status,error_code,'+
+    const rows=this.db.prepare('SELECT id,client_id,user_hash,external_user_id,request_id,day,msg_sn,gateway_service_name,status,error_code,'+
       'created_at,updated_at,(result_text IS NOT NULL) AS has_result FROM institution_api_tasks'+
       where+' ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?')
       .all(...params,limit,offset) as Array<Pick<TaskRow,
-      'id'|'client_id'|'user_hash'|'external_user_id'|'request_id'|'day'|'msg_sn'|'status'|'error_code'|'created_at'|'updated_at'>&{has_result:number}>;
+      'id'|'client_id'|'user_hash'|'external_user_id'|'request_id'|'day'|'msg_sn'|'gateway_service_name'|'status'|'error_code'|'created_at'|'updated_at'>&{has_result:number}>;
     return {total,limit,offset,items:rows.map(row=>({
       taskId:row.id,clientId:row.client_id,userHash:row.user_hash.slice(0,12),
       externalUserId:row.external_user_id,
-      requestId:row.request_id,day:row.day,msgSn:row.msg_sn||null,status:row.status,
+      requestId:row.request_id,day:row.day,msgSn:row.msg_sn||null,gatewayServiceName:row.gateway_service_name,status:row.status,
       errorCode:row.error_code,hasResult:row.has_result===1,
       createdAt:new Date(row.created_at).toISOString(),updatedAt:new Date(row.updated_at).toISOString(),
     }))};
@@ -275,7 +279,7 @@ export class InstitutionTaskStore {
     return {
       taskId:row.id,clientId:row.client_id,userHash:row.user_hash.slice(0,12),
       externalUserId:row.external_user_id,
-      requestId:row.request_id,day:row.day,msgSn:row.msg_sn||null,status:row.status,
+      requestId:row.request_id,day:row.day,msgSn:row.msg_sn||null,gatewayServiceName:row.gateway_service_name,status:row.status,
       errorCode:row.error_code,
       createdAt:new Date(row.created_at).toISOString(),updatedAt:new Date(row.updated_at).toISOString(),
       result:row.status==='SUCCEEDED'&&row.result_text?{summary:row.result_text}:null,

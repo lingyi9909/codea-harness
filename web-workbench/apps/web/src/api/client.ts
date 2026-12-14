@@ -22,7 +22,7 @@ export type Schema<K extends keyof components['schemas']> = components['schemas'
 export type InstitutionTaskStatus='QUEUED'|'RUNNING'|'SUCCEEDED'|'FAILED'|'UNKNOWN';
 export type InstitutionAdminTask={
   taskId:string;clientId:string;userHash:string;externalUserId:string|null;requestId:string;
-  day:string;msgSn:string|null;status:InstitutionTaskStatus;errorCode:string|null;
+  day:string;msgSn:string|null;gatewayServiceName:string|null;status:InstitutionTaskStatus;errorCode:string|null;
   hasResult?:boolean;createdAt:string;updatedAt:string;
 };
 // 交叉类型 A & B：在列表 DTO 的基础上增加 detail 独有字段，类似 Java DTO 继承/组合。

@@ -2,6 +2,8 @@
 
 > 分支：`feature/workbench-institution-b-proxy-access`（PR #116，基于 PR #115）。只提供创建排查任务和查询任务最终结果两个接口。原有机构嵌入页、其他工作台场景和 OpenCode 能力保持不变。真实内网模型/数据库/网络尚须现场验收。
 
+> 2026-12-04 更新：机构页面和创建任务接口均新增必填“网管服务名” `gatewayServiceName`。B 平台调用方须同步增加该字段；缺失、空白、超过 256 字符或包含控制字符时返回 HTTP 400。服务会自动为旧 SQLite 增加可空字段，历史任务和排查结果保留，不需要手动建表。
+
 ## 1. 适用场景与网络
 
 ```text
@@ -24,13 +26,15 @@ X-Workbench-User-Id: customer-001
 {
   "date": "2026-11-22",
   "msgSn": "000012345678",
+  "gatewayServiceName": "institution-gateway-service",
   "requestId": "B-20261122-001"
 }
 ```
 
 - `date`：严格的 YYYY-MM-DD，按 Asia/Shanghai UTC+08:00 计算全天 [00:00:00, 次日 00:00:00)。
 - `msgSn`：1–256 位字符串，保留前导 0；允许英文字母、数字、下划线、点、冒号、连字符。
-- `requestId`：1–128 位调用方幂等号。同一用户+同一请求号+相同 date/msgSn 复用旧任务，不重复执行；同号不同参数返回 409。
+- `gatewayServiceName`：必填网管服务名，1–256 字符，允许中文；自动去除首尾空格，不能为全空白或包含控制字符。作为排查条件传给绑定 Skill，管理员任务详情可查看。
+- `requestId`：1–128 位调用方幂等号。同一用户+同一请求号+相同 date/msgSn/gatewayServiceName 复用旧任务，不重复执行；同号不同参数返回 409。网管服务名比较使用去除首尾空格后的值，区分大小写。
 - `X-Workbench-User-Id`：B 后端根据已登录用户生成的稳定业务标识。**C 不认证此标识**；仍以 SHA-256 摘要执行任务归属匹配。自新增管理员接入查询功能起，新任务还将保存调用方声明的原始用户标识，供 C 本机管理员查看；旧任务只有不可逆摘要，不能恢复原始 ID。可达 C 的调用方可以伪造该标识。
 
 新任务 HTTP 202；相同幂等号重复提交 HTTP 200。响应例：
@@ -112,7 +116,7 @@ set "HARNESS_PUBLIC_ORIGIN=http://10.20.30.40:4176"
 curl -X POST 'http://10.20.30.40:4176/api/v1/integrations/institution/investigations' \
   -H 'Content-Type: application/json' \
   -H 'X-Workbench-User-Id: customer-001' \
-  -d '{"date":"2026-11-22","msgSn":"000012345678","requestId":"B-20261122-001"}'
+  -d '{"date":"2026-11-22","msgSn":"000012345678","gatewayServiceName":"institution-gateway-service","requestId":"B-20261122-001"}'
 ```
 
 得到 taskId 后：
@@ -123,6 +127,8 @@ curl 'http://10.20.30.40:4176/api/v1/integrations/institution/investigations/<ta
 ```
 
 B 请求 POST 网络超时，应使用原 `requestId` 和完全相同参数幂等重试，不要换号造成重复执行。B 自己负责客户登录、机构数据访问权限及审计。
+
+升级前已创建的任务仍可用原 taskId 查询；其网管服务名显示为“历史任务未记录”。旧请求没有保存网管服务名，不能把同一 requestId 加上新服务名当作旧请求重放（返回 409）。如果需要发起新的排查，请使用新 requestId。
 
 ## 5. 权限与风险边界
 
@@ -227,3 +233,17 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 - **历史日志**：此前已存储的「工具调用失败」事件未保存错误对象，升级后不能补出原先不存在的具体原因；请用新包复现问题并抓取新的诊断记录。
 
 **内网验收案例**：MCP 连接超时/拒绝、权限拒绝、SQL 字段或表不存在、工具不存在以及无可识别错误类型；检查错误码/建议是否准确、原始错误堆栈/SQL 是否在本机管理员详情中可见、不同任务是否隔离、B 对外 API/普通 LAN 是否被禁止读取、原业务执行结果不受影响。
+
+## 12. 机构 API 的 Skill 发现与失败区分
+
+每个任务使用配置中的机构场景目录和 Skill 名称查询 OpenCode 的当前列表。首次成功即执行；未找到名称或遇到临时网络错误、原生 HTTP 502/503/504 时，最多再查询两次，间隔 300ms、900ms。原生 HTTP 4xx、列表结构无效或目录不匹配直接失败。同名冲突不会任选一个执行。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `INSTITUTION_SKILL_NOT_FOUND` | 三次列表查询仍未发现配置的名称，不能单凭此错误断言磁盘上的 Skill 不存在 |
+| `INSTITUTION_SKILL_AMBIGUOUS` | 当前目录的列表返回多个同名 Skill，需要检查重复安装或来源冲突 |
+| `INSTITUTION_SKILL_CATALOG_UNAVAILABLE` | 列表格式无效、返回目录与配置目录不匹配，或匹配项没有可用 ID |
+
+管理员任务诊断新增 `SKILL_LOOKUP_RESULT`、`SKILL_LOOKUP_RETRY`、`SKILL_LOOKUP_RECOVERED`、`SKILL_LOOKUP_UNAVAILABLE`。匹配结果仅记录配置 Skill 名称、工作目录 SHA-256 指纹前 16 位、尝试序号、列表总数和同名数量；不保存真实目录、Skill 内容或完整列表。对比成功与失败任务的指纹和数量，可区分运行目录变化、列表暂时缺失和同名冲突。
+
+重查发生在创建 Session、投递 Prompt 之前，不使用跨任务缓存 ID，也不自动重跑已失败的任务。持续 HTTP/网络错误保留原失败分类；停止服务会取消尚未开始的重查。此调整只覆盖机构 B API；普通对话与页面入口的执行逻辑沿用原实现。现场偶发问题的具体触发原因仍需结合新版任务诊断确认。
