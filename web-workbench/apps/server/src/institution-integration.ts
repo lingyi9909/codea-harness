@@ -29,7 +29,7 @@ import type {FastifyInstance,FastifyRequest} from 'fastify';
 import {AuthProblem,type LocalAuth} from './auth.ts';
 
 import {type ExecutionRegistry} from './execution-registry.ts';
-import {type SceneConfigStore} from './scene-config.ts';
+import {type Binding,type SceneConfigStore} from './scene-config.ts';
 import {type SceneAccessStore,applyToolPolicy} from './scene-access.ts';
 import type {chatConnection} from './modules/chat/connection.ts';
 import {InstitutionTaskStore,validConcurrency} from './institution-task-store.ts';
@@ -45,6 +45,9 @@ const TIMEOUT_MS=10*60*1000;
 const MAX_CONSECUTIVE_POLL_ERRORS=5;
 const FALLBACK_POLL_MS=6500;
 const NO_EVENT_POLL_MS=1200;
+// Only catalog reads are retried. A missing entry can be temporary while native
+// Skill sources refresh; never retry session.create() or session.prompt().
+const SKILL_LOOKUP_RETRY_MS=[300,900] as const;
 // Event names are fixed; tool arguments, output, reasoning and SQL are NEVER persisted.
 const DIAGNOSTIC_NATIVE_EVENTS:Record<string,{label:string;level:'INFO'|'WARN'|'ERROR';wake:boolean}>={
   'session.execution.started':{label:'NATIVE_EXECUTION_STARTED',level:'INFO',wake:false},
@@ -323,6 +326,46 @@ export class InstitutionIntegration {
       this.active.add(job);
     }
   }
+  private async resolveSkill(taskId:string,client:Awaited<ReturnType<ReturnType<typeof chatConnection>>>,binding:Binding){
+    // Freeze the validated scene binding for all attempts of this task. Do not
+    // reuse another task's Skill ID or fall back to a different workspace.
+    const context={skill:binding.executor.name,directoryFingerprint:DIGEST(binding.directory).slice(0,16)};
+    for(let attempt=1;;attempt++){
+      this.stop.signal.throwIfAborted();
+      let retryReason:string;
+      try{
+        const catalog=await client.skill.list({location:{directory:binding.directory}});
+        this.stop.signal.throwIfAborted();
+        if(catalog?.location?.directory!==binding.directory||!Array.isArray(catalog.data)){
+          this.note(taskId,'SKILL_LOOKUP_UNAVAILABLE','ERROR',JSON.stringify({...context,attempt}));
+          throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+        }
+        const matches=catalog.data.filter(skill=>skill?.name===binding.executor.name);
+        this.note(taskId,'SKILL_LOOKUP_RESULT','INFO',JSON.stringify({
+          ...context,attempt,totalSkills:catalog.data.length,nameMatches:matches.length,
+        }));
+        // Multiple same-name Skills must not be reported as missing or selected
+        // by catalog order: the intended implementation cannot be determined.
+        if(matches.length>1)throw new AuthProblem(409,'INSTITUTION_SKILL_AMBIGUOUS');
+        if(matches.length===1){
+          if(typeof matches[0].id!=='string'||!matches[0].id.trim())
+            throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+          if(attempt>1)this.note(taskId,'SKILL_LOOKUP_RECOVERED','INFO',JSON.stringify({...context,attempt}));
+          return {id:matches[0].id};
+        }
+        retryReason='INSTITUTION_SKILL_NOT_FOUND';
+      }catch(error){
+        // Bad catalog shapes/locations, ambiguity and definite HTTP 4xx do not
+        // improve with retries. Only native transport/service failures qualify.
+        if(error instanceof AuthProblem&&error.code==='INSTITUTION_SKILL_CATALOG_UNAVAILABLE')throw error;
+        if(!transientInstitutionPollError(error)||attempt>SKILL_LOOKUP_RETRY_MS.length)throw error;
+        retryReason=error instanceof AuthProblem?error.code:'NATIVE_TRANSPORT_UNAVAILABLE';
+      }
+      if(attempt>SKILL_LOOKUP_RETRY_MS.length)throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_FOUND');
+      this.note(taskId,'SKILL_LOOKUP_RETRY','WARN',JSON.stringify({...context,attempt,reason:retryReason}));
+      await delay(SKILL_LOOKUP_RETRY_MS[attempt-1],undefined,{signal:this.stop.signal});
+    }
+  }
   /**
    * 单任务全生命周期：选 Skill/模型 -> 创建 Session -> 投递 Prompt ->
    * 等待模型执行 -> 读取最终消息 -> SQLite 落库。
@@ -354,12 +397,7 @@ export class InstitutionIntegration {
         if(binding.executor.type!=='skill'){
           throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_CONFIGURED');
         }
-        const catalog=await client.skill.list({location:{directory:binding.directory}});
-        if(catalog.location?.directory!==binding.directory||!Array.isArray(catalog.data)){
-          throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
-        }
-        const matches=catalog.data.filter(skill=>skill.name===binding.executor.name&&Boolean(skill.id));
-        if(matches.length!==1)throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_FOUND');
+        const skill=await this.resolveSkill(task.id,client,binding);
         this.note(task.id,'SKILL_READY');
 
         // 2. 在可用模型中选择 Kimi（也允许管理员通过环境变量指定）。
@@ -415,7 +453,7 @@ export class InstitutionIntegration {
           await client.session.prompt({
             sessionID:session.id,
             text:institutionPrompt(task.day,task.msg_sn,task.gateway_service_name),
-            skills:[{id:matches[0].id}],
+            skills:[skill],
             delivery:'queue',
           });
         }catch(error){
