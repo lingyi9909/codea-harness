@@ -167,6 +167,9 @@ it('LAN investigation pages can read scene runtime without gaining localhost con
   assert.equal(data.canEdit,false);
   assert.equal(data.configPath,'');
   assert.equal(data.accessPath,'');
+  // AG06: 页面预检返回实际生效绑定及来源，与机构 B 执行使用同一继承规则。
+  assert.ok(data.effectiveBindings['institution-message']);
+  assert.ok(['configured','inherited-from-message','default'].includes(data.effectiveBindings['institution-message'].source));
   const admin=await app.inject({method:'GET',url:'/api/v1/scene-config',headers});
   assert.equal(admin.statusCode,403);
   assert.equal(admin.json().error.code,'CONFIG_LOCAL_ONLY');

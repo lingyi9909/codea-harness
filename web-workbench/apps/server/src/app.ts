@@ -22,7 +22,8 @@ import {MysqlChatBindings} from '../../../packages/storage/src/chat-bindings.ts'
 import { MultiUserAuth } from './multi-user-auth.ts';
 import { parseProfile, profileKey, WorkspaceProfile } from './local-profile.ts';
 import { registerChat, resolveLocalWorkspace } from './modules/chat/routes.ts';
-import { SceneConfigStore, SCENE_CONFIG_PATH, SCENE_ACCESS_PATH } from './scene-config.ts';
+import { SceneConfigStore, SCENE_CONFIG_PATH, SCENE_ACCESS_PATH, SCENE_KEYS } from './scene-config.ts';
+import { effectiveSceneBinding } from './institution/skill-discovery.ts';
 import Fastify from 'fastify';
 import serveStatic from '@fastify/static';
 import { existsSync } from 'node:fs';
@@ -48,6 +49,18 @@ const result=<T>(data:T)=>({data,requestId:randomUUID()});
 const localRequest=(req:{ip:string;headers:{host?:string}})=>
   ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.ip)&&
   /^(127\.0\.0\.1|localhost|\[::1\]):\d+$/.test(req.headers.host??'');
+
+/** 返回各场景实际生效的绑定和来源（含机构场景继承 message Skill 的规则），供页面预检与后端执行一致对齐。 */
+const sceneEffectiveBindings=(store:SceneConfigStore)=>{
+  const items:Record<string,{directory:string;executor:unknown;source:string}>={};
+  for(const key of SCENE_KEYS){
+    try{
+      const effective=effectiveSceneBinding(store,key);
+      items[key]={...effective.binding,source:effective.source};
+    }catch{/* 未配置的场景不返回预检绑定。 */}
+  }
+  return items;
+};
 
 /** 阅读提示：Spring Boot 的应用装配入口：挂载各 Controller、会话校验与静态页面。这里决定哪些路由供本机管理、哪些可在 LAN 使用。 */
 export async function createApp(opts:{nativeConnection?:ReturnType<typeof chatConnection>;localOnly?:boolean;workspace?:string;autoOpenCode?:boolean;pool?:Pool;auth:LocalAuth|MultiUserAuth;execution?:ExecutionRegistry;mockBusiness?:boolean;embedded?:EmbeddedAuth;institutionAdapter?:InstitutionQueryAdapter;resetEmbedSlot?:(owner:string)=>Promise<void>;embeddedBindings?:ChatBindingStore;embeddedStorageCheck?:()=>void;native?:Omit<SchedulerConfig,'pool'|'signal'>;pageVisits?:PageVisitStore}){
@@ -221,7 +234,8 @@ export async function createApp(opts:{nativeConnection?:ReturnType<typeof chatCo
   if(sceneConfig){
     app.get('/api/v1/scene-runtime',async req=>{
       await opts.auth.session(req);
-      return result({workspace,configPath:'',accessPath:'',...sceneConfig.read(),canEdit:false,username:null});
+      return result({workspace,configPath:'',accessPath:'',...sceneConfig.read(),canEdit:false,username:null,
+        effectiveBindings:sceneEffectiveBindings(sceneConfig)});
     });
   }
   if(sceneConfig){
@@ -234,7 +248,7 @@ export async function createApp(opts:{nativeConnection?:ReturnType<typeof chatCo
       return reply.header('Cache-Control','no-store').send(result({
         workspace,configPath:join(workspace!,SCENE_CONFIG_PATH),accessPath:join(workspace!,SCENE_ACCESS_PATH),
         ...sceneConfig.read(),canEdit:!multi&&sceneConfig.canEdit(username??undefined),
-        username,
+        username,effectiveBindings:sceneEffectiveBindings(sceneConfig),
       }));
     });
     app.put<{Body:{config:unknown;revision:string}}>('/api/v1/scene-config',{

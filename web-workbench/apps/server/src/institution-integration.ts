@@ -42,6 +42,7 @@ import {
   httpStatusForInstitutionCode,
   institutionDigest,
   institutionIntegrationConfig,
+  transientInstitutionPollError,
   type InstitutionIntegrationConfig,
 } from './institution/constants.ts';
 import {
@@ -53,6 +54,7 @@ import {
   type SnapshotFacts,
 } from './institution/execution-state.ts';
 import type {SnapshotMessage} from './institution/result-evidence.ts';
+import {effectiveSceneBinding, resolveSceneSkill} from './institution/skill-discovery.ts';
 
 // 兼容旧代码的 import 路径，避免本轮阅读性重构影响现有测试或调用方。
 export {InstitutionTaskStore,INSTITUTION_CONCURRENCY_OPTIONS} from './institution-task-store.ts';
@@ -69,22 +71,8 @@ const NO_EVENT_POLL_MS = INSTITUTION_LIMITS.NO_EVENT_POLL_MS;
 const SKILL_LOOKUP_RETRY_MS = INSTITUTION_LIMITS.SKILL_LOOKUP_RETRY_MS;
 const DIGEST = institutionDigest;
 
-/** 只重试只读原生状态调用；绝不重试 session.prompt()，以免重复执行业务查询。 */
-export function transientInstitutionPollError(error: unknown): boolean {
-  if (error instanceof AuthProblem) {
-    // SDK 会把原生 HTTP 4xx 包装成 AuthProblem(502)。它们是确定的请求/认证错误，
-    // 不是可以重试的临时网络传输故障。
-    if (/^OPENCODE_HTTP_4\d\d$/.test(error.code)) {
-      return false;
-    }
-    return [502, 503, 504].includes(error.status);
-  }
-  if (error instanceof Error) {
-    return error.name === 'AbortError' || error.name === 'TimeoutError' ||
-      /fetch failed|network|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up/i.test(error.message);
-  }
-  return false;
-}
+/** 兼容原有导出路径；实现已统一迁移至 institution/constants.ts。 */
+export {transientInstitutionPollError} from './institution/constants.ts';
 
 /** 构造函数依赖（TypeScript 的依赖注入方式）：统一从 createApp() 传入。 */
 export type InstitutionIntegrationDeps = {
@@ -356,45 +344,20 @@ export class InstitutionIntegration {
       this.active.add(job);
     }
   }
-  private async resolveSkill(taskId:string,client:Awaited<ReturnType<ReturnType<typeof chatConnection>>>,binding:Binding){
-    // Freeze the validated scene binding for all attempts of this task. Do not
-    // reuse another task's Skill ID or fall back to a different workspace.
-    const context={skill:binding.executor.name,directoryFingerprint:DIGEST(binding.directory).slice(0,16)};
-    for(let attempt=1;;attempt++){
-      this.stop.signal.throwIfAborted();
-      let retryReason:string;
-      try{
-        const catalog=await client.skill.list({location:{directory:binding.directory}});
-        this.stop.signal.throwIfAborted();
-        if(catalog?.location?.directory!==binding.directory||!Array.isArray(catalog.data)){
-          this.note(taskId,'SKILL_LOOKUP_UNAVAILABLE','ERROR',JSON.stringify({...context,attempt}));
-          throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
-        }
-        const matches=catalog.data.filter(skill=>skill?.name===binding.executor.name);
-        this.note(taskId,'SKILL_LOOKUP_RESULT','INFO',JSON.stringify({
-          ...context,attempt,totalSkills:catalog.data.length,nameMatches:matches.length,
-        }));
-        // Multiple same-name Skills must not be reported as missing or selected
-        // by catalog order: the intended implementation cannot be determined.
-        if(matches.length>1)throw new AuthProblem(409,'INSTITUTION_SKILL_AMBIGUOUS');
-        if(matches.length===1){
-          if(typeof matches[0].id!=='string'||!matches[0].id.trim())
-            throw new AuthProblem(502,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
-          if(attempt>1)this.note(taskId,'SKILL_LOOKUP_RECOVERED','INFO',JSON.stringify({...context,attempt}));
-          return {id:matches[0].id};
-        }
-        retryReason='INSTITUTION_SKILL_NOT_FOUND';
-      }catch(error){
-        // Bad catalog shapes/locations, ambiguity and definite HTTP 4xx do not
-        // improve with retries. Only native transport/service failures qualify.
-        if(error instanceof AuthProblem&&error.code==='INSTITUTION_SKILL_CATALOG_UNAVAILABLE')throw error;
-        if(!transientInstitutionPollError(error)||attempt>SKILL_LOOKUP_RETRY_MS.length)throw error;
-        retryReason=error instanceof AuthProblem?error.code:'NATIVE_TRANSPORT_UNAVAILABLE';
-      }
-      if(attempt>SKILL_LOOKUP_RETRY_MS.length)throw new AuthProblem(409,'INSTITUTION_SKILL_NOT_FOUND');
-      this.note(taskId,'SKILL_LOOKUP_RETRY','WARN',JSON.stringify({...context,attempt,reason:retryReason}));
-      await delay(SKILL_LOOKUP_RETRY_MS[attempt-1],undefined,{signal:this.stop.signal});
-    }
+  /** 统一 Skill 发现：复用公共解析器，保留 B 平台原有错误码与诊断事件。 */
+  private async resolveSkill(
+    taskId: string,
+    client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
+    binding: Binding,
+    source: string,
+  ) {
+    const resolved = await resolveSceneSkill(client, binding.directory, binding.executor.name, {
+      profile: 'institution',
+      source: source === 'inherited-from-message' ? 'inherited-from-message' : 'configured',
+      signal: this.stop.signal,
+      note: (eventType, level, detail) => this.note(taskId, eventType, level, detail),
+    });
+    return {id: resolved.id};
   }
   /**
    * 投递 Prompt 前读取当前 Session 的消息基线。
@@ -528,11 +491,15 @@ export class InstitutionIntegration {
         this.note(task.id, 'NATIVE_CONNECTED');
 
         // 1. 从工作台配置确定 Skill/工作目录，拒绝使用调用者自定义的执行目标。
-        const binding = await this.deps.sceneConfig.binding('institution-message');
+        // 与页面预检共用 effectiveSceneBinding()，保证 builtin/chat 继承规则一致。
+        const effective = effectiveSceneBinding(this.deps.sceneConfig, 'institution-message');
+        const binding = effective.binding;
         if (binding.executor.type !== 'skill') {
           throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SKILL_NOT_CONFIGURED);
         }
-        const skill = await this.resolveSkill(task.id, client, binding);
+        this.note(task.id, DIAGNOSTIC_EVENT.SKILL_BINDING_RESOLVED, 'INFO',
+          JSON.stringify({skill: binding.executor.name, source: effective.source}));
+        const skill = await this.resolveSkill(task.id, client, binding, effective.source);
         this.note(task.id, 'SKILL_READY');
 
         // 2. 在可用模型中选择 Kimi（也允许管理员通过环境变量指定）。

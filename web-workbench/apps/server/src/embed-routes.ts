@@ -17,6 +17,7 @@ import {AuthProblem} from './auth.ts';
 import {EmbeddedAuth} from './embed-auth.ts';
 import type {ExecutionRegistry} from './execution-registry.ts';
 import type {SceneConfigStore} from './scene-config.ts';
+import {effectiveSceneBinding} from './institution/skill-discovery.ts';
 import {SceneAccessStore} from './scene-access.ts';
 import {registerChat} from './modules/chat/routes.ts';
 import {MysqlChatBindings} from '../../../packages/storage/src/chat-bindings.ts';
@@ -116,7 +117,9 @@ export async function registerEmbedded(app:FastifyInstance,opts:{auth:EmbeddedAu
     if(!auth.origin(req))throw new AuthProblem(403,'ORIGIN_INVALID');
     const parentOrigin=req.query.parentOrigin;
     if(!auth.config.clients.some(c=>c.parentOrigin===parentOrigin))throw new AuthProblem(403,'EMBED_PARENT_FORBIDDEN');
-    return reply.header('Cache-Control','no-store').send(wrap({parentOrigin,version:1}));
+    const institution=effectiveSceneBinding(sceneConfig,'institution-message');
+    return reply.header('Cache-Control','no-store').send(wrap({parentOrigin,version:1,
+      effectiveBinding:{...institution.binding,source:institution.source}}));
   });
   app.post('/api/v1/embed/tickets',async(req,reply)=>reply.header('Cache-Control','no-store').send(wrap(await auth.issue(req,req.body,async(id,subject)=>{
     // Operator-provisioned owner mapping; never trust a browser-supplied owner ID.
@@ -169,7 +172,10 @@ export async function registerEmbedded(app:FastifyInstance,opts:{auth:EmbeddedAu
       const grant=await auth.grant(req);
       return execution.run(grant.ownerId,async()=>{
         const institution=grant.accessMode==='ANONYMOUS',value=await binding(institution);
-        return wrap({workspace:value.directory,configPath:'',accessPath:'',username:null,canEdit:false,revision:'embedded',config:{version:1,scenes:{[institution?'institution-message':'message']:value}}});
+        const effective=effectiveSceneBinding(sceneConfig,institution?'institution-message':'message');
+        return wrap({workspace:value.directory,configPath:'',accessPath:'',username:null,canEdit:false,revision:'embedded',
+          source:effective.source,
+          config:{version:1,scenes:{[institution?'institution-message':'message']:value}}});
       });
     });
     await registerChat(embedded,auth,{sessionMetadata:req=>auth.metadata(req),blockSensitiveForms:true,prefix:'/api/v1/embed/chat',workspace,sceneConfig,sceneAccess:opts.sceneAccess,execution,multiUser:true,bindings:opts.bindings??new MysqlChatBindings(pool!),onSessionCreated:(req,id)=>auth.bind(req,id,execution.serviceIdentity())});

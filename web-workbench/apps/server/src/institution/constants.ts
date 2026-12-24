@@ -99,6 +99,7 @@ export const DIAGNOSTIC_EVENT = {
   SKILL_LOOKUP_RETRY: 'SKILL_LOOKUP_RETRY',
   SKILL_LOOKUP_RECOVERED: 'SKILL_LOOKUP_RECOVERED',
   SKILL_LOOKUP_UNAVAILABLE: 'SKILL_LOOKUP_UNAVAILABLE',
+  SKILL_BINDING_RESOLVED: 'SKILL_BINDING_RESOLVED',
   RECOVERY_READY: 'RECOVERY_READY',
   RECOVERY_DISPATCHED: 'RECOVERY_DISPATCHED',
   RECOVERY_ABORTED: 'RECOVERY_ABORTED',
@@ -197,4 +198,21 @@ export function httpStatusForInstitutionCode(code: string): number {
 /** 构造统一的业务异常，避免各模块自行拼接状态码。 */
 export function institutionProblem(code: string, status = httpStatusForInstitutionCode(code)): AuthProblem {
   return new AuthProblem(status, code);
+}
+
+/** 只重试只读原生状态/目录调用；绝不重试 session.create() 或 session.prompt()。 */
+export function transientInstitutionPollError(error: unknown): boolean {
+  if (error instanceof AuthProblem) {
+    // SDK 会把原生 HTTP 4xx 包装成 AuthProblem(502)。它们是确定的请求/认证错误，
+    // 不是可以重试的临时网络传输故障。
+    if (/^OPENCODE_HTTP_4\d\d$/.test(error.code)) {
+      return false;
+    }
+    return [502, 503, 504].includes(error.status);
+  }
+  if (error instanceof Error) {
+    return error.name === 'AbortError' || error.name === 'TimeoutError' ||
+      /fetch failed|network|ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up/i.test(error.message);
+  }
+  return false;
 }

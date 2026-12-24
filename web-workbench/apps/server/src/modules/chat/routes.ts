@@ -24,8 +24,9 @@ import {activeFormFields,matchesFormCondition,formDefaults,type ChatForm,type Ch
 import type { FastifyInstance,FastifyRequest } from 'fastify';
 import type { ChatMessage,ChatStatus,ChatModel,ChatFragment,ChatHistoryPage,ChatScenario } from '../../../../../packages/contracts/src/chat.ts';
 import { AuthProblem,type RequestAuth } from '../../auth.ts';
-import { SceneConfigStore,type SceneKey,type Binding } from '../../scene-config.ts';
+import { SceneConfigStore,SCENE_KEYS,type SceneKey,type Binding } from '../../scene-config.ts';
 import {SceneAccessStore,accessForChat,applyToolPolicy} from '../../scene-access.ts';
+import {effectiveSceneBinding,resolveSceneSkill} from '../../institution/skill-discovery.ts';
 
 const wrap=<T>(data:T)=>({data,requestId:randomUUID()});
 const within=(root:string,target:string)=>{
@@ -275,11 +276,9 @@ export async function registerChat(app:FastifyInstance,auth:RequestAuth,options:
     if(binding.executor.type==='command'&&binding.executor.name==='models')return {kind:'direct'};
     const native=await client();
     if(binding.executor.type==='skill'){
-      const catalog=await native.skill.list({location:{directory:dir}}).catch(()=>{throw new AuthProblem(502,'SCENE_EXECUTOR_CATALOG_UNAVAILABLE');});
-      if(catalog.location?.directory!==dir||!Array.isArray(catalog.data))throw new AuthProblem(502,'SCENE_EXECUTOR_CATALOG_UNAVAILABLE');
-      const candidates=catalog.data.filter(item=>item.name===binding.executor.name);
-      if(candidates.length!==1||!candidates[0].id)throw new AuthProblem(409,'SCENE_EXECUTOR_NOT_FOUND');
-      return {kind:'skill',skills:[{id:candidates[0].id}]};
+      // 与机构 API 共用 Skill 发现、有限重查与错误分类逻辑（AG06）。
+      const resolved=await resolveSceneSkill(native,dir,binding.executor.name,{profile:'scene'});
+      return {kind:'skill',skills:[{id:resolved.id}]};
     }
     if(binding.executor.type==='command'){
       const catalog=await native.command.list({location:{directory:dir}}).catch(()=>{throw new AuthProblem(502,'SCENE_EXECUTOR_CATALOG_UNAVAILABLE');});
@@ -298,17 +297,21 @@ export async function registerChat(app:FastifyInstance,auth:RequestAuth,options:
   }
   async function logQuerySkill(dir:string){
     const native=await client();
-    const catalog=await native.skill.list({location:{directory:dir}}).catch(()=>{
-      throw new AuthProblem(502,'LOG_QUERY_CATALOG_UNAVAILABLE');
-    });
-    if(!Array.isArray(catalog?.data)||typeof catalog.location?.directory!=='string'||
-      relative(dir,catalog.location.directory)!=='')throw new AuthProblem(502,'LOG_QUERY_CATALOG_UNAVAILABLE');
-    const matches=catalog.data.filter(skill=>skill.name==='log-query');
-    if(!matches.length)throw new AuthProblem(409,'LOG_QUERY_SKILL_MISSING');
-    if(matches.length>1)throw new AuthProblem(409,'LOG_QUERY_SKILL_AMBIGUOUS');
-    if(!matches[0].id)throw new AuthProblem(502,'LOG_QUERY_CATALOG_UNAVAILABLE');
-    return {id:matches[0].id};
+    // 公管排查沿用统一的 log-query Skill 发现与错误分类（AG06）。
+    const resolved=await resolveSceneSkill(native,dir,'log-query',{profile:'log-query'});
+    return {id:resolved.id};
   }
+  /** 返回实际生效的场景绑定及来源，供页面预检与配置展示，确保与执行入口一致。 */
+  const effectiveBindings=()=>{
+    const result:Record<string,{directory:string;executor:Binding['executor'];source:string}>={};
+    for(const key of SCENE_KEYS){
+      try{
+        const effective=effectiveSceneBinding(sceneConfig!,key);
+        result[key]={...effective.binding,source:effective.source};
+      }catch{/* 未配置的场景不写入预检结果。 */}
+    }
+    return result;
+  };
   type ProjectInput={Body:{directory?:string}};
   if(!workspace)app.post<ProjectInput>(apiPrefix+'/project',{schema:body({directory:property(4096)})},async req=>{
     await auth.mutation(req);return wrap({directory:await project(req.body.directory)});
