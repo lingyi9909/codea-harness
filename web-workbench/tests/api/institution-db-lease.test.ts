@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -6,7 +7,7 @@ import {join} from 'node:path';
 import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store.ts';
 
 test('second workbench instance cannot reset another live institution task in shared SQLite',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-db-lease-'));
+  const root=await realTempDir('institution-db-lease-');
   const a=join(root,'project-a'),b=join(root,'project-b'),path=join(root,'shared.sqlite');
   const {mkdir}=await import('node:fs/promises');
   await Promise.all([mkdir(a),mkdir(b)]);
@@ -35,7 +36,7 @@ test('second workbench instance cannot reset another live institution task in sh
 });
 
 test('dead owner PID lease can be reclaimed without manual database deletion',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-crash-lease-'));
+  const root=await realTempDir('institution-crash-lease-');
   const path=join(root,'tasks.sqlite');
   const workspace=join(root,'project');
   const {mkdir}=await import('node:fs/promises');await mkdir(workspace);

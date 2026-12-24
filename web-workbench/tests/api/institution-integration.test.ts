@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import {DatabaseSync} from 'node:sqlite';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
@@ -38,7 +39,7 @@ test('institution API needs no application secret or IP allowlist, and validates
 });
 
 test('persistent store deduplicates requests and never automatically retries after restart',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-store-'));
+  const root=await realTempDir('institution-store-');
   try{
     const db=join(root,'tasks.sqlite');
     const first=new InstitutionTaskStore(db);
@@ -61,7 +62,7 @@ test('persistent store deduplicates requests and never automatically retries aft
 });
 
 test('gateway service survives storage reopen and participates in requestId deduplication',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-gateway-'));
+  const root=await realTempDir('institution-gateway-');
   const path=join(root,'tasks.sqlite');
   let store=new InstitutionTaskStore(path);
   try{
@@ -78,7 +79,7 @@ test('gateway service survives storage reopen and participates in requestId dedu
 });
 
 test('upgrade of legacy institution API database preserves tasks and previous irrecoverable hashes',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-legacy-'));
+  const root=await realTempDir('institution-legacy-');
   try{
     const path=join(root,'old.sqlite');
     const legacy=new DatabaseSync(path);
@@ -108,7 +109,7 @@ test('upgrade of legacy institution API database preserves tasks and previous ir
 });
 
 test('B creates and reads only its own institution result; admin usage is separate from public API',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-b2b-'));
+  const root=await realTempDir('institution-b2b-');
   const db=join(tmpdir(),'institution-api-'+randomUUID()+'.sqlite');
   const envKeys=[
     'HARNESS_INSTITUTION_API_ALLOWED_IPS','HARNESS_INSTITUTION_API_CLIENT_ID',

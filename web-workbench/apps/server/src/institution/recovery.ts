@@ -19,9 +19,11 @@ import {
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
   INSTITUTION_LIMITS,
+  NATIVE_EVENT_CAPABILITY,
   institutionDigest,
 } from './constants.ts';
 import {TASK_DELIVERY_STAGE} from '../institution-task-store.ts';
+import {RECOVERY_PHASE, type RecoveryPhase} from './startup.ts';
 import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
 import {interruptAndVerifyStop} from './native-stop.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
@@ -40,6 +42,8 @@ export function computeRecoveryFingerprint(input: {
   /** 模型提供方 ID；与模型 ID 一起覆盖模型切换导致的结果差异（R4）。 */
   modelProviderID: string;
   modelId: string;
+  /** 实际投递使用的 Skill ID；缺省空串以兼容旧库历史指纹。 */
+  skillId?: string;
   permissions: unknown;
   allowInstitutionShell: boolean;
 }): string {
@@ -51,6 +55,7 @@ export function computeRecoveryFingerprint(input: {
     input.executorName,
     input.modelProviderID,
     input.modelId,
+    input.skillId ?? '',
     input.permissions ?? null,
     input.allowInstitutionShell,
   ]));
@@ -62,8 +67,8 @@ export type RecoveryContext = {
   nativeConnection: () => Promise<NativeClient>;
   note: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
   stopSignal: AbortSignal;
-  /** 停止无法确认时保留安全并发占位，交由下次启动继续对账（R3/R5）。 */
-  onUnconfirmedStop?: (taskId: string) => void;
+  /** 停止无法确认时保留安全并发占位，交由运行期低频复核或下次启动继续对账（R3/R5）。 */
+  onUnconfirmedStop?: (taskId: string, sessionID: string, reason: string) => void;
 };
 
 /** 启动恢复结果摘要，便于运维与健康检查展示。 */
@@ -73,6 +78,9 @@ export type RecoverySummary = {
   failedExpired: number;
   failedDrift: number;
   unknownUnverifiable: number;
+  /** R5：恢复扫描与原生 Session 对账分阶段状态，逐步更新。 */
+  phase: RecoveryPhase;
+  scanCompleted: boolean;
   completion: Promise<void>;
 };
 
@@ -86,6 +94,8 @@ export type RecoverInstitutionTasksInput = RecoveryContext & {
   onDispatchDone: (taskId: string) => void;
   /** 测试可等待后台只读对账全部结束；生产启动默认不阻塞 HTTP 服务。 */
   awaitDispatched?: boolean;
+  /** R5：对账全部完成后的回调，供健康检查更新阶段。 */
+  onReconciliationComplete?: () => void;
 };
 
 /**
@@ -116,13 +126,14 @@ async function readOptionalForms(
  * 对可能已投递的任务执行原 Session 只读对账。
  * 禁止在此方法内调用 session.prompt() 或 session.create()。
  */
-export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryContext): Promise<void> {
+export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryContext): Promise<boolean> {
   const sessionID = row.session_id;
   if (!sessionID) {
     context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
     context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'MISSING_SESSION_ID');
-    return;
+    return true;
   }
+  let unconfirmed = false;
   await context.execution.run(row.id, async () => {
     const client = await context.nativeConnection();
     const native = await client.session.get({sessionID}).catch(() => undefined);
@@ -168,9 +179,24 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         forms: formResult.forms,
         formCheckUnavailable: formResult.unavailable,
         // 恢复对账只读取快照，不订阅原生事件；保留旧版快照等价终态判定能力。
-        nativeEventsSupported: false,
+        eventCapability: NATIVE_EVENT_CAPABILITY.UNAVAILABLE,
       });
       if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
+        // R3：正常执行与恢复对账复用同一套停止确认逻辑。
+        // 需要中断时（active 且存在权限/表单请求），必须调用 interrupt() 并确认已停止，
+        // 否则保留 RUNNING/并发占位，不得直接写 FAILED 后释放资源。
+        if (assessment.interruptRequired) {
+          const stopped = await interruptAndVerifyStop(client, sessionID);
+          if (!stopped) {
+            unconfirmed = true;
+            context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
+              assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
+            context.onUnconfirmedStop?.(row.id, sessionID,
+              assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
+            return;
+          }
+          context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_STOP_CONFIRMED);
+        }
         context.tasks.finish(row.id, 'FAILED', null, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
         return;
       }
@@ -198,16 +224,21 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
       if (stopped) {
         context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
       } else {
+        unconfirmed = true;
         context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
           INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
-        context.onUnconfirmedStop?.(row.id);
+        context.onUnconfirmedStop?.(row.id, sessionID, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
       }
     }
   }).catch(() => {
+    if (unconfirmed) {
+      return;
+    }
     // 对账失败不得断言任务未执行，也不得改变为 FAILED。
     context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
     context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'RECONCILIATION_UNAVAILABLE');
   });
+  return !unconfirmed;
 }
 
 /**
@@ -234,6 +265,8 @@ export async function recoverInstitutionTasks(
     failedExpired: 0,
     failedDrift: 0,
     unknownUnverifiable: 0,
+    phase: RECOVERY_PHASE.PENDING,
+    scanCompleted: false,
     completion: Promise.resolve(),
   };
 
@@ -291,6 +324,10 @@ export async function recoverInstitutionTasks(
   }
 
   summary.dispatchedScheduled = dispatched.length;
+  summary.scanCompleted = true;
+  summary.phase = dispatched.length && !input.stopSignal.aborted
+    ? RECOVERY_PHASE.RECONCILING_SESSIONS
+    : RECOVERY_PHASE.COMPLETE;
   const recoveryContext: RecoveryContext = {
     tasks,
     execution: input.execution,
@@ -303,6 +340,9 @@ export async function recoverInstitutionTasks(
     maxConcurrency: Math.max(1, maxConcurrency),
     onDispatchStart: input.onDispatchStart,
     onDispatchDone: input.onDispatchDone,
+  }).then(() => {
+    summary.phase = RECOVERY_PHASE.COMPLETE;
+    input.onReconciliationComplete?.();
   });
   if (input.awaitDispatched) {
     await summary.completion;

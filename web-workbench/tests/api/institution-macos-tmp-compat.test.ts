@@ -11,6 +11,7 @@
  * 3. 完整任务创建、Skill 发现、Prompt 投递与成功结论链路可用。
  */
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,realpath,rm,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -30,7 +31,7 @@ import type {chatConnection} from '../../apps/server/src/modules/chat/connection
 const skillName = 'institution-log-query';
 
 test('macOS /var -> /private/var 风格的临时目录别名不影响机构任务全链路', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'institution-macos-path-'));
+  const root = await realTempDir('institution-macos-path-');
   const aliasDir = join(root, 'var-alias');
   const canonicalProject = join(root, 'real-project');
   const aliasProject = join(aliasDir, 'project');
@@ -105,6 +106,7 @@ test('macOS /var -> /private/var 风格的临时目录别名不影响机构任�
       executorName: skillName,
       modelProviderID: 'private',
       modelId: 'kimi',
+      skillId: 'skill-id',
       permissions: applyToolPolicy(execution.permissions(), sceneAccess.policy('institution-message')),
       allowInstitutionShell: execution.institutionShellEnabled(),
     });

@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -6,7 +7,7 @@ import {join} from 'node:path';
 import {createEmbeddedRuntime} from '../../apps/server/src/embedded-start.ts';
 
 test('isolated embedded runtime uses private native executors and preserves per-visitor grants',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'workbench-embed-isolated-'));
+  const root=await realTempDir('workbench-embed-isolated-');
   const workspace=join(root,'workspace'),privateA=join(root,'private-a'),privateB=join(root,'private-b');
   await Promise.all([workspace,privateA,privateB].map(p=>mkdir(p,{recursive:true})));
   const owners=['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222'];

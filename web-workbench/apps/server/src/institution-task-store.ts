@@ -389,6 +389,12 @@ export class InstitutionTaskStore {
       .get(id, clientId, userHash) as TaskRow | undefined;
   }
 
+  /** 按任务 ID 读取完整行，供运行期间停止未确认任务的安全复核使用。 */
+  byId(id: string): TaskRow | undefined {
+    return this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=?')
+      .get(id) as TaskRow | undefined;
+  }
+
   /** 读取管理员设置的最大并发数。数据库值只允许 3/5/10/15。 */
   concurrency(): InstitutionConcurrency {
     const row = this.db.prepare("SELECT value FROM institution_api_settings WHERE key='max_concurrency'")

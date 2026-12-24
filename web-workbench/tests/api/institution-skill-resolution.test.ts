@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -23,7 +24,7 @@ const skill=(directory:string,id='current-skill'):Skill=>({
 
 // Exercise the real queue/config/SQLite lifecycle; only the external native service is replaced.
 async function execute(readCatalog:ReadCatalog,count=1){
-  const root=await mkdtemp(join(tmpdir(),'institution-skill-'));
+  const root=await realTempDir('institution-skill-');
   const workspace=join(root,'project');await mkdir(workspace);
   const sceneConfig=new SceneConfigStore(workspace);await sceneConfig.initialize();
   const current=sceneConfig.read();

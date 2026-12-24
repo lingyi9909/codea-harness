@@ -10,6 +10,7 @@
  * 6. R8：服务令牌场景强制 HTTPS 传输，仅信任受控 TLS 终止代理的转发头。
  */
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -43,7 +44,7 @@ type Fixture = {
 };
 
 async function createFixture(): Promise<Fixture> {
-  const root = await mkdtemp(join(tmpdir(), 'institution-access-'));
+  const root = await realTempDir('institution-access-');
   const db = join(root, 'tasks.sqlite');
   const workspace = join(root, 'project');
   await mkdir(workspace);

@@ -106,7 +106,7 @@ export function registerInstitutionPublicRoutes(
       /[\u0000-\u001f\u007f-\u009f]/.test(gatewayServiceName)) {
       throw new AuthProblem(400, 'INSTITUTION_PARAMETERS_INVALID');
     }
-    const result = service.create(
+    const result = await service.createWithConfig(
       user, requestId, date, msgSn, gatewayServiceName.trim(),
       req.headers['x-workbench-user-id'] as string,
     );

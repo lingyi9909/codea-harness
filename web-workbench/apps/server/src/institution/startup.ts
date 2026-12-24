@@ -37,11 +37,21 @@ export type StartupCheck = {
   detail?: string;
 };
 
+/** R5：恢复阶段细分，异步原 Session 对账未结束不得对外报告恢复完成。 */
+export const RECOVERY_PHASE = {
+  PENDING: 'PENDING',
+  SCAN_COMPLETE: 'SCAN_COMPLETE',
+  RECONCILING_SESSIONS: 'RECONCILING_SESSIONS',
+  COMPLETE: 'COMPLETE',
+} as const;
+export type RecoveryPhase = (typeof RECOVERY_PHASE)[keyof typeof RECOVERY_PHASE];
+
 export type InstitutionStartupHealth = {
   enabled: boolean;
   ok: boolean;
   mode: StartupMode;
   recoveryCompleted: boolean;
+  recoveryPhase: RecoveryPhase;
   checks: StartupCheck[];
   errorCode: string | null;
   sharedPortIsolated: boolean;
@@ -103,6 +113,7 @@ export function handleInstitutionStartupFailure(
     ok: false,
     mode: startup.mode,
     recoveryCompleted: false,
+    recoveryPhase: RECOVERY_PHASE.PENDING,
     checks,
     errorCode: code,
     sharedPortIsolated,
@@ -111,6 +122,20 @@ export function handleInstitutionStartupFailure(
     throw error;
   }
   return health;
+}
+
+/** R5：把恢复阶段映射为健康检查项，避免异步对账未完成时误报全部就绪。 */
+export function recoveryHealthCheck(phase: RecoveryPhase): StartupCheck {
+  switch (phase) {
+    case RECOVERY_PHASE.COMPLETE:
+      return {name: 'recovery', status: 'READY', detail: 'RECONCILIATION_COMPLETE'};
+    case RECOVERY_PHASE.RECONCILING_SESSIONS:
+      return {name: 'recovery', status: 'DEGRADED', detail: 'SESSION_RECONCILIATION_IN_PROGRESS'};
+    case RECOVERY_PHASE.SCAN_COMPLETE:
+      return {name: 'recovery', status: 'DEGRADED', detail: 'RECOVERY_SCAN_COMPLETE'};
+    default:
+      return {name: 'recovery', status: 'DEGRADED', detail: 'RECOVERY_SCAN_PENDING'};
+  }
 }
 
 /** 记录启动健康结果到任务诊断；数据库不可用时静默跳过。 */

@@ -18,7 +18,9 @@ import {
   DIAGNOSTIC_EVENT,
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
+  NATIVE_EVENT_CAPABILITY,
   type ExecutionVerdict,
+  type NativeEventCapability,
 } from './constants.ts';
 import {
   BUSINESS_OUTCOME,
@@ -68,11 +70,10 @@ export type SnapshotFacts = {
   permissions: readonly PendingPermission[];
   forms: readonly PendingForm[];
   /**
-   * 当前原生运行环境是否具备整轮成功/失败事件能力（R2）。
-   * 具备事件能力时禁止用“无活跃 + 收件箱空”的兼容推断提前确认成功，
-   * 必须等待真实整轮终态，避免延迟到达的 session.execution.failed 被覆盖。
+   * 原生事件流能力状态（R2）：仅 UNSUPPORTED/UNAVAILABLE 允许旧版快照推断；
+   * CONNECTING（首条事件尚未到达）与 ONLINE 必须等待真实整轮终态事件。
    */
-  nativeEventsSupported?: boolean;
+  eventCapability?: NativeEventCapability;
   /** 表单读取接口失败时不得凭快照认定成功（恢复阶段交互状态读取失败的安全兜底）。 */
   formCheckUnavailable?: boolean;
 };
@@ -236,7 +237,15 @@ export class InstitutionExecutionState {
     }
 
     const final = findRoundFinalAnswer(facts.messages, baselineIds);
-    const business = final ? detectBusinessOutcome(final.answer) : null;
+    const evidence = finalizeEvidence({
+      hasCompletedQueryTool: this.queryToolNames.size > 0,
+      queryToolNames: [...this.queryToolNames].sort(),
+      hasStructuredResult: false,
+      noMatchConfirmed: false,
+    }, final?.answer ?? '');
+    // R1：业务结果仲裁以「已完成的业务查询工具证据」为前提，
+    // 结构化 status 仅声明业务结论，不能代替真实查询记录。
+    const business = final ? detectBusinessOutcome(final.answer, evidence.hasCompletedQueryTool) : null;
     if (final?.hasError) {
       // 已完成的原生 assistant 错误回复属于整轮失败，不能被中间成功文本掩盖。
       this.roundFailedCode = INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED;
@@ -252,16 +261,8 @@ export class InstitutionExecutionState {
       return this.toAssessment(this.terminal);
     }
 
-    const evidence = finalizeEvidence({
-      hasCompletedQueryTool: this.queryToolNames.size > 0,
-      queryToolNames: [...this.queryToolNames].sort(),
-      hasStructuredResult: Boolean(business?.structured),
-      noMatchConfirmed: false,
-    }, final?.answer ?? '');
-
-    // 2. 已确认整轮成功：再核对最终文本、业务结果与查询证据。
-    const wholeRoundSucceeded = this.roundSucceeded || idleOutcome === 'succeeded';
-    if (wholeRoundSucceeded) {
+    // idleOutcome === 'succeeded' 已在上方写入 roundSucceeded，此处只检查一次。
+    if (this.roundSucceeded) {
       // 表单接口不可用时无法排除“需要人工填写表单”的阻断，继续等待或超时落 UNKNOWN。
       if (!final || facts.formCheckUnavailable) {
         return this.continueAssessment(evidence);
@@ -269,10 +270,13 @@ export class InstitutionExecutionState {
       return this.evaluateCompletedAnswer(final.answer, evidence, false, business?.outcome);
     }
 
-    // 3. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底（R2）：
-    //    仅在没有整轮事件能力的运行环境中允许；支持原生事件的运行环境不得用
-    //    兼容推断提前覆盖真实终态，否则延迟到达的失败事件会被误判忽略。
-    if (!facts.nativeEventsSupported && !facts.active && facts.inboxCount === 0 && final &&
+    // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底（R2）：
+    //    仅当事件能力明确为 UNSUPPORTED 或 UNAVAILABLE 时允许；
+    //    CONNECTING（首条事件未到达）和 ONLINE 禁止用快照推断提前确认成功。
+    const capability = facts.eventCapability ?? NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
+    const legacyInferenceAllowed = capability === NATIVE_EVENT_CAPABILITY.UNSUPPORTED ||
+      capability === NATIVE_EVENT_CAPABILITY.UNAVAILABLE;
+    if (legacyInferenceAllowed && !facts.active && facts.inboxCount === 0 && final &&
       !facts.formCheckUnavailable) {
       return this.evaluateCompletedAnswer(final.answer, evidence, true, business?.outcome);
     }
@@ -362,7 +366,8 @@ export class InstitutionExecutionState {
         evidence,
       });
     }
-    if (!evidence.hasCompletedQueryTool && !evidence.hasStructuredResult) {
+    if (!evidence.hasCompletedQueryTool) {
+      // R1：结构化结果只是业务声明，必须同时存在已完成的业务查询工具记录。
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,

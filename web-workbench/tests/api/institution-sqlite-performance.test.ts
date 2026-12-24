@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdir,mkdtemp,rm} from 'node:fs/promises';
@@ -8,7 +9,7 @@ import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store
 import {INSTITUTION_LIMITS} from '../../apps/server/src/institution/constants.ts';
 
 async function makeStore() {
-  const root = await mkdtemp(join(tmpdir(), 'api01-sqlite-'));
+  const root = await realTempDir('api01-sqlite-');
   const workspace = join(root, 'project');
   await mkdir(workspace);
   const db = join(root, 'tasks.sqlite');

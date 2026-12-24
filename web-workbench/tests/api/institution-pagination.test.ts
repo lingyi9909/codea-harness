@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -7,7 +8,7 @@ import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store
 import {encodeSafeFailure} from '../../apps/server/src/institution-failure-diagnostics.ts';
 
 test('institution task/group lists paginate in SQL without duplicating records',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-pages-'));
+  const root=await realTempDir('institution-pages-');
   const store=new InstitutionTaskStore(join(root,'tasks.sqlite'));
   try{
     for(let i=0;i<125;i++)
@@ -42,7 +43,7 @@ test('institution task/group lists paginate in SQL without duplicating records',
 });
 
 test('diagnostic events are retained, deduplicated and paginated without leaking source payloads',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-diagnostic-pages-'));
+  const root=await realTempDir('institution-diagnostic-pages-');
   const database=join(root,'tasks.sqlite');
   const store=new InstitutionTaskStore(database);
   try{
@@ -72,7 +73,7 @@ test('diagnostic events are retained, deduplicated and paginated without leaking
 });
 
 test('diagnostic storage failures cannot alter existing task submission, execution or shutdown semantics',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-diagnostic-fail-open-'));
+  const root=await realTempDir('institution-diagnostic-fail-open-');
   const store=new InstitutionTaskStore(join(root,'tasks.sqlite'));
   try{
     // Simulate an optional diagnostic-storage fault after the core task DB has opened.
@@ -101,7 +102,7 @@ test('diagnostic storage failures cannot alter existing task submission, executi
 });
 
 test('new failed-tool events preserve original errors across SQLite reopen and remain scoped to that task',async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-raw-error-'));
+  const root=await realTempDir('institution-raw-error-');
   const db=join(root,'tasks.sqlite');
   let id='';
   const error="DBHub SQL error: SELECT * FROM institution_log WHERE trace_id='original-secret';\\nConnection refused at 10.1.2.3";

@@ -10,6 +10,7 @@
  * 6. 纯页面实例（HARNESS_INSTITUTION_API_ENABLED=0）不抢租约，共享端口未隔离需明确报告。
  */
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
@@ -26,7 +27,7 @@ import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store
 import {InstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
 import {registerInstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
 import {computeRecoveryFingerprint} from '../../apps/server/src/institution/recovery.ts';
-import {STARTUP_MODE} from '../../apps/server/src/institution/startup.ts';
+import {RECOVERY_PHASE, STARTUP_MODE} from '../../apps/server/src/institution/startup.ts';
 import {INSTITUTION_ERROR_CODE,INSTITUTION_LIMITS,institutionDigest} from '../../apps/server/src/institution/constants.ts';
 import {createApp} from '../../apps/server/src/app.ts';
 import type {chatConnection} from '../../apps/server/src/modules/chat/connection.ts';
@@ -76,7 +77,7 @@ function finalMessages(taskId: string, omitQueryEvidence = false): unknown[] {
 }
 
 async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
-  const root = await mkdtemp(join(tmpdir(), 'institution-recovery-'));
+  const root = await realTempDir('institution-recovery-');
   const db = join(root, 'tasks.sqlite');
   const workspace = join(root, 'project');
   await mkdir(workspace);
@@ -149,6 +150,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
     executorName: 'institution-log-query',
     modelProviderID: 'private',
     modelId: 'kimi',
+    skillId: 'skill-id',
     permissions: applyToolPolicy(execution.permissions(), sceneAccess.policy('institution-message')),
     allowInstitutionShell: execution.institutionShellEnabled(),
   });
@@ -664,6 +666,127 @@ test('R5 恢复阶段交互状态读取失败不得凭快照误判成功', async
     } finally {
       await fixture.dispose();
     }
+  }
+});
+
+test('R5 恢复健康区分扫描完成、Session 对账中与全部对账完成', async () => {
+  const fixture = await createFixture();
+  try {
+    const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', 'user-hash', 'req-recovery-phase',
+      '2026-11-25', '000312', 'gateway-01', undefined, fixture.fingerprint);
+    store.take(fixture.fingerprint);
+    const nativeId = 'recovery-phase-session';
+    store.session(created.row.id, nativeId);
+    fixture.sessions.set(nativeId, {
+      id: nativeId,
+      location: {directory: fixture.workspace},
+      permissions: undefined,
+      metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+    });
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const originalMessageList = fixture.native.message.list;
+    fixture.native.message.list = async (input: {sessionID: string}) => {
+      await gate;
+      return originalMessageList(input);
+    };
+
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: false});
+      assert.equal(summary.scanCompleted, true);
+      assert.equal(summary.phase, RECOVERY_PHASE.RECONCILING_SESSIONS);
+      assert.equal(service.getRecoveryPhase(), RECOVERY_PHASE.RECONCILING_SESSIONS);
+      const base = {
+        enabled: true, ok: true, mode: STARTUP_MODE.ISOLATED,
+        recoveryCompleted: true, recoveryPhase: RECOVERY_PHASE.COMPLETE,
+        checks: [], errorCode: null, sharedPortIsolated: true,
+      };
+      const inProgress = service.startupHealth(base);
+      assert.equal(inProgress.recoveryCompleted, false);
+      assert.equal(inProgress.ok, false);
+      assert.equal(inProgress.checks.find(check => check.name === 'recovery')?.detail,
+        'SESSION_RECONCILIATION_IN_PROGRESS');
+      release?.();
+      await summary.completion;
+      assert.equal(service.getRecoveryPhase(), RECOVERY_PHASE.COMPLETE);
+      const completed = service.startupHealth(base);
+      assert.equal(completed.recoveryCompleted, true);
+      assert.equal(completed.checks.find(check => check.name === 'recovery')?.detail,
+        'RECONCILIATION_COMPLETE');
+    } finally {
+      release?.();
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('R3 恢复阶段 active 且有权限请求时复用中断确认，停止不可确认保留占位并运行期安全释放', async () => {
+  const fixture = await createFixture();
+  try {
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', 'user-hash', 'req-r3-interrupt',
+      '2026-11-25', '000311', 'gateway-01', undefined, fixture.fingerprint);
+    store.take(fixture.fingerprint);
+    const nativeId = 'r3-interrupt-session';
+    store.session(created.row.id, nativeId);
+    fixture.sessions.set(nativeId, {
+      id: nativeId,
+      location: {directory: fixture.workspace},
+      permissions: undefined,
+      metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+    });
+    let active = true;
+    let interruptCalls = 0;
+    fixture.native.session.interrupt = async () => {
+      interruptCalls++;
+      return {interrupted: true};
+    };
+    fixture.native.session.active = async () => active ? {[nativeId]: {}} : {};
+    fixture.native.permission.list = async () => active
+      ? [{id: 'perm-r3', sessionID: nativeId, action: 'execute'}]
+      : [];
+    fixture.native.message.list = async () => ({data: []});
+    store.close();
+
+    // 仅剩 400ms 到期，确保复核后能快速结束原 Session 对账。
+    const Database = (await import('node:sqlite')).DatabaseSync;
+    const writer = new Database(fixture.db);
+    try {
+      writer.prepare('UPDATE institution_api_tasks SET prompt_sent_at=? WHERE id=?')
+        .run(Date.now() - INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS + 400, created.row.id);
+    } finally {
+      writer.close();
+    }
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      await service.recover({awaitDispatched: true});
+      assert.ok(interruptCalls >= 1, '恢复阶段 active + 权限请求必须实际调用 interrupt');
+      assert.equal(store.byId(created.row.id)?.status, 'RUNNING', '停止不可确认时不得直接写 FAILED');
+      assert.equal(service.unconfirmedStops.size, 1);
+
+      await service.recheckUnconfirmedStops();
+      assert.equal(store.byId(created.row.id)?.status, 'RUNNING', '仍活跃时必须保留安全占位');
+
+      active = false;
+      await service.recheckUnconfirmedStops();
+      assert.equal(service.unconfirmedStops.size, 0, '确认停止后应安全释放并发占位');
+      assert.ok(['FAILED', 'UNKNOWN', 'SUCCEEDED'].includes(store.byId(created.row.id)?.status ?? ''));
+      assert.equal(fixture.calls.prompt, 0, '恢复路径绝不重发 Prompt');
+    } finally {
+      service.close();
+      store.close();
+    }
+  } finally {
+    await fixture.dispose();
   }
 });
 

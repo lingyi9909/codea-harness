@@ -8,6 +8,7 @@
  *   表名、错误码、分类和堆栈路径，确保管理员仍可排障。
  */
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -75,7 +76,7 @@ test('redaction is idempotent and preserves error classification', () => {
 });
 
 test('task store redacts free-form diagnostic details before writing SQLite', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'institution-redaction-'));
+  const root = await realTempDir('institution-redaction-');
   const db = join(root, 'tasks.sqlite');
   const store = new InstitutionTaskStore(db, undefined, {scheduleCleanup: false});
   try {
@@ -98,7 +99,7 @@ test('task store redacts free-form diagnostic details before writing SQLite', as
 });
 
 test('R6 多 Cookie、Authorization、Token、Password 实际 SQLite 落库无明文', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'institution-redaction-sqlite-'));
+  const root = await realTempDir('institution-redaction-sqlite-');
   const db = join(root, 'tasks.sqlite');
   const store = new InstitutionTaskStore(db, undefined, {scheduleCleanup: false});
   const secrets = [

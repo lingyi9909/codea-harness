@@ -16,8 +16,6 @@
  */
 import {setTimeout as delay} from 'node:timers/promises';
 import {AuthProblem} from '../auth.ts';
-import {applyToolPolicy} from '../scene-access.ts';
-import type {Binding} from '../scene-config.ts';
 import type {chatConnection} from '../modules/chat/connection.ts';
 import type {InstitutionTaskStore, TaskRow} from '../institution-task-store.ts';
 import type {InstitutionIntegrationDeps} from '../institution-integration.ts';
@@ -26,6 +24,8 @@ import {
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
   INSTITUTION_LIMITS,
+  NATIVE_EVENT_CAPABILITY,
+  type NativeEventCapability,
   httpStatusForInstitutionCode,
   transientInstitutionPollError,
 } from './constants.ts';
@@ -36,7 +36,8 @@ import {
 } from './execution-state.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
 import {interruptAndVerifyStop} from './native-stop.ts';
-import {effectiveSceneBinding} from './skill-discovery.ts';
+import type {UnconfirmedStopEntry} from './unconfirmed-stop-monitor.ts';
+import type {ResolvedExecutionConfig} from './execution-config.ts';
 import {institutionPrompt} from './request-contract.ts';
 import {encodeSafeFailure} from '../institution-failure-diagnostics.ts';
 
@@ -59,10 +60,11 @@ export type TaskRunnerHost = {
   readonly roundStates: Map<string, InstitutionExecutionState>;
   readonly nativeWakeups: Map<string, () => void>;
   readonly recentNativeTerminal: Map<string, number>;
-  /** 已请求中断但停止状态不可确认的任务：保留并发占位，等待重启对账。 */
-  readonly unconfirmedStops: Set<string>;
+  /** 已请求中断但停止状态不可确认的任务：保留并发占位，运行期低频复核并安全释放。 */
+  readonly unconfirmedStops: Map<string, UnconfirmedStopEntry>;
+  registerUnconfirmedStop(taskId: string, sessionID: string, reason: string): void;
   isClosed(): boolean;
-  isEventStreamOnline(): boolean;
+  getEventCapability(): NativeEventCapability;
   note(taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string): void;
   enableNativeEvents(client: NativeClient): boolean;
   awaitNativeProgress(sessionId: string, usingEvents: boolean): Promise<void>;
@@ -73,13 +75,11 @@ export type TaskRunnerHost = {
   ): void;
   readMessageBaseline(client: NativeClient, sessionID: string): Promise<Set<string>>;
   readStatusSnapshot(client: NativeClient, sessionID: string): Promise<Snapshot>;
-  selectModel(client: NativeClient, binding: Binding): Promise<{id: string; providerID: string}>;
-  resolveSkill(
-    taskId: string,
+  verifyExecutionConfig(
     client: NativeClient,
-    binding: Binding,
-    source: string,
-  ): Promise<{id: string}>;
+    expectedFingerprint: string | null | undefined,
+    taskId: string,
+  ): Promise<ResolvedExecutionConfig>;
 };
 
 /** 标记无法确认原生执行停止：上层不得写 FAILED，也不得释放并发占位。 */
@@ -89,38 +89,21 @@ class UnconfirmedStopError extends Error {
   }
 }
 
-type PreparedExecution = {
-  binding: Binding;
-  skill: {id: string};
-  model: {id: string; providerID: string};
-  permissions: ReturnType<typeof applyToolPolicy>;
-};
-
 /**
- * 第 1 步：按工作台配置解析 Skill、模型与权限。
- * 拒绝使用 B 平台传入的执行目标，与页面预检/启动指纹保持同一套绑定规则。
+ * 第 1 步：按当前有效配置解析 Skill、模型与权限，并与入队指纹校验一致性（R4）。
+ * 拒绝使用 B 平台传入的执行目标，确保实际投递要素与数据库记录完全一致。
  */
 async function prepareExecution(
   host: TaskRunnerHost,
-  taskId: string,
+  task: TaskRow,
   client: NativeClient,
-): Promise<PreparedExecution> {
-  const effective = effectiveSceneBinding(host.deps.sceneConfig, 'institution-message');
-  const binding = effective.binding;
-  if (binding.executor.type !== 'skill') {
-    throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SKILL_NOT_CONFIGURED);
-  }
-  host.note(taskId, DIAGNOSTIC_EVENT.SKILL_BINDING_RESOLVED, 'INFO',
-    JSON.stringify({skill: binding.executor.name, source: effective.source}));
-  const skill = await host.resolveSkill(taskId, client, binding, effective.source);
-  host.note(taskId, 'SKILL_READY');
-  const model = await host.selectModel(client, binding);
-  host.note(taskId, 'MODEL_READY');
-  const permissions = applyToolPolicy(
-    host.deps.execution.permissions(),
-    host.deps.sceneAccess.policy('institution-message'),
-  );
-  return {binding, skill, model, permissions};
+): Promise<ResolvedExecutionConfig> {
+  const config = await host.verifyExecutionConfig(client, task.fingerprint, task.id);
+  host.note(task.id, DIAGNOSTIC_EVENT.SKILL_BINDING_RESOLVED, 'INFO',
+    JSON.stringify({skill: config.binding.executor.name, source: config.source}));
+  host.note(task.id, 'SKILL_READY');
+  host.note(task.id, 'MODEL_READY');
+  return config;
 }
 
 /**
@@ -131,7 +114,7 @@ async function createSession(
   host: TaskRunnerHost,
   task: TaskRow,
   client: NativeClient,
-  prepared: PreparedExecution,
+  prepared: ResolvedExecutionConfig,
 ): Promise<{sessionId: string; usingEvents: boolean}> {
   const session = await client.session.create({
     location: {directory: prepared.binding.directory},
@@ -285,7 +268,10 @@ async function waitForOutcome(
       continue;
     }
 
-    if (!usingEvents || !host.isEventStreamOnline()) {
+    const capability = usingEvents
+      ? host.getEventCapability()
+      : NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
+    if (capability !== NATIVE_EVENT_CAPABILITY.ONLINE) {
       host.recordSnapshotToolFailures(task.id, snapshot.messages, reportedToolFailures);
     }
     if (snapshot.formCheckUnavailable) {
@@ -298,9 +284,9 @@ async function waitForOutcome(
       inboxCount: snapshot.inboxCount,
       permissions: snapshot.permissions,
       forms: snapshot.forms,
-      // R2：仅当原生事件流真实在线时禁止用兼容推断提前确认成功；
-      // 事件流不可用时仍须保留旧版快照兜底，避免任务长期挂起。
-      nativeEventsSupported: usingEvents && host.isEventStreamOnline(),
+      // R2：CONNECTING 与 ONLINE 均由状态机禁止旧版成功推断；
+      // 只有 UNSUPPORTED / UNAVAILABLE 才允许快照等价终态兜底。
+      eventCapability: capability,
     };
     const assessment = state.observeSnapshot(facts);
 
@@ -331,9 +317,10 @@ async function waitForOutcome(
         await host.awaitNativeProgress(sessionID, usingEvents);
         continue;
       }
-      // R2：原生事件环境下先给迟到的整轮失败/中断事件留出短确认窗口，
-      // 再复核状态机；失败始终覆盖先前的 SUCCEEDED，避免提前落库。
-      if (usingEvents && host.isEventStreamOnline() && !host.isClosed()) {
+      // R2：只要事件能力尚未确认不可用（含 CONNECTING / ONLINE），
+      // 就给迟到的整轮失败/中断事件留出短确认窗口，再复核状态机；
+      // 失败始终覆盖先前的 SUCCEEDED，避免提前落库。
+      if (capability !== NATIVE_EVENT_CAPABILITY.UNAVAILABLE && !host.isClosed()) {
         await delay(INSTITUTION_LIMITS.SUCCEEDED_EVENT_CONFIRM_MS, undefined, {signal: host.stop.signal});
         const confirmed = state.observeSnapshot(facts);
         if (confirmed.verdict === EXECUTION_VERDICT.FAILED && confirmed.errorCode) {
@@ -389,7 +376,7 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
     const answer = await host.deps.execution.run(task.id, async () => {
       const client = await host.deps.nativeConnection();
       host.note(task.id, 'NATIVE_CONNECTED');
-      const prepared = await prepareExecution(host, task.id, client);
+      const prepared = await prepareExecution(host, task, client);
       const {sessionId, usingEvents} = await createSession(host, task, client, prepared);
       nativeId = sessionId;
       host.note(task.id, 'NATIVE_SESSION_CREATED');
@@ -419,8 +406,10 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
     }
   } catch (error) {
     if (error instanceof UnconfirmedStopError) {
-      // R3：停止不可确认，保留 RUNNING/DISPATCHED 与并发占位，下次启动只读对账。
-      host.unconfirmedStops.add(task.id);
+      // R3：停止不可确认，保留 RUNNING/DISPATCHED 与并发占位，
+      // 由运行期低频复核确认停止后安全释放，或下次启动只读对账。
+      host.registerUnconfirmedStop(task.id, nativeId ?? task.session_id ?? '',
+        INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
       host.note(task.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
         INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
       return;

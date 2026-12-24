@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -24,7 +25,7 @@ async function until(fn:()=>boolean|Promise<boolean>,message:string,limit=7500){
 }
 
 test('bounded concurrency 3/5/10/15, user aggregation, restart persistence and ACL', {timeout:30000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'inst-concurrent-'));
+  const root=await realTempDir('inst-concurrent-');
   const db=join(tmpdir(),'inst-concurrent-'+randomUUID()+'.sqlite');
   const saved=process.env.HARNESS_INSTITUTION_API_DB_PATH;
   const previous=process.env.HARNESS_INSTITUTION_API_MODEL_ID;

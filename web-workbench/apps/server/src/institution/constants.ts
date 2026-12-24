@@ -32,6 +32,21 @@ export const EXECUTION_VERDICT = {
 export type ExecutionVerdict = (typeof EXECUTION_VERDICT)[keyof typeof EXECUTION_VERDICT];
 
 /**
+ * 原生事件流能力状态（R2）。
+ * - UNSUPPORTED：原生接口不提供事件订阅，允许旧版快照等价终态推断；
+ * - CONNECTING：具备订阅能力但首条事件/活动尚未到达，禁止用快照推断提前成功；
+ * - ONLINE：订阅已建立且活跃，必须等待真实整轮终态事件；
+ * - UNAVAILABLE：订阅失败或断线且正在等待重连，恢复旧版快照兜底以免任务挂起。
+ */
+export const NATIVE_EVENT_CAPABILITY = {
+  UNSUPPORTED: 'UNSUPPORTED',
+  CONNECTING: 'CONNECTING',
+  ONLINE: 'ONLINE',
+  UNAVAILABLE: 'UNAVAILABLE',
+} as const;
+export type NativeEventCapability = (typeof NATIVE_EVENT_CAPABILITY)[keyof typeof NATIVE_EVENT_CAPABILITY];
+
+/**
  * 统一错误码。
  * - 保留 V1 已对外说明的错误码，避免破坏现有 B 平台与管理员页面解析。
  * - 第一批新增表单阻断与结果证据不足错误码；新增 429 属于联调开关，本批不启用。
@@ -101,6 +116,7 @@ export const DIAGNOSTIC_EVENT = {
   BUSINESS_FAILED: 'BUSINESS_FAILED',
   BUSINESS_BLOCKED: 'BUSINESS_BLOCKED',
   INTERRUPT_UNVERIFIED: 'INTERRUPT_UNVERIFIED',
+  INTERRUPT_STOP_CONFIRMED: 'INTERRUPT_STOP_CONFIRMED',
   EXECUTION_TIMEOUT: 'EXECUTION_TIMEOUT',
   STATUS_READ_RETRY: 'STATUS_READ_RETRY',
   STATUS_READ_RECOVERED: 'STATUS_READ_RECOVERED',
@@ -150,6 +166,9 @@ export const INSTITUTION_LIMITS = {
   TERMINAL_EVENT_POLL_MS: 1200,
   /** R2：已有最终回答后，给迟到的原生失败/中断事件留出的短确认窗口。 */
   SUCCEEDED_EVENT_CONFIRM_MS: 350,
+  /** R3：停止不可确认任务在运行期间的低频复核间隔与安全释放上限。 */
+  UNCONFIRMED_STOP_RECHECK_MS: 15000,
+  UNCONFIRMED_STOP_MAX_ATTEMPTS: 40,
   /** 已确认整轮成功但缺业务证据时的额外复核间隔（最多两次，受总截止时间约束）。 */
   EVIDENCE_RECHECK_DELAYS_MS: [500, 1500] as const,
   /** 最终结论保存长度上限（UTF-16 代码单元；超出必须写入截断诊断）。 */

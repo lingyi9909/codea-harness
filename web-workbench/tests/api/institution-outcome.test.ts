@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -33,7 +34,12 @@ type Scenario =
   | 'business-failed'
   | 'insufficient-evidence'
   | 'delayed-failed-event'
-  | 'interrupt-unverified';
+  | 'interrupt-unverified'
+  | 'structured-success-null-no-evidence'
+  | 'structured-blocked-with-query'
+  | 'structured-found-conflict-blocked'
+  | 'business-error-code-found'
+  | 'structured-found-with-evidence';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -53,7 +59,7 @@ const assistantMessage = (text: string, extra: Record<string, unknown> = {}) => 
 });
 
 async function runScenario(scenario: Scenario) {
-  const root = await mkdtemp(join(tmpdir(), 'institution-outcome-'));
+  const root = await realTempDir('institution-outcome-');
   const workspace = join(root, 'project');
   await mkdir(workspace);
   const sceneConfig = new SceneConfigStore(workspace);
@@ -173,6 +179,22 @@ async function runScenario(scenario: Scenario) {
         messages.push(assistantMessage('已完成查询，未查询到匹配报文，共 0 条。'));
       } else if (scenario === 'truncated-result') {
         messages.push(assistantMessage('结论开始：' + '报'.repeat(70000)));
+      } else if (scenario === 'structured-success-null-no-evidence') {
+        messages.push(assistantMessage('{"status":"success","result":null}',
+          {content: [{type: 'text', text: '{"status":"success","result":null}'}]}));
+      } else if (scenario === 'structured-blocked-with-query') {
+        messages.push(assistantMessage('{"status":"blocked"}',
+          {content: [{type: 'text', text: '{"status":"blocked"}'}, queryToolPart()]}));
+      } else if (scenario === 'structured-found-conflict-blocked') {
+        messages.push(assistantMessage('{"status":"found","summary":"权限不足，未能完成排查。"}',
+          {content: [{type: 'text', text: '{"status":"found","summary":"权限不足，未能完成排查。"}'},
+            queryToolPart()]}));
+      } else if (scenario === 'business-error-code-found') {
+        messages.push(assistantMessage('已完成查询，报文返回错误码 E_ORG_PERMISSION，原因为机构权限不足。'));
+      } else if (scenario === 'structured-found-with-evidence') {
+        messages.push(assistantMessage('{"status":"found","summary":"找到 2 条异常报文","result":{"records":2}}',
+          {content: [{type: 'text', text: '{"status":"found","summary":"找到 2 条异常报文","result":{"records":2}}'},
+            queryToolPart()]}));
       }
       return {data: messages};
     }},
@@ -342,6 +364,33 @@ test('R1 业务失败、证据不足、权限阻断与仅加载 Skill 分别落�
   const skillOnly = await runScenario('skill-only');
   assert.equal(skillOnly.final?.status, 'UNKNOWN');
   assert.equal(skillOnly.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+});
+
+test('R1 第二轮审核反例：结构化契约、证据校验与业务事实冲突处理', {timeout: 30000}, async () => {
+  // 无查询证据且 result 为 null 的 success 声明不得成功。
+  const nullResult = await runScenario('structured-success-null-no-evidence');
+  assert.equal(nullResult.final?.status, 'UNKNOWN');
+  assert.equal(nullResult.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+
+  // 有查询工具记录但结构化状态为 blocked，必须判定业务阻断。
+  const blocked = await runScenario('structured-blocked-with-query');
+  assert.equal(blocked.final?.status, 'FAILED');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+
+  // status=found 与摘要“权限不足，未能完成排查”冲突时，失败信号优先。
+  const conflict = await runScenario('structured-found-conflict-blocked');
+  assert.equal(conflict.final?.status, 'FAILED');
+  assert.equal(conflict.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+
+  // 已完成查询并查出报文错误码与机构权限不足原因，属于成功查出业务事实。
+  const finding = await runScenario('business-error-code-found');
+  assert.equal(finding.final?.status, 'SUCCEEDED');
+  assert.match(finding.final?.result?.summary ?? '', /报文返回错误码/);
+
+  // 契约有效 + 有效载荷 + 真实查询证据，正常判定成功。
+  const valid = await runScenario('structured-found-with-evidence');
+  assert.equal(valid.final?.status, 'SUCCEEDED');
+  assert.match(valid.final?.result?.summary ?? '', /找到 2 条异常报文/);
 });
 
 test('R2 已有最终回答后延迟到达本轮失败事件，失败优先覆盖成功', {timeout: 20000}, async () => {

@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {realTempDir} from '../support/temp-dir.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -15,7 +16,7 @@ import type {chatConnection} from '../../apps/server/src/modules/chat/connection
 
 type FinalState={status:string;errorCode:string|null};
 async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream-failed'){
-  const root=await mkdtemp(join(tmpdir(),'institution-poll-recovery-'));
+  const root=await realTempDir('institution-poll-recovery-');
   const db=join(root,'tasks.sqlite');
   const workspace=join(root,'project');
   const {mkdir}=await import('node:fs/promises');await mkdir(workspace);
@@ -118,7 +119,7 @@ test('an unavailable native event stream preserves legacy completion polling ins
 });
 
 test('a native completion event wakes the shared observer before slow polling fallback', {timeout:10000},async()=>{
-  const root=await mkdtemp(join(tmpdir(),'institution-events-'));
+  const root=await realTempDir('institution-events-');
   const db=join(root,'tasks.sqlite'),workspace=join(root,'project');
   const {mkdir}=await import('node:fs/promises');await mkdir(workspace);
   const sceneConfig=new SceneConfigStore(workspace);
