@@ -1,12 +1,14 @@
 /**
- * 机构任务失败诊断：管理员可查看原始错误对象 + 分类建议。
+ * 机构任务失败诊断：管理员可查看脱敏后的原生错误对象 + 分类建议（OM03）。
  *
- * 维护人员需要原生 error.message/stack/SQL 返回错误等原文来排障，
+ * 维护人员需要原生 error.message/stack/SQL 结构与错误码来排障，
  * 只采集失败时原生提供的 error 对象（不主动收集 Prompt/整段模型思考）。
- * 原始错误可能包含凭证与业务数据，故仅保存在七日留存的本地任务库，
+ * 原始错误可能包含密码、Token、Authorization、Cookie、Secret 等凭证，
+ * 因此在入库前统一做凭证脱敏，仅保存在七日留存的本地任务库，
  * 通过原有仅本机管理员可访问的诊断 API 展示；B 对外 API 绝不返回。
  * 本模块只是记录观察结果，不改变原本的任务成功、失败或重试语义。
  */
+import {redactDiagnosticText} from './institution/diagnostic-redaction.ts';
 export type FailureCategory='TIMEOUT'|'NETWORK'|'AUTH'|'PERMISSION'|'MCP'|'SQL'|'TOOL_MISSING'|'EXECUTION'|'UNKNOWN';
 export type FailureOrigin='native-event'|'session-snapshot'|'worker';
 export type SafeFailure={
@@ -19,9 +21,9 @@ export type SafeFailure={
   reason:string;
   suggestion:string;
   origin:FailureOrigin;
-  /** Original native error, including message/stack/data when present. Never redacted. */
+  /** 脱敏后的原生错误（含 message/stack/data），保留 SQL 结构、表名与堆栈路径。 */
   rawError?:string|null;
-  /** Large native errors are size-capped for database stability, not sanitized. */
+  /** 超大错误在脱敏后按 128K 字符截断，保证数据库稳定。 */
   rawTruncated?:boolean;
 };
 const asObject=(value:unknown):Record<string,unknown>|undefined=>
@@ -47,9 +49,9 @@ const diagnosticCode=(value:unknown):string|null=>{
   return v&&/^(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EACCES|EPERM|ENOENT|EHOSTUNREACH|ECONNABORTED|ER_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|HTTP_[1-5]\d\d|[1-5]\d\d|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|UNAVAILABLE)$/.test(v)?v:null;
 };
 /**
- * Preserve raw native error fields, including non-enumerable Error.message/stack.
- * Size cap (128 Ki characters) prevents one broken tool from filling task storage.
- * This is not redaction: error content is preserved verbatim up to the cap.
+ * 序列化原生错误（含非枚举的 Error.message/stack），再做入库前凭证脱敏。
+ * 128K 字符上限防止单个故障工具写满任务库；分类在内存中仍基于原始文本，
+ * 因此脱敏不会影响错误分类与错误码识别。
  */
 function originalError(error:unknown){
   if(error===undefined||error===null)return {text:null,truncated:false};
@@ -76,8 +78,9 @@ function originalError(error:unknown){
   }catch{
     raw=String(error);
   }
-  const truncated=raw.length>131072;
-  return {text:truncated?raw.slice(0,131072):raw,truncated};
+  const sanitized=redactDiagnosticText(raw);
+  const truncated=sanitized.length>131072;
+  return {text:truncated?sanitized.slice(0,131072):sanitized,truncated};
 }
 /** Classification uses raw strings in memory and does not rewrite originalError(). */
 function classify(raw:string):FailureCategory{
@@ -137,7 +140,7 @@ export function makeSafeFailure(error:unknown,toolName:unknown,toolCallId:unknow
   };
 }
 const PREFIX='SAFE_FAILURE_V1:';
-/** Raw errors are intentionally stored for the local administrator only. */
+/** 仅存储脱敏后的诊断文本，供本机管理员排障；B 接口永不返回。 */
 export function encodeSafeFailure(error:unknown,toolName:unknown,toolCallId:unknown,origin:FailureOrigin){
   return PREFIX+JSON.stringify(makeSafeFailure(error,toolName,toolCallId,origin));
 }

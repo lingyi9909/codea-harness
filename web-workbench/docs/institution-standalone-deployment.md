@@ -105,6 +105,8 @@ Windows 防火墙只对允许的同事 IP 开放 TCP 4176，禁止公网映射�
 New-NetFirewallRule -DisplayName "机构报文工作台测试" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 4176 -RemoteAddress 10.20.30.51,10.20.30.52 -Profile Domain
 ```
 
+B 平台机构接口的独立受限端口（推荐）与兼容模式配置见 [机构接口 V1 文档 §13](institution-b2b-api-v1.md#13-访问边界与独立受限端口om02)：设置 `HARNESS_INSTITUTION_API_PORT_MODE=restricted`、`HARNESS_INSTITUTION_API_PORT` 与 `HARNESS_INSTITUTION_API_ALLOWED_IPS` 后，B 接口从网页端口迁至独立端口，只开放创建与查询；Windows 防火墙仅对独立端口放行授权 B 后端 IP，不再把网页端口暴露给 B。默认 `compatibility` 保持原有启动命令和调用方式，但共享端口尚未隔离，需限定防火墙来源。
+
 LAN 监听默认关闭。启用时同时要求 `HARNESS_ENABLE_LAN=1`，`HARNESS_HTTP_BIND` 为 `0.0.0.0` 或私有 IPv4，`HARNESS_PUBLIC_ORIGIN` 是端口一致的私有 HTTP IPv4 地址；公网 IP、缺少开关或地址不匹配拒绝启动。主工作台和 `/config` 继续执行本机登录校验，**同事直连只用于机构嵌入页，不开放本机管理员工作台**。
 
 ## 执行与凭据边界

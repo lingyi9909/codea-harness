@@ -59,21 +59,28 @@ import {selectInstitutionModel} from './institution/model-selection.ts';
 import {computeRecoveryFingerprint, recoverInstitutionTasks} from './institution/recovery.ts';
 import type {RecoverySummary} from './institution/recovery.ts';
 import {
+  STARTUP_MODE,
   checkInstitutionPrerequisites,
   handleInstitutionStartupFailure,
   institutionStartupConfig,
   recordStartupHealth,
 } from './institution/startup.ts';
 import type {InstitutionStartupHealth,InstitutionStartupConfig} from './institution/startup.ts';
+import {institutionAccessConfig} from './institution/access-config.ts';
+import type {InstitutionAccessConfig} from './institution/access-config.ts';
+import {ADMIN_ROOT, institutionPrompt, taskIdPattern, validId} from './institution/request-contract.ts';
+import {
+  createRestrictedInstitutionApp,
+  registerInstitutionPublicRoutes,
+} from './institution/public-routes.ts';
 
 // 兼容旧代码的 import 路径，避免本轮阅读性重构影响现有测试或调用方。
 export {InstitutionTaskStore,INSTITUTION_CONCURRENCY_OPTIONS} from './institution-task-store.ts';
 export {institutionIntegrationConfig} from './institution/constants.ts';
+export {institutionDayRange,institutionPrompt} from './institution/request-contract.ts';
 export type {InstitutionConcurrency} from './institution-task-store.ts';
 export type {InstitutionIntegrationConfig} from './institution/constants.ts';
 
-const API_ROOT = '/api/v1/integrations/institution/investigations';
-const ADMIN_ROOT = '/api/v1/institution-tasks';
 const TIMEOUT_MS = INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
 const MAX_CONSECUTIVE_POLL_ERRORS = INSTITUTION_LIMITS.MAX_CONSECUTIVE_POLL_ERRORS;
 const FALLBACK_POLL_MS = INSTITUTION_LIMITS.FALLBACK_POLL_MS;
@@ -94,8 +101,6 @@ export type InstitutionIntegrationDeps = {
   nativeConnection: ReturnType<typeof chatConnection>;
 };
 
-const validId = (id: string): boolean => /^[A-Za-z0-9_.:-]{1,128}$/.test(id);
-const taskIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ADMIN_STATUSES: readonly TaskStatus[] = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN'];
 
 /** 将数据库实体转为 B API 的安全 DTO：刻意过滤 nativeSessionId、msgSn 和内部日志。 */
@@ -109,40 +114,6 @@ const status = (row: TaskRow) => ({
   errorCode: row.status === 'FAILED' || row.status === 'UNKNOWN' ? row.error_code : null,
 });
 
-/**
- * 把业务日期转成上海时区的 [当天 00:00:00, 次日 00:00:00)。
- * 类比 Java 的 LocalDate -> ZonedDateTime -> Instant。
- * 右开区间避免跨天边界的精度和重复查询问题。
- */
-export function institutionDayRange(day:string){
-  if(!/^\d{4}-\d{2}-\d{2}$/.test(day))throw new AuthProblem(400,'INVALID_INSTITUTION_DATE');
-  const from=Date.parse(day+'T00:00:00+08:00');
-  if(!Number.isFinite(from)||new Date(from+8*3600000).toISOString().slice(0,10)!==day)
-    throw new AuthProblem(400,'INVALID_INSTITUTION_DATE');
-  return {from,to:from+86400000};
-}
-/**
- * 生成发给 OpenCode 的完整任务说明（不是返回给 B 的结果）。
- * 为什么包含 JSON 和毫秒时间戳：防止模型猜测日期范围，保留 msgSn 前导零。
- */
-export function institutionPrompt(day:string,msgSn:string,gatewayServiceName:string|null){
-  if(!gatewayServiceName)throw new AuthProblem(400,'INSTITUTION_GATEWAY_SERVICE_REQUIRED');
-  const {from,to}=institutionDayRange(day);
-  return [
-    '机构报文排查：使用本场景绑定的 Skill，按以下条件查询并分析报文。',
-    '这是一项完整的排查任务：连续定位业务、调用工具核验、分析证据并输出最终结论。',
-    '不要停在某个中间阶段并要求继续。严禁编造工具查询证据。',
-    '仅输出给业务人员的最终结论：事实、异常原因、证据及限制；不输出内部思考。',
-    '不能继续执行、缺少必要输入或权限不足时，明确说明阻断原因，不要假装完成。',
-    '业务时区：Asia/Shanghai (UTC+08:00)',
-    '查询日期：'+day,
-    '开始时间：'+day+' 00:00:00',
-    '结束时间：'+day+' 23:59:59',
-    '网管服务名：'+gatewayServiceName,
-    '查询条件 JSON（含 from 不含 to，毫秒时间戳；msgSn 必须作为原始字符串处理）：',
-    JSON.stringify({day,from,to,msgSn,gatewayServiceName}),
-  ].join('\n');
-}
 /**
  * 任务执行服务（类比 Java 的 @Service + 有界线程池 ExecutorService）。
  *
@@ -825,20 +796,23 @@ export class InstitutionIntegration {
 export async function registerInstitutionIntegration(app:FastifyInstance,
   deps:InstitutionIntegrationDeps,cfg:InstitutionIntegrationConfig,
   startup:InstitutionStartupConfig=institutionStartupConfig(),
-  options:{sharedPortIsolated?:boolean}={}){
+  options:{access?:InstitutionAccessConfig;accessEnv?:NodeJS.ProcessEnv}={}){
+  const access=options.access??institutionAccessConfig(options.accessEnv);
   let manager:InstitutionIntegration|undefined;
   let store:InstitutionTaskStore|undefined;
   const checks=checkInstitutionPrerequisites(cfg,deps);
   // 共享端口兼容模式下网页与 B API 尚未隔离，必须在健康检查中明确报告。
-  if(!options.sharedPortIsolated){
+  if(!access.sharedPortIsolated){
     checks.push({name:'api-port-isolation',status:'DEGRADED',detail:'SHARED_PORT_NOT_ISOLATED'});
+  }else{
+    checks.push({name:'api-port-isolation',status:'READY',detail:access.portMode});
   }
   let health:InstitutionStartupHealth;
   if(!startup.enabled){
     // 纯页面实例不抢 SQLite 租约，也不执行机构任务恢复。
     health={enabled:false,ok:true,mode:startup.mode,recoveryCompleted:false,
       checks:[{name:'institution-api',status:'DEGRADED',detail:'DISABLED_BY_CONFIG'}],
-      errorCode:null,sharedPortIsolated:Boolean(options.sharedPortIsolated)};
+      errorCode:null,sharedPortIsolated:access.sharedPortIsolated};
   }else{
     try{
       // API06/API07：启动期即取得唯一租约、完成迁移和分阶段恢复，
@@ -846,19 +820,20 @@ export async function registerInstitutionIntegration(app:FastifyInstance,
       store=new InstitutionTaskStore(cfg.databasePath,deps.workspace,{autoReconcile:false});
       manager=new InstitutionIntegration(cfg,deps,store);
       await manager.recover();
-      health={enabled:true,ok:checks.every(check=>check.status!=='FAILED'),
+      const apiEnabled=access.portMode!=='disabled';
+      health={enabled:apiEnabled,ok:checks.every(check=>check.status!=='FAILED'),
         mode:startup.mode,recoveryCompleted:true,checks,errorCode:null,
-        sharedPortIsolated:Boolean(options.sharedPortIsolated)};
+        sharedPortIsolated:access.sharedPortIsolated};
     }catch(error){
       // isolated（默认）仅隔离机构模块，普通工作台页面继续可用；strict 直接中断启动。
-      health=handleInstitutionStartupFailure(error,startup,checks,
-        Boolean(options.sharedPortIsolated));
+      health=handleInstitutionStartupFailure(error,startup,checks,access.sharedPortIsolated);
     }
   }
   recordStartupHealth(store,health);
   app.addHook('onClose',()=>manager?.close());
   const requireManager=()=>{
-    if(!manager)throw new AuthProblem(503,health.errorCode??'INSTITUTION_MODULE_UNAVAILABLE');
+    if(!manager||health.enabled===false&&access.portMode==='disabled')
+      throw new AuthProblem(503,health.errorCode??'INSTITUTION_MODULE_UNAVAILABLE');
     return manager;
   };
   // 管理接口共用 /config 编辑权限：真实回环地址 + 登录会话 + editors 名单。
@@ -946,33 +921,26 @@ export async function registerInstitutionIntegration(app:FastifyInstance,
     return reply.header('Cache-Control','no-store')
       .send({data:requireManager().detailAdmin(req.params.id),requestId:randomUUID()});
   });
-  // -------- B 平台的外部接口：创建任务须同时提供网管服务名 --------
-  app.post<{Body:{date:string;msgSn:string;requestId:string;gatewayServiceName:string}}>(API_ROOT,{
-    schema:{body:{type:'object',additionalProperties:false,required:['date','msgSn','requestId','gatewayServiceName'],properties:{
-      date:{type:'string',minLength:10,maxLength:10},msgSn:{type:'string',minLength:1,maxLength:256},
-      requestId:{type:'string',minLength:1,maxLength:128},
-      gatewayServiceName:{type:'string',minLength:1,maxLength:256},
-    }}},
-  },async(req,reply)=>{
-    const service=requireManager();
-    const user=service.ownerFor(req);
-    const {date,msgSn,requestId,gatewayServiceName}=req.body;
-    institutionDayRange(date);
-    if(typeof msgSn!=='string'||!/^[A-Za-z0-9_.:-]{1,256}$/.test(msgSn)||
-      typeof requestId!=='string'||!validId(requestId)||
-      typeof gatewayServiceName!=='string'||!gatewayServiceName.trim()||/[\u0000-\u001f\u007f-\u009f]/.test(gatewayServiceName))
-      throw new AuthProblem(400,'INSTITUTION_PARAMETERS_INVALID');
-    const result=service.create(user,requestId,date,msgSn,gatewayServiceName.trim(),req.headers['x-workbench-user-id'] as string);
-    return reply.code(result.created?202:200).header('Cache-Control','no-store')
-      .send({data:result.data,requestId:randomUUID()});
-  });
-  app.get<{Params:{id:string}}>(API_ROOT+'/:id',async(req,reply)=>{
-    const service=requireManager();
-    const user=service.ownerFor(req);
-    const id=req.params.id;
-    if(!taskIdPattern.test(id))
-      throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
-    return reply.header('Cache-Control','no-store')
-      .send({data:service.get(user,id),requestId:randomUUID()});
-  });
+  // -------- B 平台对外接口：兼容模式挂在共享端口，受限模式仅挂在独立端口 --------
+  if(access.portMode==='compatibility'){
+    registerInstitutionPublicRoutes(app,requireManager);
+  }else if(access.portMode==='restricted'&&access.restrictedPort!==null){
+    // 与主实例共享 requireManager()：同一任务管理器、幂等域与 SQLite 租约。
+    const restrictedApp=createRestrictedInstitutionApp(requireManager,access);
+    app.addHook('onReady',async()=>{
+      try{
+        await restrictedApp.listen({host:access.bindHost,port:access.restrictedPort!});
+      }catch(error){
+        // 端口占用或绑定失败显式报错；隔离模式不自动退回共享端口暴露 B 路由。
+        const code=(error as NodeJS.ErrnoException).code==='EADDRINUSE'
+          ? 'INSTITUTION_API_PORT_CONFLICT':'INSTITUTION_API_PORT_BIND_FAILED';
+        if(startup.mode===STARTUP_MODE.STRICT)throw new Error(code);
+        health={...health,ok:false,errorCode:code,
+          checks:[...health.checks.filter(check=>check.name!=='restricted-port'),
+            {name:'restricted-port',status:'FAILED',detail:code}]};
+        recordStartupHealth(store,health);
+      }
+    });
+    app.addHook('onClose',async()=>{await restrictedApp.close();});
+  }
 }

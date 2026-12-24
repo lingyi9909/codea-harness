@@ -19,6 +19,7 @@ import {existsSync,lstatSync,mkdirSync,chmodSync,realpathSync} from 'node:fs';
 import {dirname,isAbsolute,relative,sep} from 'node:path';
 import {AuthProblem} from './auth.ts';
 import {decodeSafeFailure} from './institution-failure-diagnostics.ts';
+import {redactDiagnosticText} from './institution/diagnostic-redaction.ts';
 import {
   DIAGNOSTIC_EVENT,
   INSTITUTION_ERROR_CODE,
@@ -600,11 +601,13 @@ export class InstitutionTaskStore {
    * 原生事件 ID 去重，避免重复时间线。
    */
   appendEvent(taskId: string, eventType: string, level: 'INFO' | 'WARN' | 'ERROR' = 'INFO', detail?: string, nativeEventId?: string): void {
+    // OM03：所有诊断文本在写入 SQLite 前统一脱敏；编码后的结构化失败已在生成时脱敏。
+    const safeDetail = detail === undefined
+      ? null
+      : detail.startsWith('SAFE_FAILURE_V1:') ? detail : redactDiagnosticText(detail).slice(0, 1024);
     this.db.prepare('INSERT OR IGNORE INTO institution_api_task_events ' +
       '(task_id,at,level,event_type,detail,native_event_id) VALUES (?,?,?,?,?,?)')
-      .run(taskId, Date.now(), level, eventType,
-        detail?.startsWith('SAFE_FAILURE_V1:') ? detail : detail?.slice(0, 1024) ?? null,
-        nativeEventId ?? null);
+      .run(taskId, Date.now(), level, eventType, safeDetail, nativeEventId ?? null);
   }
 
   /** 生命周期写入与诊断存储相互独立。 */
@@ -762,11 +765,11 @@ export class InstitutionTaskStore {
       " WHERE status IN ('QUEUED','RUNNING')").run(INSTITUTION_ERROR_CODE.SERVER_STOPPED, Date.now());
   }
 
-  /** 保存启动健康检查摘要（不关联单个任务，便于本机管理员排障）。 */
+  /** 保存启动健康检查摘要（不关联单个任务，便于本机管理员排障；入库前脱敏）。 */
   setStartupHealth(eventType: string, level: 'INFO' | 'WARN' | 'ERROR', detail: string): void {
     this.db.prepare("INSERT INTO institution_api_settings(key,value) VALUES('startup_health',?) " +
       "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-      .run(JSON.stringify({at: Date.now(), eventType, level, detail}));
+      .run(JSON.stringify({at: Date.now(), eventType, level, detail: redactDiagnosticText(detail)}));
   }
 
   /** 读取最近一次启动健康检查摘要。 */

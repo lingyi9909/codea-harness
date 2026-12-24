@@ -157,6 +157,22 @@ async function main(){
   const origin=env.HARNESS_PUBLIC_ORIGIN??'http://127.0.0.1:'+port;
   process.stdout.write('\n启动配置：端口 '+port+'；'+(env.HARNESS_HTTP_BIND==='0.0.0.0'?'局域网访问':'本机访问')+
     '；机构 Shell：'+(env.HARNESS_INSTITUTION_ALLOW_SHELL==='1'?'开放':'受限')+'\n');
+  // OM02：不新增必答项；仅展示当前机构接口访问边界，配置通过环境变量选择。
+  const institutionMode=env.HARNESS_INSTITUTION_API_PORT_MODE??'compatibility';
+  if(institutionMode==='restricted'){
+    const apiPort=parsePort(env.HARNESS_INSTITUTION_API_PORT);
+    if(apiPort===null)throw Error('无效机构 API 端口 HARNESS_INSTITUTION_API_PORT');
+    if(apiPort===port)throw Error('机构 API 受限端口不能与网页端口相同');
+    if(!(env.HARNESS_INSTITUTION_API_ALLOWED_IPS||env.HARNESS_INSTITUTION_API_AUTH_MODE==='service-token'))
+      throw Error('机构 API 受限模式缺少来源策略，请配置 HARNESS_INSTITUTION_API_ALLOWED_IPS 或 HARNESS_INSTITUTION_API_AUTH_MODE=service-token');
+    await ensurePortAvailable(apiPort,env.HARNESS_INSTITUTION_API_BIND??'0.0.0.0');
+    process.stdout.write('机构 B 平台独立受限端口：'+apiPort+
+      '（请用 Windows 防火墙仅放行授权 B 来源）\n');
+  }
+  else if(institutionMode==='compatibility')
+    process.stdout.write('机构 B 平台接口：兼容模式共用网页端口 '+port+'（共享端口尚未隔离，请限定防火墙来源）\n');
+  else if(institutionMode==='disabled')
+    process.stdout.write('机构 B 平台接口：已暂停（旧任务与数据保留）\n');
   process.stdout.write('本机访问：http://127.0.0.1:'+port+'/\n');
   if(env.HARNESS_HTTP_BIND==='0.0.0.0'){
     process.stdout.write('局域网工作台：'+origin+'/\n');

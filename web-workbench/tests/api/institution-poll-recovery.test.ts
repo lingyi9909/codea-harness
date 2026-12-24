@@ -193,14 +193,16 @@ test('a native completion event wakes the shared observer before slow polling fa
     assert.equal(failed?.failure?.toolCallId,'call-1');
     assert.equal(failed?.failure?.errorCode,'ETIMEDOUT');
     assert.equal(failed?.failure?.origin,'native-event');
-    assert.ok(failed?.failure?.rawError?.includes("token='super-secret-token'"),
-      'local maintenance diagnostics retain the original failure text');
+    assert.ok(!failed?.failure?.rawError?.includes('super-secret-token'),
+      'credentials must be redacted before persistence');
+    assert.ok(failed?.failure?.rawError?.includes("WHERE token='[REDACTED]'"),
+      'SQL structure and field names remain for troubleshooting');
     assert.ok(failed?.failure?.rawError?.includes('sensitive_table'));
     assert.equal(failed?.failure?.rawTruncated,false);
   }finally{service.close();await rm(root,{recursive:true,force:true});}
 });
 
-test('local admin diagnostics preserve native raw errors while retaining classification and old format support',()=>{
+test('local admin diagnostics redact credentials while retaining classification, SQL structure and old format support',()=>{
   const raw={type:'ToolExecutionError',code:'ETIMEDOUT',
     message:"SQL SELECT * FROM account WHERE password='p@ss123' and token='secret-value'; connect to 10.10.3.22 failed"};
   const a=makeSafeFailure(raw,'dbhub.query','call-abc','native-event');
@@ -210,10 +212,10 @@ test('local admin diagnostics preserve native raw errors while retaining classif
   assert.equal(a.toolCallId,'call-abc');
   const encoded=encodeSafeFailure(raw,'dbhub.query','call-abc','native-event');
   assert.ok(encoded.includes('account'));
-  assert.ok(encoded.includes('p@ss123'));
-  assert.ok(encoded.includes('secret-value'));
+  assert.ok(!encoded.includes('p@ss123'));
+  assert.ok(!encoded.includes('secret-value'));
   assert.ok(encoded.includes('10.10.3.22'));
-  assert.ok(decodeSafeFailure(encoded)?.rawError?.includes("password='p@ss123'"));
+  assert.ok(decodeSafeFailure(encoded)?.rawError?.includes("password='[REDACTED]'"));
   assert.equal(decodeSafeFailure(encoded)?.category,'TIMEOUT');
   assert.equal(decodeSafeFailure('an older tool label'),null);
   assert.equal(makeSafeFailure({message:'Access denied: EACCES'},'shell','call-2','worker').category,'PERMISSION');

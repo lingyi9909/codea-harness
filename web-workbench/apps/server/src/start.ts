@@ -25,6 +25,8 @@ import { createPool } from '../../../packages/storage/src/db.ts';
 import { runtimeConfig } from './config.ts';
 import { LocalAuth } from './auth.ts';
 import { createApp } from './app.ts';
+import { INSTITUTION_PORT_MODE, institutionAccessConfig } from './institution/access-config.ts';
+import { API_ROOT } from './institution/request-contract.ts';
 
 export async function startWorkbench(native?:Omit<SchedulerConfig,'pool'|'signal'>,localOnly=false,workspace?:string,multiUser=false,embeddedOnly=false){
   if(embeddedOnly){
@@ -37,6 +39,11 @@ export async function startWorkbench(native?:Omit<SchedulerConfig,'pool'|'signal
     throw new Error('FRONTEND_BUILD_MISSING: run npm run web:build from web-workbench before starting the local app.');
   const config=localOnly?{port:Number(process.env.HARNESS_HTTP_PORT??4176),mysql:null}:runtimeConfig();
   if(!Number.isInteger(config.port)||config.port<1024||config.port>65535)throw new Error('INVALID_LOOPBACK_PORT');
+  // 访问边界配置在启动早期校验：端口占用或来源策略缺失必须显式报错，不静默开放。
+  const institutionAccess=localOnly?institutionAccessConfig():undefined;
+  if(institutionAccess?.portMode===INSTITUTION_PORT_MODE.RESTRICTED&&
+    institutionAccess.restrictedPort===config.port)
+    throw new Error('INSTITUTION_API_PORT_CONFLICT');
   const listenHost=resolveListenHost(config.port);
   const pool=config.mysql?await createPool(config.mysql):undefined;
   const pageVisits=localOnly?new PageVisitStore():undefined;
@@ -75,6 +82,14 @@ export async function startWorkbench(native?:Omit<SchedulerConfig,'pool'|'signal
   if(!localOnly&&!multiUser)printCode(pairingCode);
   if(localEmbed)process.stdout.write('机构执行模式: '+(localEmbed.execution.institutionShellEnabled()?'共享服务（机构页 Shell 全放行；具有工作台进程操作系统权限，非工作目录沙箱；请保护访问入口）':localEmbed.execution.singleService()?'共享服务（Code Mode + 固定 TeamAI recall + DBHub 白名单；Shell 默认拒绝）':'隔离执行槽（按各自原生权限运行 Skill/MCP）')+'\n');
   process.stdout.write('工作台: http://127.0.0.1:'+config.port+'/\n场景配置: http://127.0.0.1:'+config.port+'/config\n机构报文排查: '+(localEmbed?.publicOrigin??('http://127.0.0.1:'+config.port))+'/embed/institution-message\n');
+  if(institutionAccess?.portMode===INSTITUTION_PORT_MODE.RESTRICTED)
+    process.stdout.write('机构 B 平台受限接口: http://'+institutionAccess.bindHost+':'+institutionAccess.restrictedPort+API_ROOT+
+      '（仅创建/查询；来源白名单 '+institutionAccess.allowedSources.join(',')+
+      (institutionAccess.authMode==='service-token'?' + 服务令牌':'')+'）\n');
+  else if(institutionAccess?.portMode===INSTITUTION_PORT_MODE.COMPATIBILITY)
+    process.stdout.write('兼容提示: 机构 B 接口与业务页面共用 '+config.port+' 端口（共享端口尚未隔离）；请通过 Windows 防火墙限定 B 来源，或设置 HARNESS_INSTITUTION_API_PORT_MODE=restricted 启用独立受限端口。\n');
+  else if(institutionAccess?.portMode===INSTITUTION_PORT_MODE.DISABLED)
+    process.stdout.write('机构 B 平台接口已暂停（已有任务与数据保全，不自动开放旧路由）。\n');
   }catch(error){await app?.close().catch(()=>{});await embedLocks?.end().catch(()=>{});await pool?.end().catch(()=>{});await localEmbed?.store.close().catch(()=>{});pageVisits?.close();throw error;}
 }
 async function main(){

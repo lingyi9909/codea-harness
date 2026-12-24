@@ -228,11 +228,11 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 
 - **能看到**：工具名称、工具调用 ID（如果原生事件提供）、原生错误类型、经过白名单处理的技术错误码、故障分类、规范化说明和下一步检查建议。
 - **来源**：优先接收 OpenCode 原生失败事件；事件流不可用时，从已存在的只读 `message.list` 快照中查找已失败的工具状态；也记录执行步骤及任务终态错误。来源标识会展示在诊断卡内。
-- **维护方要求（原文展示）**：本地管理员可查看原生工具错误原文，包括 `message`、`stack`、附带的错误字段和数据库/MCP/Shell 返回错误。原文**不做脱敏**，因此可能包含 SQL、路径、业务标识或凭证；按 7 天任务保留期保存在 SQLite，单条原始错误最多 128K 字符。若超限则标识截断。仅 C 本机管理员有权调用日志 API；B 对外 API 和普通 LAN 用户没有权限。不要将此类日志对外发布。
+- **维护方要求（入库前脱敏）**：本地管理员可查看原生工具错误详情，包括 `message`、`stack`、附带的错误字段和数据库/MCP/Shell 返回错误；保留 SQL 结构、表名、错误码、故障分类与堆栈路径以便排障。所有诊断文本在写入 SQLite 前统一处理密码、Token、Authorization、Bearer、Cookie、Secret 及连接串密码等凭证，将其替换为 `[REDACTED]`；按 7 天任务保留期保存，单条错误最多 128K 字符，超限则标识截断。仅 C 本机管理员有权调用日志 API；B 对外 API 和普通 LAN 用户没有权限。升级前已入库的历史日志不做追溯改写，不要将此类日志对外发布。
 - **不改变任务执行**：不会重发 Prompt、重试工具或改变既有 `SUCCEEDED`/`FAILED`/`UNKNOWN` 判定；一个工具失败不等于整个任务失败，原生会话可能自行恢复并继续执行。
 - **历史日志**：此前已存储的「工具调用失败」事件未保存错误对象，升级后不能补出原先不存在的具体原因；请用新包复现问题并抓取新的诊断记录。
 
-**内网验收案例**：MCP 连接超时/拒绝、权限拒绝、SQL 字段或表不存在、工具不存在以及无可识别错误类型；检查错误码/建议是否准确、原始错误堆栈/SQL 是否在本机管理员详情中可见、不同任务是否隔离、B 对外 API/普通 LAN 是否被禁止读取、原业务执行结果不受影响。
+**内网验收案例**：MCP 连接超时/拒绝、权限拒绝、SQL 字段或表不存在、工具不存在以及无可识别错误类型；检查错误码/建议是否准确、脱敏后的错误堆栈与 SQL 结构是否在本机管理员详情中可见且不含凭证、不同任务是否隔离、B 对外 API/普通 LAN 是否被禁止读取、原业务执行结果不受影响。
 
 ## 12. 机构 API 的 Skill 发现与失败区分
 
@@ -247,3 +247,24 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 管理员任务诊断新增 `SKILL_LOOKUP_RESULT`、`SKILL_LOOKUP_RETRY`、`SKILL_LOOKUP_RECOVERED`、`SKILL_LOOKUP_UNAVAILABLE`。匹配结果仅记录配置 Skill 名称、工作目录 SHA-256 指纹前 16 位、尝试序号、列表总数和同名数量；不保存真实目录、Skill 内容或完整列表。对比成功与失败任务的指纹和数量，可区分运行目录变化、列表暂时缺失和同名冲突。
 
 重查发生在创建 Session、投递 Prompt 之前，不使用跨任务缓存 ID，也不自动重跑已失败的任务。持续 HTTP/网络错误保留原失败分类；停止服务会取消尚未开始的重查。此调整只覆盖机构 B API；普通对话与页面入口的执行逻辑沿用原实现。现场偶发问题的具体触发原因仍需结合新版任务诊断确认。
+
+## 13. 访问边界与独立受限端口（OM02）
+
+保留 B 后端通过 Windows 工作台所在电脑 IP + 网页端口直连的兼容路径；现有启动命令无需任何新增必答项。通过以下环境变量选择访问边界，主实例与独立端口共用同一任务管理器、幂等域与 SQLite 租约：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HARNESS_INSTITUTION_API_PORT_MODE` | `compatibility` | `compatibility`（共享端口兼容）/ `restricted`（独立受限端口）/ `disabled`（暂停 B 接口，保全旧任务） |
+| `HARNESS_INSTITUTION_API_PORT` | 无 | `restricted` 模式必填，独立监听端口（1024–65535），不得与网页端口相同 |
+| `HARNESS_INSTITUTION_API_BIND` | `0.0.0.0` | 独立端口监听 IPv4 地址；Windows 直连场景一般保持默认并配合防火墙 |
+| `HARNESS_INSTITUTION_API_ALLOWED_IPS` | 空 | 独立端口来源 IPv4 / CIDR 白名单（逗号分隔），只认真实 TCP 对端，不信任 `X-Forwarded-For` |
+| `HARNESS_INSTITUTION_API_AUTH_MODE` | `none` | `none` 或 `service-token`（`Authorization: Bearer <token>`，按摘要恒定时间比较） |
+| `HARNESS_INSTITUTION_API_SERVICE_TOKEN` | 无 | `service-token` 模式必填，至少 16 字符，不写日志或数据库 |
+| `HARNESS_INSTITUTION_API_STARTUP_MODE` | `isolated` | `isolated` 仅隔离机构模块；`strict` 在租约/端口冲突时中断启动 |
+| `HARNESS_INSTITUTION_API_ENABLED` | `1` | 设为 `0` 时纯页面实例不抢 SQLite 租约、不执行恢复 |
+
+约束与验收：
+- `restricted` 模式必须配置来源 IP 白名单或服务令牌之一，否则显式报 `INSTITUTION_API_SOURCE_POLICY_REQUIRED`；端口占用报 `INSTITUTION_API_PORT_CONFLICT`，绝不自动回退到共享端口暴露 B 路由。
+- 独立受限端口只开放 POST 创建与 GET 查询两条 V1 路由，不提供管理接口、嵌入页或静态资源；本机管理员可通过 `/api/v1/institution-startup-health` 查看启动检查、`sharedPortIsolated` 与受限端口状态。
+- 兼容模式下健康检查明确报告 `SHARED_PORT_NOT_ISOLATED`；上线前须核实 B 后端实际来源 IP、是否共享 NAT，并由 Windows 防火墙按来源 IP 放行。共享出口无法区分来源时启用 `service-token` 或受控代理，不得仅信任 `X-Workbench-User-Id` 请求头。
+- 切换步骤：先用旧端口创建任务，切换至受限端口后用原 `taskId` 查回，以相同 `requestId` 重放不重复执行、异参仍返回 409；确认后再关闭网页端口的两条 B 路由。回退时设为 `disabled` 可暂停新建并保全在途任务，禁止故障自动开放旧路由。
