@@ -1,0 +1,287 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {AuthProblem,LocalAuth} from '../../apps/server/src/auth.ts';
+import {SceneConfigStore} from '../../apps/server/src/scene-config.ts';
+import {SceneAccessStore} from '../../apps/server/src/scene-access.ts';
+import {ExecutionRegistry} from '../../apps/server/src/execution-registry.ts';
+import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store.ts';
+import {InstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
+import {InstitutionExecutionState} from '../../apps/server/src/institution/execution-state.ts';
+import {
+  EXECUTION_VERDICT,
+  INSTITUTION_ERROR_CODE,
+} from '../../apps/server/src/institution/constants.ts';
+import type {chatConnection} from '../../apps/server/src/modules/chat/connection.ts';
+
+type Scenario =
+  | 'failed-with-old-reply'
+  | 'interrupted-with-old-reply'
+  | 'staged-reply'
+  | 'no-evidence-conclusion'
+  | 'binary-error'
+  | 'tool-recovery'
+  | 'no-match-with-evidence'
+  | 'form-required'
+  | 'sensitive-form-required'
+  | 'permission-required'
+  | 'truncated-result';
+
+const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
+  id: 'part-' + name,
+  type: 'tool',
+  tool: name,
+  callID: 'call-' + name,
+  state: {status},
+});
+
+const assistantMessage = (text: string, extra: Record<string, unknown> = {}) => ({
+  id: 'assistant-' + Math.random().toString(36).slice(2),
+  type: 'assistant',
+  finish: 'stop',
+  time: {completed: Date.now()},
+  content: [{type: 'text', text}, queryToolPart()],
+  ...extra,
+});
+
+async function runScenario(scenario: Scenario) {
+  const root = await mkdtemp(join(tmpdir(), 'institution-outcome-'));
+  const workspace = join(root, 'project');
+  await mkdir(workspace);
+  const sceneConfig = new SceneConfigStore(workspace);
+  await sceneConfig.initialize();
+  const saved = sceneConfig.read();
+  await sceneConfig.save({...saved.config, scenes: {...saved.config.scenes,
+    'institution-message': {directory: workspace, executor: {type: 'skill', name: 'institution-log-query'}},
+  }}, saved.revision);
+  const db = join(root, 'tasks.sqlite');
+  const tasks = new InstitutionTaskStore(db, workspace);
+  let prompts = 0;
+  let nativeEventsEmitted = 0;
+  let submitted = false;
+
+  const native = {
+    event: {subscribe: async function* ({signal}: {signal: AbortSignal}) {
+      while (!submitted && !signal.aborted) {
+        await delay(5);
+      }
+      if (signal.aborted) {
+        return;
+      }
+      await delay(20);
+      nativeEventsEmitted++;
+      if (scenario === 'failed-with-old-reply') {
+        yield {id: 'evt-failed', type: 'session.execution.failed', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+      } else if (scenario === 'interrupted-with-old-reply') {
+        yield {id: 'evt-interrupted', type: 'session.execution.interrupted', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+      } else if (scenario === 'form-required' || scenario === 'sensitive-form-required') {
+        yield {id: 'evt-form', type: 'form.created', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+      } else if (scenario !== 'permission-required') {
+        // 只有确定性终态场景发出整轮成功事件；permission-required 保持等待。
+        yield {id: 'evt-succeeded', type: 'session.execution.succeeded', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+      }
+      while (!signal.aborted) {
+        await delay(20);
+      }
+    }},
+    skill: {list: async () => ({location: {directory: workspace},
+      data: [{id: 'skill-id', name: 'institution-log-query'}]})},
+    model: {list: async () => ({data: [{id: 'kimi', name: 'Kimi', providerID: 'private', enabled: true}]})},
+    session: {
+      create: async (input: {location: unknown; permissions: unknown}) => ({
+        id: 'native-session-outcome', location: input.location, permissions: input.permissions,
+      }),
+      prompt: async () => {
+        prompts++;
+        submitted = true;
+        return {id: 'accepted'};
+      },
+      active: async () => ({}),
+      inbox: {list: async () => []},
+      interrupt: async () => ({interrupted: true}),
+      remove: async () => ({}),
+      form: {
+        list: async () => {
+          if (scenario === 'form-required') {
+            return [{id: 'form-1', sessionID: 'native-session-outcome', title: '人工确认',
+              fields: [{key: 'confirm', title: '请确认继续', required: true}]}];
+          }
+          if (scenario === 'sensitive-form-required') {
+            return [{id: 'form-2', sessionID: 'native-session-outcome', title: '登录认证',
+              fields: [{key: 'password', title: '密码', required: true}]}];
+          }
+          return [];
+        },
+      },
+    },
+    message: {list: async () => {
+      const messages: Array<Record<string, unknown>> = [];
+      if (scenario === 'failed-with-old-reply' || scenario === 'interrupted-with-old-reply') {
+        messages.push(assistantMessage('正在查询，请稍候'));
+        messages.push({id: 'idle-old', type: 'idle', outcome: 'succeeded', time: {created: Date.now()}});
+      } else if (scenario === 'staged-reply') {
+        messages.push(assistantMessage('正在查询，请稍候', {content: [{type: 'text', text: '正在查询，请稍候'}]}));
+      } else if (scenario === 'no-evidence-conclusion') {
+        messages.push(assistantMessage('查询权限不足，未能完成排查。',
+          {content: [{type: 'text', text: '查询权限不足，未能完成排查。'}]}));
+      } else if (scenario === 'binary-error') {
+        messages.push(assistantMessage('', {
+          error: {name: 'ToolExecutionError', message: 'native failure'},
+          content: [{type: 'text', text: ''}],
+        }));
+      } else if (scenario === 'tool-recovery') {
+        messages.push({id: 'tool-failed-msg', type: 'assistant', finish: 'tool-calls',
+          time: {completed: Date.now()},
+          content: [queryToolPart('dbhub_execute_sql', 'error')]});
+        messages.push(assistantMessage('已核验 3 条异常报文，原因如下：网关超时。'));
+      } else if (scenario === 'no-match-with-evidence') {
+        messages.push(assistantMessage('已完成查询，未查询到匹配报文，共 0 条。'));
+      } else if (scenario === 'truncated-result') {
+        messages.push(assistantMessage('结论开始：' + '报'.repeat(70000)));
+      }
+      return {data: messages};
+    }},
+    permission: {list: async () => scenario === 'permission-required'
+      ? [{id: 'perm-1', sessionID: 'native-session-outcome', action: 'execute'}]
+      : []},
+  };
+  const connection = async () => native as unknown as Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
+  const execution = new ExecutionRegistry([], async () => connection(), {
+    workspace,
+    singleServiceIdentity: 'single:' + 'e'.repeat(64),
+  });
+  const service = new InstitutionIntegration({clientId: 'platform-b', databasePath: db}, {
+    workspace, sceneConfig, sceneAccess: new SceneAccessStore(workspace),
+    auth: new LocalAuth('unused', 4176), execution, nativeConnection: connection,
+  }, tasks);
+  try {
+    const taskId = service.create('user-hash', 'request-1', '2026-12-20',
+      '000123', 'gateway-service', 'customer-001').data.taskId;
+    const start = Date.now();
+    let final: {status: string; errorCode: string | null; result: {summary: string} | null} | undefined;
+    while (Date.now() - start < 12000) {
+      final = service.get('user-hash', taskId);
+      if (['SUCCEEDED', 'FAILED', 'UNKNOWN'].includes(final.status)) {
+        break;
+      }
+      await delay(25);
+    }
+    const events = tasks.eventsAdmin(taskId, 0, 100).items;
+    return {final, events, prompts, nativeEventsEmitted, elapsedMs: Date.now() - start, taskId};
+  } finally {
+    service.close();
+    await rm(root, {recursive: true, force: true});
+  }
+}
+
+test('AG01 状态机：去重、乱序、旧轮事件不得回退终态', () => {
+  const state = new InstitutionExecutionState();
+  const baseline = {sessionID: 's1', submittedAt: 10000,
+    baselineMessageIds: new Set(['old-msg']), baselineEventIds: new Set(['old-evt'])};
+  state.beginRound(baseline);
+
+  // 早于本轮的事件和旧消息不影响本轮。
+  state.observeNativeEvent({id: 'old-evt', type: 'session.execution.succeeded', created: 9000, sessionID: 's1'});
+  state.observeNativeEvent({id: 'another-session', type: 'session.execution.failed', created: 10001, sessionID: 's2'});
+  const initial = state.observeSnapshot({messages: [], active: true, inboxCount: 0, permissions: [], forms: []});
+  assert.equal(initial.verdict, EXECUTION_VERDICT.CONTINUE);
+
+  // 先收到成功事件，再收到本轮失败事件：失败优先。
+  state.observeNativeEvent({id: 'e1', type: 'session.execution.succeeded', created: 10001, sessionID: 's1'});
+  state.observeNativeEvent({id: 'e2', type: 'session.execution.failed', created: 10002, sessionID: 's1'});
+  const failed = state.observeSnapshot({messages: [], active: false, inboxCount: 0, permissions: [], forms: []});
+  assert.equal(failed.verdict, EXECUTION_VERDICT.FAILED);
+  assert.equal(failed.errorCode, INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED);
+
+  // 重复的失败事件与迟到的成功事件、成功快照均不得改写 FAILED。
+  state.observeNativeEvent({id: 'e2', type: 'session.execution.failed', created: 10002, sessionID: 's1'});
+  state.observeNativeEvent({id: 'e3', type: 'session.execution.succeeded', created: 10003, sessionID: 's1'});
+  const stable = state.observeSnapshot({messages: [], active: false, inboxCount: 0, permissions: [], forms: []});
+  assert.equal(stable.verdict, EXECUTION_VERDICT.FAILED);
+
+  // 单个工具失败不应升级为整轮失败。
+  const recovered = new InstitutionExecutionState();
+  recovered.beginRound(baseline);
+  recovered.observeNativeEvent({id: 't1', type: 'session.tool.failed', created: 10001, sessionID: 's1'});
+  recovered.observeNativeEvent({id: 't2', type: 'session.tool.success', created: 10002,
+    sessionID: 's1', toolName: 'dbhub_execute_sql'});
+  const done = recovered.observeSnapshot({messages: [
+    {id: 'm1', type: 'assistant', time: {completed: 10003}, finish: 'stop',
+      content: [{type: 'text', text: '已完成查询，共 1 条异常记录。'}]},
+  ], active: false, inboxCount: 0, permissions: [], forms: []});
+  assert.equal(done.verdict, EXECUTION_VERDICT.SUCCEEDED);
+});
+
+test('AG05 整轮失败或中断优先于已完成的中间回复', {timeout: 20000}, async () => {
+  for (const scenario of ['failed-with-old-reply', 'interrupted-with-old-reply'] as const) {
+    const value = await runScenario(scenario);
+    assert.equal(value.final?.status, 'FAILED', scenario);
+    assert.equal(value.prompts, 1, scenario);
+    assert.equal(value.final?.result, null, scenario);
+    assert.ok(value.final?.errorCode, scenario);
+  }
+});
+
+test('AG05 阶段性回复与缺少查询证据的结论不得误判成功', {timeout: 20000}, async () => {
+  for (const scenario of ['staged-reply', 'no-evidence-conclusion'] as const) {
+    const value = await runScenario(scenario);
+    assert.equal(value.final?.status, 'UNKNOWN', scenario);
+    assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED, scenario);
+    assert.equal(value.prompts, 1, scenario);
+    assert.ok(value.elapsedMs < 9000, scenario + ' must not wait the full 10-minute timeout');
+    assert.ok(value.events.some(event => event.eventType === 'RESULT_EVIDENCE_MISSING'), scenario);
+  }
+});
+
+test('AG05 单个工具失败允许恢复，有查询证据时判定成功', {timeout: 20000}, async () => {
+  const value = await runScenario('tool-recovery');
+  assert.equal(value.final?.status, 'SUCCEEDED');
+  assert.equal(value.prompts, 1);
+  assert.match(value.final?.result?.summary ?? '', /网关超时/);
+});
+
+test('AG05 已查询且确无匹配报文是合法的无数据成功', {timeout: 20000}, async () => {
+  const value = await runScenario('no-match-with-evidence');
+  assert.equal(value.final?.status, 'SUCCEEDED');
+  assert.match(value.final?.result?.summary ?? '', /未查询到匹配报文/);
+});
+
+test('AG05 已完成原生 assistant 错误判定为 FAILED', {timeout: 20000}, async () => {
+  const value = await runScenario('binary-error');
+  assert.equal(value.final?.status, 'FAILED');
+  assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED);
+  assert.equal(value.prompts, 1);
+});
+
+test('AG05 原生表单与权限阻断终止 B 任务且不落表单内容', {timeout: 25000}, async () => {
+  const form = await runScenario('form-required');
+  assert.equal(form.final?.status, 'FAILED');
+  assert.equal(form.final?.errorCode, INSTITUTION_ERROR_CODE.FORM_REQUIRED);
+  assert.equal(form.prompts, 1);
+  assert.ok(form.events.some(event => event.eventType === 'FORM_REQUIRED'));
+  assert.equal(JSON.stringify(form.events).includes('请确认继续'), false, 'form content must never be stored');
+
+  const sensitive = await runScenario('sensitive-form-required');
+  assert.equal(sensitive.final?.status, 'FAILED');
+  assert.equal(sensitive.final?.errorCode, INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED);
+  assert.equal(JSON.stringify(sensitive.events).includes('password'), false);
+
+  const permission = await runScenario('permission-required');
+  assert.equal(permission.final?.status, 'FAILED');
+  assert.equal(permission.final?.errorCode, INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED);
+  assert.equal(permission.prompts, 1);
+});
+
+test('AG05 超长结论截断时写入明确诊断', {timeout: 20000}, async () => {
+  const value = await runScenario('truncated-result');
+  assert.equal(value.final?.status, 'SUCCEEDED');
+  assert.equal(value.final?.result?.summary.length, 65536);
+  assert.ok(value.events.some(event => event.eventType === 'RESULT_TRUNCATED'));
+});

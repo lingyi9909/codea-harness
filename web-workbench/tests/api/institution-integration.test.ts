@@ -144,10 +144,14 @@ test('B creates and reads only its own institution result; admin usage is separa
         prompt:async(input:{sessionID:string;text:string;skills:unknown;delivery:string})=>{
           calls.prompt=input;
           calls.count++;
-          results.set(input.sessionID,[{
-            id:'assistant-answer',type:'assistant',finish:'stop',time:{completed:Date.now()},
-            content:[{type:'text',text:'报文 0000123 的最终排查结论'}],
-          }]);
+          results.set(input.sessionID,[
+            {id:'tool-call',type:'assistant',finish:'tool-calls',time:{completed:Date.now()},
+              content:[{type:'tool',tool:'dbhub_execute_sql',callID:'call-1',state:{status:'success'}}]},
+            {
+              id:'assistant-answer',type:'assistant',finish:'stop',time:{completed:Date.now()},
+              content:[{type:'text',text:'报文 0000123 的最终排查结论'}],
+            },
+          ]);
           return {id:'accepted'};
         },
         active:async()=>({}),inbox:{list:async()=>[]},

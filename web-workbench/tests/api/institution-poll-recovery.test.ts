@@ -50,6 +50,7 @@ async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream
         content:[
           ...(mode==='stream-failed'?[{id:'snapshot-part-1',type:'tool',tool:'dbhub',
             state:{status:'error',error:{code:'ECONNREFUSED',message:'connect ECONNREFUSED 10.1.2.3'}}}]:[]),
+          {id:'snapshot-query-1',type:'tool',tool:'dbhub_execute_sql',callID:'call-ok',state:{status:'success'}},
           {type:'text',text:mode==='native-error'?'':'实际排查结果'}]}]};
     }},
     permission:{list:async()=>[]},
@@ -153,8 +154,12 @@ test('a native completion event wakes the shared observer before slow polling fa
       active:async()=>{polls++;return completed?{}:{'native-session-1':true};},
       inbox:{list:async()=>[]},interrupt:async()=>({interrupted:true}),remove:async()=>({}),
     },
-    message:{list:async()=>({data:completed?[{id:'done',type:'assistant',
-      finish:'stop',time:{completed:Date.now()},content:[{type:'text',text:'有效结论'}]}]:[]})},
+    message:{list:async()=>({data:completed?[
+      {id:'tool-done',type:'assistant',finish:'tool-calls',time:{completed:Date.now()},
+        content:[{type:'tool',tool:'dbhub_execute_sql',callID:'call-done',state:{status:'success'}}]},
+      {id:'done',type:'assistant',
+        finish:'stop',time:{completed:Date.now()},content:[{type:'text',text:'有效结论'}]},
+    ]:[]})},
     permission:{list:async()=>[]},
   };
   const connection=async()=>native as unknown as Awaited<ReturnType<ReturnType<typeof chatConnection>>>;

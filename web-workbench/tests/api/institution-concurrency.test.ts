@@ -52,10 +52,14 @@ test('bounded concurrency 3/5/10/15, user aggregation, restart persistence and A
         active:async()=>({}),inbox:{list:async()=>[]},remove:async()=>({}),
         interrupt:async()=>({interrupted:true}),
       },
-      message:{list:async({sessionID}:{sessionID:string})=>({data:completed.has(sessionID)?[{
-        id:'answer',type:'assistant',finish:'stop',time:{completed:Date.now()},
-        content:[{type:'text',text:'完成 '+sessionID}],
-      }]:[]})},
+      message:{list:async({sessionID}:{sessionID:string})=>({data:completed.has(sessionID)?[
+        {id:'tool-'+sessionID,type:'assistant',finish:'tool-calls',time:{completed:Date.now()},
+          content:[{type:'tool',tool:'dbhub_execute_sql',callID:'call-'+sessionID,state:{status:'success'}}]},
+        {
+          id:'answer',type:'assistant',finish:'stop',time:{completed:Date.now()},
+          content:[{type:'text',text:'完成 '+sessionID}],
+        },
+      ]:[]})},
       permission:{list:async()=>[]},
     };
     const connection=async()=>native as unknown as Awaited<ReturnType<ReturnType<typeof chatConnection>>>;

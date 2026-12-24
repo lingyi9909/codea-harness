@@ -45,8 +45,12 @@ async function execute(readCatalog:ReadCatalog,count=1){
       prompt:async(input:{sessionID:string;skills:{id:string}[]})=>{prompts.push(input);return {id:'accepted'};},
       active:async()=>({}),inbox:{list:async()=>[]},remove:async()=>({}),interrupt:async()=>({interrupted:true}),
     },
-    message:{list:async()=>({data:[{id:'answer',type:'assistant',finish:'stop',
-      time:{completed:Date.now()},content:[{type:'text',text:'实际排查结果'}]}]})},
+    message:{list:async()=>({data:[
+      {id:'tool-call',type:'assistant',finish:'tool-calls',time:{completed:Date.now()},
+        content:[{type:'tool',tool:'dbhub_execute_sql',callID:'call-1',state:{status:'success'}}]},
+      {id:'answer',type:'assistant',finish:'stop',
+        time:{completed:Date.now()},content:[{type:'text',text:'实际排查结果'}]},
+    ]})},
     permission:{list:async()=>[]},
   };
   const connection=async()=>native as unknown as Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
