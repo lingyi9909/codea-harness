@@ -46,6 +46,14 @@ export const RECOVERY_PHASE = {
 } as const;
 export type RecoveryPhase = (typeof RECOVERY_PHASE)[keyof typeof RECOVERY_PHASE];
 
+/** R11：运行期执行配置读取状态，供管理员健康检查与排障。 */
+export type ConfigRecoveryHealth = {
+  available: boolean;
+  errorCode: string | null;
+  attempt: number;
+  nextRetryMs: number;
+};
+
 export type InstitutionStartupHealth = {
   enabled: boolean;
   ok: boolean;
@@ -55,6 +63,7 @@ export type InstitutionStartupHealth = {
   checks: StartupCheck[];
   errorCode: string | null;
   sharedPortIsolated: boolean;
+  configRecovery?: ConfigRecoveryHealth;
 };
 
 /** 读取启动开关与故障隔离策略；默认兼容原有单服务启动命令。 */
@@ -137,6 +146,19 @@ export function recoveryHealthCheck(phase: RecoveryPhase): StartupCheck {
       return {name: 'recovery', status: 'DEGRADED', detail: 'RECOVERY_SCAN_PENDING'};
   }
 }
+
+/** R11：运行期配置瞬断时把退避状态与处理策略暴露给管理员健康检查。 */
+export function configRecoveryHealthCheck(state: ConfigRecoveryHealth): StartupCheck {
+  return {
+    name: 'execution-config',
+    status: state.available ? 'READY' : 'DEGRADED',
+    detail: state.available ? 'EXECUTION_CONFIG_READY' :
+      (state.errorCode ?? INSTITUTION_CONFIG_UNAVAILABLE_DETAIL) +
+        ';BACKOFF_MS=' + state.nextRetryMs + ';ACTION=CHECK_OPENCODE_AND_SKILL_MODEL_CONFIG',
+  };
+}
+
+const INSTITUTION_CONFIG_UNAVAILABLE_DETAIL = 'EXECUTION_CONFIG_UNAVAILABLE';
 
 /** 记录启动健康结果到任务诊断；数据库不可用时静默跳过。 */
 export function recordStartupHealth(store: InstitutionTaskStore | undefined, health: InstitutionStartupHealth): void {

@@ -357,11 +357,13 @@ export class InstitutionExecutionState {
         reason: 'EMPTY_ANSWER',
       });
     }
-    if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE) {
+    if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE ||
+      businessOutcome === BUSINESS_OUTCOME.PARTIAL) {
+      // 部分取证成功与证据不足均不得对外报成功；保留明确诊断原因以便区分。
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
-        reason: 'INSUFFICIENT_EVIDENCE',
+        reason: businessOutcome === BUSINESS_OUTCOME.PARTIAL ? 'PARTIAL_EVIDENCE' : 'INSUFFICIENT_EVIDENCE',
         answer,
         evidence,
       });

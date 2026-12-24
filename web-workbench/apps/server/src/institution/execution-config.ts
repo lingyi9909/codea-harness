@@ -1,17 +1,21 @@
 /**
- * 有效执行配置解析、缓存与一致性校验（R4）。
+ * 有效执行配置解析、缓存与一致性校验（R4 / R11）。
  *
  * 业务背景：
  * - 服务运行期间管理员可能切换模型、Provider、Skill 或绑定目录。
  * - 若入队时仅沿用启动阶段指纹，而实际投递使用了新配置，则数据库记录与真实执行不一致，
  *   恢复对账也会误判配置漂移。
+ * - R11：旧实现先调用远端 skill.list/model.list 再拼缓存键，缓存永远无法命中；
+ *   本地输入未变化时直接复用已解析配置，显著减少同一批任务的远程读取次数。
  *
  * 设计原则（Java 阅读提示，可类比带失效键的 ConfigurationResolver）：
  * 1. 每次入队、领取和执行前都基于当前有效配置解析 Skill/模型/目录/权限，
  *    指纹由实际投递使用的字段计算，确保「记录 = 校验 = 投递」完全一致。
- * 2. 允许 1 秒内的进程内缓存，但缓存键覆盖全部解析结果；
- *    任意字段变化都会立即换键重算，不存在旧配置缓存漂移。
- * 3. 已有指纹与当前有效指纹不一致时明确 RECOVERY_DRIFT，拒绝按新配置执行旧任务。
+ * 2. 缓存键只由本地配置（场景绑定、权限、Shell 策略、模型环境变量）构成，
+ *    命中时不再请求 OpenCode；任一本地字段变化立即换键重算。
+ * 3. 显式刷新（HTTP 创建入口、调度前与配置恢复探测）使用 fresh=true 强制重读远端，
+ *    同一任务执行前的 verify() 复用刚解析的配置，避免重复远程请求。
+ * 4. 已有指纹与当前有效指纹不一致时明确 RECOVERY_DRIFT，拒绝按新配置执行旧任务。
  */
 import {AuthProblem} from '../auth.ts';
 import {applyToolPolicy, type SceneAccessStore} from '../scene-access.ts';
@@ -44,7 +48,7 @@ export type ExecutionConfigDeps = {
   note?: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
 };
 
-/** 1 秒内的同配置复用；键包含全部解析结果，配置变更立即失效。 */
+/** 1 秒内的同本地配置复用；fresh 刷新会绕过本缓存，不牺牲配置实时性。 */
 const CACHE_TTL_MS = 1000;
 
 export class ExecutionConfigResolver {
@@ -55,8 +59,30 @@ export class ExecutionConfigResolver {
     this.deps = deps;
   }
 
-  /** 解析当前真正会用于投递的有效执行配置。 */
-  async resolve(client: NativeClient, taskId = 'startup'): Promise<ResolvedExecutionConfig> {
+  /** 只读取本地配置生成缓存键；不得包含任何需要调用 OpenCode 的字段。 */
+  private localCacheKey(): string {
+    const effective = effectiveSceneBinding(this.deps.sceneConfig, 'institution-message');
+    const binding = effective.binding;
+    const permissions = applyToolPolicy(
+      this.deps.execution.permissions(),
+      this.deps.sceneAccess.policy('institution-message'),
+    );
+    const allowInstitutionShell = this.deps.execution.institutionShellEnabled();
+    return JSON.stringify([
+      this.deps.clientId,
+      this.deps.workspace,
+      binding.directory,
+      binding.executor.type,
+      binding.executor.name,
+      effective.source,
+      process.env.HARNESS_INSTITUTION_API_MODEL_ID?.trim() ?? '',
+      permissions,
+      allowInstitutionShell,
+    ]);
+  }
+
+  /** 仅在缓存未命中或显式强制刷新时请求 Skill/模型列表。 */
+  private async compute(client: NativeClient, taskId: string, key: string): Promise<ResolvedExecutionConfig> {
     const effective = effectiveSceneBinding(this.deps.sceneConfig, 'institution-message');
     const binding = effective.binding;
     if (binding.executor.type !== 'skill') {
@@ -78,24 +104,6 @@ export class ExecutionConfigResolver {
       this.deps.sceneAccess.policy('institution-message'),
     );
     const allowInstitutionShell = this.deps.execution.institutionShellEnabled();
-
-    // 缓存键覆盖全部影响指纹与投递的字段；任一变化立即失效并重新计算。
-    const key = JSON.stringify([
-      this.deps.clientId,
-      this.deps.workspace,
-      binding.directory,
-      binding.executor.type,
-      binding.executor.name,
-      effective.source,
-      resolvedSkill.id,
-      model.providerID,
-      model.id,
-      permissions,
-      allowInstitutionShell,
-    ]);
-    if (this.cache && this.cache.key === key && Date.now() - this.cache.at < CACHE_TTL_MS) {
-      return this.cache.value;
-    }
     const value: ResolvedExecutionConfig = {
       fingerprint: computeRecoveryFingerprint({
         clientId: this.deps.clientId,
@@ -115,8 +123,24 @@ export class ExecutionConfigResolver {
       model: {id: model.id, providerID: model.providerID},
       permissions,
     };
-    this.cache = {key, at: Date.now(), value};
+    // 解析期间本地配置若已变化，不写入缓存，避免旧解析结果被后续 verify 复用。
+    if (this.localCacheKey() === key) {
+      this.cache = {key, at: Date.now(), value};
+    }
     return value;
+  }
+
+  /** 解析当前真正会用于投递的有效执行配置；fresh=true 强制重读远端。 */
+  async resolve(
+    client: NativeClient,
+    taskId = 'startup',
+    options: {fresh?: boolean} = {},
+  ): Promise<ResolvedExecutionConfig> {
+    const key = this.localCacheKey();
+    if (!options.fresh && this.cache && this.cache.key === key && Date.now() - this.cache.at < CACHE_TTL_MS) {
+      return this.cache.value;
+    }
+    return this.compute(client, taskId, key);
   }
 
   /** 执行前一致性校验：实际配置与任务入队指纹必须一致。 */

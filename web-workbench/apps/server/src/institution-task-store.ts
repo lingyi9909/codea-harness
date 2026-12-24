@@ -584,6 +584,37 @@ export class InstitutionTaskStore {
     );
   }
 
+  /** 读取排队中的任务 ID（有界），用于配置不可用时写入明确诊断，避免无解释的 QUEUED。 */
+  queuedTaskIds(limit = 50): string[] {
+    return (this.db.prepare("SELECT id FROM institution_api_tasks WHERE status='QUEUED' " +
+      'ORDER BY created_at,id LIMIT ?').all(limit) as Array<{id: string}>).map(row => row.id);
+  }
+
+  /**
+   * 数据库层幂等预检（R12）：在读取 OpenCode 配置前识别已存在的同 requestId 任务。
+   * 相同参数返回原任务；不同参数抛出 409，与 create() 的并发事务校验保持一致。
+   */
+  existingByRequest(
+    clientId: string,
+    userHash: string,
+    requestId: string,
+    day: string,
+    msgSn: string,
+    gatewayServiceName: string,
+  ): TaskRow | undefined {
+    const payloadHash = DIGEST(JSON.stringify([day, msgSn, gatewayServiceName]));
+    const row = this.db.prepare(
+      'SELECT * FROM institution_api_tasks WHERE client_id=? AND user_hash=? AND request_id=?',
+    ).get(clientId, userHash, requestId) as TaskRow | undefined;
+    if (!row || row.created_at < Date.now() - RETENTION_MS) {
+      return undefined;
+    }
+    if (row.payload_hash !== payloadHash) {
+      throw new AuthProblem(409, 'REQUEST_ID_PAYLOAD_CONFLICT');
+    }
+    return row;
+  }
+
   /**
    * 从队列领取最早的有效任务：QUEUED -> RUNNING（R4/R5）。
    * Java 类比：带状态条件的 CAS 更新；只有 UPDATE changes===1 的调用者领取成功。

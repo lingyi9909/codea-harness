@@ -66,12 +66,18 @@ import {
   RECOVERY_PHASE,
   STARTUP_MODE,
   checkInstitutionPrerequisites,
+  configRecoveryHealthCheck,
   handleInstitutionStartupFailure,
   institutionStartupConfig,
   recordStartupHealth,
   recoveryHealthCheck,
 } from './institution/startup.ts';
-import type {InstitutionStartupHealth,InstitutionStartupConfig,RecoveryPhase} from './institution/startup.ts';
+import type {
+  ConfigRecoveryHealth,
+  InstitutionStartupHealth,
+  InstitutionStartupConfig,
+  RecoveryPhase,
+} from './institution/startup.ts';
 import {institutionAccessConfig} from './institution/access-config.ts';
 import type {InstitutionAccessConfig} from './institution/access-config.ts';
 import {ADMIN_ROOT, institutionPrompt, taskIdPattern, validId} from './institution/request-contract.ts';
@@ -157,6 +163,10 @@ export class InstitutionIntegration {
   private readonly configResolver: ExecutionConfigResolver;
   /** 启动配置不可用（如 Skill/模型未就绪）时禁止领取新任务，等待人工修复后重启。 */
   private startupDegraded = false;
+  /** R11：运行期配置读取瞬断的有界退避恢复调度；不阻塞队列，也不绕过指纹校验。 */
+  private configRecoveryTimer?: ReturnType<typeof setTimeout>;
+  private configRetryAttempt = 0;
+  private configUnavailableCode: string | null = null;
   /** R5：恢复阶段（扫描完成 / Session 对账中 / 全部完成），不得提前报告恢复完成。 */
   private recoveryPhase: RecoveryPhase = RECOVERY_PHASE.PENDING;
   private onRecoveryHealthChange?: () => void;
@@ -182,8 +192,90 @@ export class InstitutionIntegration {
   /** 实时解析当前有效执行配置（Skill/模型/Provider/目录/权限），并更新服务级当前配置。 */
   async refreshExecutionConfig(): Promise<ResolvedExecutionConfig> {
     const client = await this.deps.nativeConnection();
-    this.currentConfig = await this.configResolver.resolve(client);
-    return this.currentConfig;
+    const config = await this.configResolver.resolve(client, 'startup', {fresh: true});
+    this.currentConfig = config;
+    // 恢复成功时统一清理退避状态并唤醒调度，避免 HTTP 创建入口已恢复但退避计时器仍挡住 pump。
+    if (this.configUnavailableCode !== null) {
+      this.configUnavailableCode = null;
+      this.configRetryAttempt = 0;
+      if (this.configRecoveryTimer) {
+        clearTimeout(this.configRecoveryTimer);
+        this.configRecoveryTimer = undefined;
+      }
+      for (const taskId of this.tasks.queuedTaskIds(50)) {
+        this.note(taskId, DIAGNOSTIC_EVENT.CONFIG_RECOVERY_RECOVERED, 'INFO',
+          'EXECUTION_CONFIG_RECOVERED', 'config-recovery-recovered');
+      }
+      this.onRecoveryHealthChange?.();
+    }
+    return config;
+  }
+
+  /** R11：对外暴露运行期配置恢复状态，便于测试与管理员健康检查。 */
+  getConfigRecoveryHealth(): ConfigRecoveryHealth {
+    const available = this.configUnavailableCode === null;
+    const delays = INSTITUTION_LIMITS.CONFIG_RECOVERY_BACKOFF_MS;
+    const nextRetryMs = available ? 0 :
+      delays[Math.min(Math.max(0, this.configRetryAttempt - 1), delays.length - 1)];
+    return {
+      available,
+      errorCode: this.configUnavailableCode,
+      attempt: this.configRetryAttempt,
+      nextRetryMs,
+    };
+  }
+
+  /**
+   * R11：配置读取瞬断后启动有界退避恢复调度。
+   * 排队任务均写入带去重键的明确诊断，持续不可用时给出处理策略，禁止无解释的 QUEUED。
+   */
+  private scheduleConfigRecovery(error: unknown): void {
+    if (this.closed || this.startupDegraded) {
+      return;
+    }
+    const code = error instanceof AuthProblem ? error.code :
+      INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE;
+    const attempt = ++this.configRetryAttempt;
+    const delays = INSTITUTION_LIMITS.CONFIG_RECOVERY_BACKOFF_MS;
+    const delayMs = delays[Math.min(attempt - 1, delays.length - 1)];
+    const persistent = attempt > delays.length;
+    this.configUnavailableCode = code;
+    const eventType = persistent
+      ? DIAGNOSTIC_EVENT.CONFIG_RECOVERY_PERSISTENT
+      : DIAGNOSTIC_EVENT.CONFIG_RECOVERY_BACKOFF;
+    const detail = JSON.stringify({
+      code,
+      attempt,
+      nextRetryMs: delayMs,
+      strategy: persistent ? 'BOUNDED_BACKOFF_CEILING' : 'BOUNDED_BACKOFF',
+      action: 'CHECK_OPENCODE_AND_SKILL_MODEL_CONFIG;AUTO_RESUME_WHEN_AVAILABLE;NO_RESTART_REQUIRED',
+    });
+    const dedupeKey = 'config-recovery:' + code + ':' + attempt;
+    for (const taskId of this.tasks.queuedTaskIds(50)) {
+      this.note(taskId, eventType, persistent ? 'ERROR' : 'WARN', detail, dedupeKey);
+    }
+    this.onRecoveryHealthChange?.();
+    if (this.configRecoveryTimer) {
+      return;
+    }
+    this.configRecoveryTimer = setTimeout(() => {
+      this.configRecoveryTimer = undefined;
+      void this.probeConfigRecovery();
+    }, delayMs);
+    this.configRecoveryTimer.unref?.();
+  }
+
+  /** R11：退避到期后主动重读配置；成功即恢复调度，失败继续有界退避。 */
+  private async probeConfigRecovery(): Promise<void> {
+    if (this.closed || this.startupDegraded) {
+      return;
+    }
+    try {
+      await this.refreshExecutionConfig();
+      void this.pump();
+    } catch (error) {
+      this.scheduleConfigRecovery(error);
+    }
   }
 
   /** 执行前一致性校验：实际投递配置必须与任务入队指纹一致。 */
@@ -249,18 +341,22 @@ export class InstitutionIntegration {
     this.onRecoveryHealthChange = listener;
   }
 
-  /** 基于实时恢复阶段生成健康检查响应。 */
+  /** 基于实时恢复阶段与配置恢复状态生成健康检查响应。 */
   startupHealth(base: InstitutionStartupHealth): InstitutionStartupHealth {
     const recoveryCompleted = this.recoveryPhase === RECOVERY_PHASE.COMPLETE;
+    const configRecovery = this.getConfigRecoveryHealth();
     const checks = [
-      ...base.checks.filter(check => check.name !== 'recovery'),
+      ...base.checks.filter(check => check.name !== 'recovery' && check.name !== 'execution-config'),
       recoveryHealthCheck(this.recoveryPhase),
+      ...(configRecovery.available ? [] : [configRecoveryHealthCheck(configRecovery)]),
     ];
     return {
       ...base,
       recoveryPhase: this.recoveryPhase,
       recoveryCompleted,
-      ok: recoveryCompleted && checks.every(check => check.status !== 'FAILED'),
+      configRecovery,
+      ok: recoveryCompleted && configRecovery.available &&
+        checks.every(check => check.status !== 'FAILED'),
       checks,
     };
   }
@@ -287,11 +383,18 @@ export class InstitutionIntegration {
     if(created.created)void this.pump();
     return {data:status(created.row),created:created.created};
   }
-  /** HTTP 入口：先刷新有效配置再入队，保证运行时模型/Skill 切换立即生效于新任务。 */
+  /**
+   * HTTP 入口（R12）：身份与参数校验通过后先做数据库幂等预检，再刷新有效配置。
+   * 历史请求重试不依赖 OpenCode 可用性：相同 requestId 同参数返回原任务，异参返回 409；
+   * 只有新任务才需要有效执行配置与指纹，create() 内的事务并发幂等校验保持不变。
+   */
   async createWithConfig(
     userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string,
   ){
     if(this.closed||this.startupDegraded)throw new AuthProblem(503,'INSTITUTION_MODULE_UNAVAILABLE');
+    const existing=this.tasks.existingByRequest(
+      this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName);
+    if(existing)return {data:status(existing),created:false};
     try{
       await this.refreshExecutionConfig();
     }catch(error){
@@ -475,15 +578,18 @@ export class InstitutionIntegration {
   private pumping=false;
   private async pump(){
     if(this.closed||this.startupDegraded||this.pumping)return;
+    // R11：退避计时器正在等待探测时不要并发请求 OpenCode，避免高频重试。
+    if(this.configUnavailableCode&&this.configRecoveryTimer)return;
     this.pumping=true;
     try{
-      // R4：生产态（已有当前配置）领取前实时刷新；配置暂不可用时清空当前配置并停止领取，
-      // 绝不按旧指纹执行。测试/未恢复态保持按需解析，由执行前校验给出准确 Skill/模型错误码。
+      // R4/R11：生产态（已有当前配置）领取前实时刷新；瞬断时清空当前配置并启动有界退避恢复，
+      // 绝不按旧指纹执行，也不静默停掉队列消费。
       if(this.currentConfig){
         try{
           await this.refreshExecutionConfig();
-        }catch{
+        }catch(error){
           this.currentConfig=null;
+          this.scheduleConfigRecovery(error);
           return;
         }
       }
@@ -505,9 +611,15 @@ export class InstitutionIntegration {
         });
         this.active.add(job);
       }
-    }catch{
-      // pump 是后台补位调度：配置读取失败或服务/数据库已关闭时静默退出，
-      // 不得产生未捕获 Promise 拒绝，也不得改变已落库任务状态。
+    }catch(error){
+      // R11：非配置类调度异常也须留痕，禁止异常静默吞掉后长期保留无解释的 QUEUED。
+      if(!this.closed){
+        const detail=error instanceof AuthProblem?error.code:'INSTITUTION_PUMP_UNEXPECTED';
+        for(const taskId of this.tasks.queuedTaskIds(50)){
+          this.note(taskId, DIAGNOSTIC_EVENT.PUMP_RECOVERY_FAILED, 'ERROR', detail,
+            'pump-recovery:'+detail);
+        }
+      }
     }finally{
       this.pumping=false;
     }
@@ -677,6 +789,10 @@ export class InstitutionIntegration {
     if (this.stopRecheckTimer) {
       clearInterval(this.stopRecheckTimer);
       this.stopRecheckTimer = undefined;
+    }
+    if (this.configRecoveryTimer) {
+      clearTimeout(this.configRecoveryTimer);
+      this.configRecoveryTimer = undefined;
     }
     this.unconfirmedStops.clear();
     this.tasks.markStoppedDiagnostic();

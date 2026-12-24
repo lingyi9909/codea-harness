@@ -3,18 +3,19 @@
  *
  * 业务背景：
  * - Agent 执行成功只代表「模型跑完了」，不等于「业务排查成功」。
- * - 必须把四类事实分开：Agent 执行失败、业务排查成功（含查到业务失败原因）、
- *   业务排查受阻/失败、业务结果未知。
- * - 审核反例显示，不能仅凭 `status: success` 或大量关键词正则得出结论：
+ * - 必须把完整排查成功、部分取证成功、排查执行失败、排查受阻与证据不足分开：
  *   `{"status":"success","result":null}` 无查询证据、`{"status":"blocked"}` 有查询工具、
  *   `{"status":"found","summary":"权限不足，未能完成排查。"}` 状态与摘要冲突，
- *   都必须按契约与证据核验；而「已完成查询，报文返回错误码，原因为机构权限不足」
- *   是成功查出业务事实，不是 Agent 失败。
+ *   「已查到报文返回错误码，后续数据库查询失败，证据不足」与
+ *   「报文返回错误码，但查询权限不足，未能完成排查」均不得返回成功；
+ *   而「已完成查询/排查，报文返回错误码，原因为机构权限不足」或
+ *   「已完成排查，查出交易失败原因为机构权限不足」属于成功查出业务事实。
  *
  * 设计说明（Java 阅读提示）：
- * - 本模块是纯函数，相当于业务结果解析器 + 冲突仲裁器；
- * - 判定时先解析结构化契约，再用少量「排查动作级」信号做冲突仲裁，
- *   避免把报文内容里的业务错误码误当成 Agent 执行失败。
+ * - 本模块是纯函数，相当于业务结果解析器 + 有序冲突仲裁器；
+ * - 仲裁顺序固定为：结构化负向状态 -> 排查动作级负向信号 -> 完整成功证据
+ *   -> 部分取证成功 -> 证据不足/未知；数据级错误报告只允许出现在正向证据层，
+ *   绝不提前返回成功，也不靠堆叠特例正则修补反例。
  */
 /** 结构化结果中的业务状态枚举（Skill 输出契约）。 */
 export const STRUCTURED_BUSINESS_STATUS = {
@@ -34,11 +35,17 @@ export const STRUCTURED_BUSINESS_STATUS = {
   INCOMPLETE: 'incomplete',
 } as const;
 
-/** Agent 执行结束后的业务结果分类。SUCCESS 仍须通过有效查询证据核验。 */
+/** Agent 执行结束后的业务结果分类；SUCCESS/PARTIAL 仍须通过查询证据核验。 */
 export const BUSINESS_OUTCOME = {
+  /** 完整排查成功：已形成可核验结论或查出业务事实。 */
   SUCCESS: 'SUCCESS',
+  /** 部分取证成功：已取得局部业务事实，但排查未完整结束，不得对外报成功。 */
+  PARTIAL: 'PARTIAL',
+  /** 排查执行失败：排查动作本身失败，与“查到业务失败事实”严格区分。 */
   FAILED: 'FAILED',
+  /** 排查受阻：权限、登录、授权、人工确认等阻断继续排查。 */
   BLOCKED: 'BLOCKED',
+  /** 证据不足：无法核实结论。 */
   INSUFFICIENT_EVIDENCE: 'INSUFFICIENT_EVIDENCE',
   UNKNOWN: 'UNKNOWN',
 } as const;
@@ -87,11 +94,13 @@ const AGENT_FAILED_SIGNAL =
 const INSUFFICIENT_SIGNAL =
   /证据不足|缺少(?:必要)?证据|无法(?:核实|证明|形成结论)|数据不足|不足以(?:判断|确认|得出结论)|无有效证据/;
 /**
- * 数据级错误报告：Agent 已完成查询并取回报文，报文内容本身携带错误码与原因。
- * 这属于业务排查成功查出的客观事实，必须保留为 SUCCEEDED 返回 B 平台。
+ * 数据级错误报告：查询已取回报文，报文内容本身携带错误码与原因。
+ * 仅在「无排查动作失败/受阻/证据不足」且完整排查成立时，才属于业务事实成功。
  */
 const DATA_LEVEL_ERROR_REPORT =
   /报文返回(?:错误码|异常|失败)|返回错误码[，,]\s*原因为|报文(?:中|的)?(?:错误码|响应码)/;
+/** 完整排查确认：区分「已查完并下结论」与「只完成了一部分取证」。 */
+const INVESTIGATION_COMPLETE = /已(?:完成|结束)(?:全部)?(?:查询|排查|核验)|排查(?:已)?完成/;
 
 /** 阶段性回复特征：只表示过程，不能作为排查结论。 */
 const STAGE_ONLY_REPLY =
@@ -188,12 +197,16 @@ export function hasStructuredBusinessResult(answer: string): boolean {
 }
 
 /**
- * 业务结果仲裁（R1）：
- * 1. 数据级错误报告 + 已查询证据 -> 成功查出业务失败原因，判定 SUCCESS；
- * 2. 结构化契约的负向状态直接生效（失败优先于成功证据）；
- * 3. 结构化正向状态与排查动作级负向文本冲突时，按负向文本判定；
- * 4. 正向结论必须有有效载荷和已完成查询工具证据；否则 INSUFFICIENT_EVIDENCE（UNKNOWN）；
- * 5. 无结构化契约时只采用少量排查动作级信号，其余交由查询证据规则处理。
+ * 业务结果仲裁（R1 有序分层，失败优先于任何局部取证结果）：
+ * 1. 结构化契约的负向状态直接生效（BLOCKED / FAILED / INSUFFICIENT_EVIDENCE）；
+ * 2. 排查动作级负向信号统一先于正向证据生效：
+ *    阻断(BLOCKED) > 证据不足(INSUFFICIENT_EVIDENCE) > 执行失败(FAILED)，
+ *    因此「已查到错误码但后续失败/权限不足/无法核实」不会被数据级错误报告提前判成功；
+ * 3. 完整排查成功：结构化正向契约（有效载荷 + 查询证据），或
+ *    完整排查确认 + 查询证据（含查出报文错误码等业务事实）；
+ * 4. 部分取证成功：仅有局部数据级错误报告与查询证据，排查未完整结束 -> PARTIAL；
+ * 5. 正向契约载荷为空或缺少查询证据 -> INSUFFICIENT_EVIDENCE；
+ * 6. 其余为阶段性回复或 UNKNOWN，交由查询证据规则继续核验。
  */
 export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean): {
   outcome: BusinessOutcome;
@@ -201,49 +214,45 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   reason: string;
 } {
   const contract = parseBusinessContract(answer);
-  const dataFinding = hasQueryEvidence && DATA_LEVEL_ERROR_REPORT.test(answer) &&
-    (!contract || contract.outcome === BUSINESS_OUTCOME.SUCCESS);
-  if (dataFinding) {
-    return {outcome: BUSINESS_OUTCOME.SUCCESS, structured: contract?.structured ?? null,
-      reason: 'BUSINESS_ERROR_CODE_FOUND'};
+  const structured = contract?.structured ?? null;
+  const complete = INVESTIGATION_COMPLETE.test(answer);
+  const dataFinding = hasQueryEvidence && DATA_LEVEL_ERROR_REPORT.test(answer);
+
+  // 第 1 层：结构化契约明确声明负向业务结果，直接生效。
+  if (contract && contract.outcome !== BUSINESS_OUTCOME.SUCCESS) {
+    return {outcome: contract.outcome, structured: contract.structured, reason: 'STRUCTURED_NEGATIVE'};
+  }
+  // 第 2 层：排查动作级负向信号优先于数据级错误报告与正向状态声明。
+  if (AGENT_BLOCKED_SIGNAL.test(answer)) {
+    return {outcome: BUSINESS_OUTCOME.BLOCKED, structured, reason: 'AGENT_BLOCKED'};
+  }
+  if (INSUFFICIENT_SIGNAL.test(answer)) {
+    return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured, reason: 'INSUFFICIENT_EVIDENCE'};
+  }
+  if (AGENT_FAILED_SIGNAL.test(answer)) {
+    return {outcome: BUSINESS_OUTCOME.FAILED, structured, reason: 'AGENT_FAILED'};
   }
 
+  // 第 3 层：完整排查成功。
   if (contract) {
-    if (contract.outcome !== BUSINESS_OUTCOME.SUCCESS) {
-      return {outcome: contract.outcome, structured: contract.structured, reason: 'STRUCTURED_NEGATIVE'};
-    }
-    if (AGENT_BLOCKED_SIGNAL.test(answer)) {
-      return {outcome: BUSINESS_OUTCOME.BLOCKED, structured: contract.structured,
-        reason: 'STRUCTURED_TEXT_CONFLICT_BLOCKED'};
-    }
-    if (INSUFFICIENT_SIGNAL.test(answer)) {
-      return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured: contract.structured,
-        reason: 'STRUCTURED_TEXT_CONFLICT_INSUFFICIENT'};
-    }
-    if (AGENT_FAILED_SIGNAL.test(answer)) {
-      return {outcome: BUSINESS_OUTCOME.FAILED, structured: contract.structured,
-        reason: 'STRUCTURED_TEXT_CONFLICT_FAILED'};
-    }
     if (!contract.hasEffectivePayload) {
-      return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured: contract.structured,
+      return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured,
         reason: 'STRUCTURED_PAYLOAD_EMPTY'};
     }
     if (!hasQueryEvidence) {
-      return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured: contract.structured,
+      return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured,
         reason: 'STRUCTURED_QUERY_EVIDENCE_MISSING'};
     }
-    return {outcome: BUSINESS_OUTCOME.SUCCESS, structured: contract.structured, reason: 'STRUCTURED_SUCCESS'};
+    return {outcome: BUSINESS_OUTCOME.SUCCESS, structured, reason: 'STRUCTURED_SUCCESS'};
+  }
+  if (hasQueryEvidence && complete) {
+    return {outcome: BUSINESS_OUTCOME.SUCCESS, structured: null,
+      reason: dataFinding ? 'BUSINESS_ERROR_CODE_FOUND' : 'INVESTIGATION_COMPLETE'};
   }
 
-  // 无结构化契约的旧版 Skill：仅识别明确的排查动作级失败，避免误伤业务报文内容。
-  if (AGENT_BLOCKED_SIGNAL.test(answer)) {
-    return {outcome: BUSINESS_OUTCOME.BLOCKED, structured: null, reason: 'AGENT_BLOCKED'};
-  }
-  if (INSUFFICIENT_SIGNAL.test(answer)) {
-    return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured: null, reason: 'INSUFFICIENT_EVIDENCE'};
-  }
-  if (AGENT_FAILED_SIGNAL.test(answer)) {
-    return {outcome: BUSINESS_OUTCOME.FAILED, structured: null, reason: 'AGENT_FAILED'};
+  // 第 4 层：部分取证成功，已取得业务事实但不足以形成完整结论。
+  if (dataFinding) {
+    return {outcome: BUSINESS_OUTCOME.PARTIAL, structured: null, reason: 'PARTIAL_EVIDENCE'};
   }
   if (isStageOnlyReply(answer)) {
     return {outcome: BUSINESS_OUTCOME.UNKNOWN, structured: null, reason: 'STAGE_ONLY_REPLY'};

@@ -790,6 +790,69 @@ test('R3 恢复阶段 active 且有权限请求时复用中断确认，停止不
   }
 });
 
+test('R13 指纹 v2 升级兼容：旧版 v1 指纹安全失败且 skillId 变化触发漂移', async () => {
+  const fixture = await createFixture();
+  try {
+    // 显式构造 v1（无版本号、无 skillId）历史开发态指纹，与当前 v2 不一致。
+    const legacyV1Fingerprint = institutionDigest(JSON.stringify([
+      'platform-b', fixture.workspace, fixture.workspace, 'skill', 'institution-log-query',
+      'private', 'kimi',
+      applyToolPolicy(fixture.execution.permissions(), fixture.sceneAccess.policy('institution-message')),
+      fixture.execution.institutionShellEnabled(),
+    ]));
+    assert.notEqual(legacyV1Fingerprint, fixture.fingerprint);
+    assert.notEqual(
+      computeRecoveryFingerprint({
+        clientId: 'platform-b', workspace: fixture.workspace, bindingDirectory: fixture.workspace,
+        executorType: 'skill', executorName: 'institution-log-query',
+        modelProviderID: 'private', modelId: 'kimi', skillId: 'another-skill-id',
+        permissions: applyToolPolicy(fixture.execution.permissions(),
+          fixture.sceneAccess.policy('institution-message')),
+        allowInstitutionShell: fixture.execution.institutionShellEnabled(),
+      }),
+      fixture.fingerprint,
+      'v2 指纹必须覆盖实际投递的 skillId',
+    );
+
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const claimed = store.create('platform-b', 'user-hash', 'req-v1-claimed',
+      '2026-11-25', '000401', 'gateway-01', undefined, legacyV1Fingerprint);
+    store.take(legacyV1Fingerprint);
+    const dispatched = store.create('platform-b', 'user-hash', 'req-v1-dispatched',
+      '2026-11-25', '000402', 'gateway-01', undefined, legacyV1Fingerprint);
+    store.take(legacyV1Fingerprint);
+    const nativeId = 'v1-existing-session';
+    store.session(dispatched.row.id, nativeId);
+    fixture.sessions.set(nativeId, {
+      id: nativeId, location: {directory: fixture.workspace}, permissions: undefined,
+      metadata: {harnessOwner: dispatched.row.id, harnessIntegration: 'platform-b'},
+    });
+    store.close();
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.failedDrift, 2);
+      assert.equal(store.get('platform-b', 'user-hash', claimed.row.id)?.status, 'FAILED');
+      assert.equal(store.get('platform-b', 'user-hash', claimed.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      assert.equal(store.get('platform-b', 'user-hash', dispatched.row.id)?.status, 'UNKNOWN');
+      assert.equal(store.get('platform-b', 'user-hash', dispatched.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      assert.equal(fixture.calls.create, 0, 'v1 升级不得按新配置重放 Session');
+      assert.equal(fixture.calls.prompt, 0, 'v1 升级不得重投 Prompt');
+    } finally {
+      service.close();
+      store.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
 test('DISPATCHED recovery without business query evidence stays UNKNOWN instead of false SUCCEEDED', async () => {
   const fixture = await createFixture({omitQueryEvidence: true});
   try {

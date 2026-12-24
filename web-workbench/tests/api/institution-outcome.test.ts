@@ -12,6 +12,7 @@ import {ExecutionRegistry} from '../../apps/server/src/execution-registry.ts';
 import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store.ts';
 import {InstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
 import {InstitutionExecutionState} from '../../apps/server/src/institution/execution-state.ts';
+import {BUSINESS_OUTCOME, detectBusinessOutcome} from '../../apps/server/src/institution/business-contract.ts';
 import {
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
@@ -39,7 +40,12 @@ type Scenario =
   | 'structured-blocked-with-query'
   | 'structured-found-conflict-blocked'
   | 'business-error-code-found'
-  | 'structured-found-with-evidence';
+  | 'structured-found-with-evidence'
+  | 'partial-evidence-then-db-failure'
+  | 'partial-evidence-db-failure'
+  | 'partial-evidence-blocked'
+  | 'partial-evidence-only'
+  | 'complete-investigation-permission-fact';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -195,6 +201,16 @@ async function runScenario(scenario: Scenario) {
         messages.push(assistantMessage('{"status":"found","summary":"找到 2 条异常报文","result":{"records":2}}',
           {content: [{type: 'text', text: '{"status":"found","summary":"找到 2 条异常报文","result":{"records":2}}'},
             queryToolPart()]}));
+      } else if (scenario === 'partial-evidence-then-db-failure') {
+        messages.push(assistantMessage('已查到报文返回错误码，后续数据库查询失败，证据不足，无法核实。'));
+      } else if (scenario === 'partial-evidence-db-failure') {
+        messages.push(assistantMessage('已查到报文返回错误码，但后续数据库查询失败，排查中断。'));
+      } else if (scenario === 'partial-evidence-blocked') {
+        messages.push(assistantMessage('报文返回错误码，但查询权限不足，未能完成排查。'));
+      } else if (scenario === 'partial-evidence-only') {
+        messages.push(assistantMessage('已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。'));
+      } else if (scenario === 'complete-investigation-permission-fact') {
+        messages.push(assistantMessage('已完成排查，查出交易失败原因为机构权限不足。'));
       }
       return {data: messages};
     }},
@@ -406,4 +422,54 @@ test('R3 人工交互中断后无法确认原生停止时保留 RUNNING 与并�
   await delay(100);
   assert.ok(value.events.some(event => event.eventType === 'INTERRUPT_UNVERIFIED'));
   assert.equal(value.prompts, 1);
+});
+
+test('R1 第三轮审核反例：部分取证成功后失败、权限阻断与证据不足均不得判成功', {timeout: 35000}, async () => {
+  // 反例 1：查到报文错误码但后续数据库查询失败且证据不足 -> UNKNOWN / RESULT_UNVERIFIED。
+  const insufficient = await runScenario('partial-evidence-then-db-failure');
+  assert.equal(insufficient.final?.status, 'UNKNOWN');
+  assert.equal(insufficient.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.equal(insufficient.prompts, 1);
+
+  // 反例 2：报文错误码但查询权限不足、未能完成排查 -> FAILED / BUSINESS_BLOCKED。
+  const blocked = await runScenario('partial-evidence-blocked');
+  assert.equal(blocked.final?.status, 'FAILED');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.prompts, 1);
+
+  // 排查执行失败与证据不足分层：纯后续查询失败 -> FAILED / BUSINESS_FAILED。
+  const failed = await runScenario('partial-evidence-db-failure');
+  assert.equal(failed.final?.status, 'FAILED');
+  assert.equal(failed.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+  assert.equal(failed.prompts, 1);
+
+  // 部分取证成功但排查未完整结束 -> UNKNOWN，不得对外报成功。
+  const partial = await runScenario('partial-evidence-only');
+  assert.equal(partial.final?.status, 'UNKNOWN');
+  assert.equal(partial.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.ok(partial.events.some(event =>
+    event.eventType === 'RESULT_EVIDENCE_RECHECK' && String(event.detail ?? '').includes('PARTIAL_EVIDENCE')));
+  assert.equal(partial.prompts, 1);
+});
+
+test('R1 合法业务事实成功仍保留：已完成排查并查出交易失败原因为机构权限不足', {timeout: 20000}, async () => {
+  const value = await runScenario('complete-investigation-permission-fact');
+  assert.equal(value.final?.status, 'SUCCEEDED');
+  assert.match(value.final?.result?.summary ?? '', /交易失败原因为机构权限不足/);
+  assert.equal(value.prompts, 1);
+});
+
+test('R1 业务仲裁分层：完整成功、部分取证、执行失败、证据不足与受阻', () => {
+  assert.equal(detectBusinessOutcome('已完成排查，查出交易失败原因为机构权限不足。', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
+  assert.equal(detectBusinessOutcome('已完成查询，报文返回错误码 E_ORG_PERMISSION，原因为机构权限不足。', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
+  assert.equal(detectBusinessOutcome('已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。', true).outcome,
+    BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome('已查到报文返回错误码，但后续数据库查询失败，排查中断。', true).outcome,
+    BUSINESS_OUTCOME.FAILED);
+  assert.equal(detectBusinessOutcome('已查到报文返回错误码，后续数据库查询失败，证据不足，无法核实。', true).outcome,
+    BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
+  assert.equal(detectBusinessOutcome('报文返回错误码，但查询权限不足，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.BLOCKED);
 });

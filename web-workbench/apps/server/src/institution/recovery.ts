@@ -32,6 +32,20 @@ import type {chatConnection} from '../modules/chat/connection.ts';
 
 type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
 
+/**
+ * 恢复配置指纹格式版本（R13）。
+ *
+ * 兼容范围与升级行为：
+ * - v1：第一批研发第二轮审核前计算、未包含版本号与 skillId 的开发态指纹；
+ * - v2（当前）：显式带版本号与实际投递的 skillId，覆盖 Skill 切换导致的结果差异。
+ * - v1 与 v2 不兼容，且本分支尚未正式部署：升级时不引入迁移框架，也不按新配置
+ *   重放旧任务；未完成的 v1 记录沿用现有 fail-closed 策略——
+ *   CLAIMED 明确 FAILED(RECOVERY_DRIFT)，DISPATCHED 保持 UNKNOWN(RECOVERY_DRIFT)，
+ *   已落终态和幂等键不受影响，7 天保留期后自然清理。
+ * - 未来若需跨版本滚动升级，应先引入双版本兼容窗口，再切换默认版本。
+ */
+export const RECOVERY_FINGERPRINT_VERSION = 2;
+
 /** 计算影响任务结果的配置指纹；任一要素漂移都不得恢复排队。 */
 export function computeRecoveryFingerprint(input: {
   clientId: string;
@@ -42,12 +56,13 @@ export function computeRecoveryFingerprint(input: {
   /** 模型提供方 ID；与模型 ID 一起覆盖模型切换导致的结果差异（R4）。 */
   modelProviderID: string;
   modelId: string;
-  /** 实际投递使用的 Skill ID；缺省空串以兼容旧库历史指纹。 */
+  /** 实际投递使用的 Skill ID；v2 必填，缺省空串仅用于显式构造旧版对照指纹的测试。 */
   skillId?: string;
   permissions: unknown;
   allowInstitutionShell: boolean;
 }): string {
   return institutionDigest(JSON.stringify([
+    RECOVERY_FINGERPRINT_VERSION,
     input.clientId,
     input.workspace,
     input.bindingDirectory,

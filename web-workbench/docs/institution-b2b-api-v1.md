@@ -271,3 +271,24 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 - 兼容模式下健康检查明确报告 `SHARED_PORT_NOT_ISOLATED`；上线前须核实 B 后端实际来源 IP、是否共享 NAT，并由 Windows 防火墙按来源 IP 放行。共享出口无法区分来源时启用 `service-token` 或受控代理，不得仅信任 `X-Workbench-User-Id` 请求头。
 - HTTPS 传输保护（R8）：使用 `service-token` 时自动强制 HTTPS，明文 HTTP 请求在进入令牌校验前即以 `INSTITUTION_HTTPS_REQUIRED` 拒绝；未配置 `HARNESS_INSTITUTION_API_TLS_PROXY_IPS` 时启动即报 `INSTITUTION_API_TLS_PROXY_REQUIRED`，禁止服务令牌在局域网明文下发。TLS 由前置受信任代理终止，工作台只认可来自代理对端且携带 `X-Forwarded-Proto: https` 的请求；代理侧仍须限制 B 后端真实来源 IP，并将自身地址加入 `HARNESS_INSTITUTION_API_ALLOWED_IPS`（若启用该白名单）。
 - 切换步骤：先用旧端口创建任务，切换至受限端口后用原 `taskId` 查回，以相同 `requestId` 重放不重复执行、异参仍返回 409；确认后再关闭网页端口的两条 B 路由。回退时设为 `disabled` 可暂停新建并保全在途任务，禁止故障自动开放旧路由。
+
+## 14. 第一批稳定性优化：配置瞬断恢复、幂等与指纹升级（R11-R13）
+
+- **配置读取瞬断主动恢复（R11）**：调度阶段读取 Skill/模型配置发生瞬时故障时，
+  不再静默停止队列消费。服务按有界退避间隔 `700ms → 1.5s → 3s → 6s → 10s`（到达上限后维持 10s 低频探测）
+  自动重读配置并补位消费排队任务，无需新增请求、人工操作或重启；退避期间仍按数据库
+  `requestId` 幂等与配置指纹校验执行，绝不绕过指纹校验或重复投递 Prompt。
+  排队任务会收到 `CONFIG_RECOVERY_BACKOFF` / `CONFIG_RECOVERY_PERSISTENT` 诊断（含错误码、下次重试间隔和
+  「检查 OpenCode 与 Skill/模型配置，恢复后自动续跑，无需重启」处理策略），
+  本机管理员可通过 `/api/v1/institution-startup-health` 查看 `execution-config` 检查项与 `configRecovery` 状态。
+  有效配置缓存仅以本地配置（场景绑定、权限、Shell 策略、模型环境变量）为键，命中时不再请求 OpenCode；
+  HTTP 创建入口与退避探测强制重读远端，确保运行时切换立即生效。
+- **OpenCode 异常期间的幂等重试（R12）**：`POST` 先完成身份与参数校验，再在数据库事务层按
+  `(client_id, user_hash, request_id)` 做幂等预检；相同参数重放直接返回原任务，异参返回 409，
+  均不依赖 OpenCode 可用性。只有新任务会读取有效执行配置并写入指纹；并发重复创建仍由数据库
+  `UNIQUE` 约束与 `payload_hash` 校验保证不重复创建 Session、不重复投递 Prompt。
+- **配置指纹 v2 升级兼容（R13）**：当前恢复指纹为 v2（显式版本号 + 实际投递 `skillId`），
+  与 v1（无版本号、无 `skillId`）不兼容。由于本批为开发分支、未正式部署，升级不引入迁移框架：
+  遗留未完成的 v1 记录采用安全失败策略——`CLAIMED` 明确 `FAILED(INSTITUTION_RECOVERY_DRIFT)`，
+  `DISPATCHED` 保持 `UNKNOWN(INSTITUTION_RECOVERY_DRIFT)`，绝不按新 Skill/模型重放；
+  已落终态与幂等键不受影响，7 天保留期后自然清理。
