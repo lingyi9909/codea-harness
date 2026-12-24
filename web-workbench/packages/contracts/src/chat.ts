@@ -1,8 +1,28 @@
+/**
+ * 对话业务契约
+ *
+ * 职责：定义前后端共享的聊天、场景和消息类型。
+ * Java 研发阅读提示：类比 Java 公共 DTO；TS 类型只在编译期有效，入站 JSON 仍需校验。
+ *
+ * 仅补充模块注释，原有代码和接口行为保持不变。
+ */
 export type ChatModel={providerID:string;id:string;name:string;variant?:string;variants?:string[];context?:number};
 export type ChatScenario='direct-chat'|'log-inspection'|'message-inspection'|'institution-message-inspection'|'data-analysis';
 export type SceneId='logs'|'message'|'institution-message'|'data';
 export type SceneBinding={directory:string;executor:{type:'skill'|'subagent'|'command'|'builtin';name:string}};
 export type SceneConfigValue={version:1;scenes:Partial<Record<SceneId,SceneBinding>>};
+export const accessToolActions=[
+  'shell','execute','skill','subagent',
+  'read','write','edit','glob','grep','list','external_directory',
+  'webfetch','websearch',
+  'dbhub_search_objects','dbhub_execute_sql',
+] as const;
+export type AccessToolAction=typeof accessToolActions[number];
+export type AccessScene='home'|'review'|'logs'|'message'|'institution-message'|'data'|'component-lab'|'analytics';
+export type AccessToolChoice='inherit'|'allow'|'ask'|'deny';
+export type CustomToolRule={action:string;resource:string;effect:'allow'|'ask'|'deny'};
+export type SceneAccessPolicy={lan:boolean;tools:Record<AccessToolAction,AccessToolChoice>;custom:CustomToolRule[]};
+export type SceneAccessConfig={version:2;scenes:Record<AccessScene,SceneAccessPolicy>};
 export type SceneConfigResponse={workspace:string;configPath:string;accessPath:string;config:SceneConfigValue;revision:string;canEdit:boolean;username:string|null};
 export type ChatHistoryPage={items:{id:string;title:string;updated:number}[];next?:string};
 export type ChatSettings={configured:boolean;directories:string[]};

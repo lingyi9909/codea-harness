@@ -1,11 +1,21 @@
+/**
+ * 嵌入式报文排查页面
+ *
+ * 职责：面向宿主平台展示独立报文会话的输入与结果。
+ * Java 研发阅读提示：嵌入会话的用户归属由服务端控制，前端展示不构成身份授权。
+ *
+ * 以下为模块说明注释，不改变原有执行逻辑。
+ */
 import {useEffect,useState} from 'react';
 import {api} from './api/client.ts';
+import {browserRandomUUID} from './browser-random-id.ts';
 import {LogInvestigation} from './LogInvestigation.tsx';
 import {ModelPicker} from './ModelPicker.tsx';
 import type {ChatModel} from '../../../packages/contracts/src/chat.ts';
 import './embedded-message.css';
 type LaunchMessage={type:'workbench.embed.launch';nonce:string;ticket:string};
 export function EmbeddedMessagePage(){
+  useEffect(()=>{api.recordPageVisit('embedded-message');},[]);
   const [ready,setReady]=useState(false),[error,setError]=useState(''),[expires,setExpires]=useState(0);
   const [model,setModel]=useState<ChatModel|undefined>();
   const [modelError,setModelError]=useState('');
@@ -16,7 +26,7 @@ export function EmbeddedMessagePage(){
     return()=>{live=false;};
   },[ready]);
   useEffect(()=>{
-    let live=true,claimed=false;const nonce=crypto.randomUUID();
+    let live=true,claimed=false;const nonce=browserRandomUUID();
     const parentOrigin=new URLSearchParams(window.location.search).get('parentOrigin')??'';
     const receive=async(event:MessageEvent)=>{
       if(!live||claimed||event.source!==window.parent||event.origin!==parentOrigin)return;

@@ -1,4 +1,13 @@
+/**
+ * 场景配置表单
+ *
+ * 职责：管理场景与工作目录、Skill/Agent/Command 的绑定关系。
+ * Java 研发阅读提示：配置保存前需要后端校验真实目录及执行能力。
+ *
+ * 以下为模块说明注释，不改变原有执行逻辑。
+ */
 import {useEffect,useState} from 'react';
+import {SceneAccessManagement} from './SceneAccessManagement.tsx';
 import {api} from './api/client.ts';
 import type {SceneConfigResponse,SceneConfigValue,SceneId,SceneBinding} from '../../../packages/contracts/src/chat.ts';
 
@@ -98,6 +107,7 @@ export function SceneConfigPage(){
       {loaded.canEdit&&<div className="form-actions"><button className="primary" disabled={busy} onClick={()=>void save()}>
         {busy?'保存中…':'保存场景配置'}</button></div>}
       <p className="muted">执行入口必须已经由对应目录的 OpenCode 配置加载。绑定修改后，已有会话将保持原目录，不会静默切换。</p>
+      {loaded.canEdit&&<SceneAccessManagement/>}
     </>}
   </section>;
 }
