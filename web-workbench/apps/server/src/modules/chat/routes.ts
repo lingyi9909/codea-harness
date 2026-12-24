@@ -24,9 +24,9 @@ import {activeFormFields,matchesFormCondition,formDefaults,type ChatForm,type Ch
 import type { FastifyInstance,FastifyRequest } from 'fastify';
 import type { ChatMessage,ChatStatus,ChatModel,ChatFragment,ChatHistoryPage,ChatScenario } from '../../../../../packages/contracts/src/chat.ts';
 import { AuthProblem,type RequestAuth } from '../../auth.ts';
-import { SceneConfigStore,SCENE_KEYS,type SceneKey,type Binding } from '../../scene-config.ts';
+import { SceneConfigStore,type SceneKey,type Binding } from '../../scene-config.ts';
 import {SceneAccessStore,accessForChat,applyToolPolicy} from '../../scene-access.ts';
-import {effectiveSceneBinding,resolveSceneSkill} from '../../institution/skill-discovery.ts';
+import {resolveSceneSkill} from '../../institution/skill-discovery.ts';
 
 const wrap=<T>(data:T)=>({data,requestId:randomUUID()});
 const within=(root:string,target:string)=>{
@@ -301,17 +301,6 @@ export async function registerChat(app:FastifyInstance,auth:RequestAuth,options:
     const resolved=await resolveSceneSkill(native,dir,'log-query',{profile:'log-query'});
     return {id:resolved.id};
   }
-  /** 返回实际生效的场景绑定及来源，供页面预检与配置展示，确保与执行入口一致。 */
-  const effectiveBindings=()=>{
-    const result:Record<string,{directory:string;executor:Binding['executor'];source:string}>={};
-    for(const key of SCENE_KEYS){
-      try{
-        const effective=effectiveSceneBinding(sceneConfig!,key);
-        result[key]={...effective.binding,source:effective.source};
-      }catch{/* 未配置的场景不写入预检结果。 */}
-    }
-    return result;
-  };
   type ProjectInput={Body:{directory?:string}};
   if(!workspace)app.post<ProjectInput>(apiPrefix+'/project',{schema:body({directory:property(4096)})},async req=>{
     await auth.mutation(req);return wrap({directory:await project(req.body.directory)});
