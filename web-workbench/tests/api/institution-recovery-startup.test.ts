@@ -1,0 +1,541 @@
+/**
+ * API06 服务重启恢复与 API07 启动检查、故障隔离专项测试。
+ *
+ * 覆盖的关键边界：
+ * 1. 领取未投递（CLAIMED）恢复排队，沿用原任务 ID，单次投递；
+ * 2. 可能已投递（DISPATCHED）只读核对原 Session，绝不重发 Prompt；
+ * 3. 原 Session 404 / 身份不符 / 配置指纹漂移 / 七天过期 / 旧库无指纹的安全降级；
+ * 4. 优雅关闭保留可恢复阶段，无首个 HTTP 请求也完成恢复；
+ * 5. 启动期 SQLite 租约冲突在 isolated 模式仅隔离机构模块，strict 模式启动失败；
+ * 6. 纯页面实例（HARNESS_INSTITUTION_API_ENABLED=0）不抢租约，共享端口未隔离需明确报告。
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import Fastify, {type FastifyInstance} from 'fastify';
+import {AuthProblem,LocalAuth} from '../../apps/server/src/auth.ts';
+import {SceneConfigStore} from '../../apps/server/src/scene-config.ts';
+import {SceneAccessStore} from '../../apps/server/src/scene-access.ts';
+import {ExecutionRegistry} from '../../apps/server/src/execution-registry.ts';
+import {applyToolPolicy} from '../../apps/server/src/scene-access.ts';
+import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store.ts';
+import {InstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
+import {registerInstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
+import {computeRecoveryFingerprint} from '../../apps/server/src/institution/recovery.ts';
+import {STARTUP_MODE} from '../../apps/server/src/institution/startup.ts';
+import {INSTITUTION_ERROR_CODE,INSTITUTION_LIMITS,institutionDigest} from '../../apps/server/src/institution/constants.ts';
+import {createApp} from '../../apps/server/src/app.ts';
+import type {chatConnection} from '../../apps/server/src/modules/chat/connection.ts';
+
+const API_ROOT = '/api/v1/integrations/institution/investigations';
+
+type NativeSession = {
+  id: string;
+  location: {directory: string};
+  permissions: unknown;
+  metadata: Record<string, unknown>;
+};
+
+type FixtureOptions = {
+  /** 覆盖 session.get 的行为，用于模拟 404 或身份不符。 */
+  sessionGet?: (sessionID: string) => Promise<unknown>;
+  /** 覆盖 message.list 的返回，用于模拟恢复时的最终结论。 */
+  messages?: (sessionID: string) => unknown[];
+  /** 禁用成功查询证据，用于验证恢复对账不会误判成功。 */
+  omitQueryEvidence?: boolean;
+};
+
+type Fixture = {
+  root: string;
+  db: string;
+  workspace: string;
+  sceneConfig: SceneConfigStore;
+  sceneAccess: SceneAccessStore;
+  execution: ExecutionRegistry;
+  native: Record<string, any>;
+  connection: () => Promise<any>;
+  fingerprint: string;
+  calls: {create: number; prompt: number; get: string[]};
+  sessions: Map<string, NativeSession>;
+  dispose: () => Promise<void>;
+};
+
+function finalMessages(taskId: string, omitQueryEvidence = false): unknown[] {
+  return [
+    ...(omitQueryEvidence ? [] : [
+      {id: 'query-' + taskId, type: 'assistant', finish: 'tool-calls', time: {completed: Date.now()},
+        content: [{type: 'tool', tool: 'dbhub_execute_sql', callID: 'call-1', state: {status: 'success'}}]},
+    ]),
+    {id: 'answer-' + taskId, type: 'assistant', finish: 'stop', time: {completed: Date.now()},
+      content: [{type: 'text', text: '恢复对账得到的报文排查结论'}]},
+  ];
+}
+
+async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
+  const root = await mkdtemp(join(tmpdir(), 'institution-recovery-'));
+  const db = join(root, 'tasks.sqlite');
+  const workspace = join(root, 'project');
+  await mkdir(workspace);
+  const sceneConfig = new SceneConfigStore(workspace);
+  await sceneConfig.initialize();
+  const current = sceneConfig.read();
+  await sceneConfig.save({
+    version: 1,
+    scenes: {
+      ...current.config.scenes,
+      'institution-message': {directory: workspace, executor: {type: 'skill', name: 'institution-log-query'}},
+    },
+  }, current.revision);
+  const sceneAccess = new SceneAccessStore(workspace);
+  const calls = {create: 0, prompt: 0, get: [] as string[]};
+  const sessions = new Map<string, NativeSession>();
+  const native: Record<string, any> = {
+    skill: {list: async () => ({location: {directory: workspace},
+      data: [{id: 'skill-id', name: 'institution-log-query'}]})},
+    model: {list: async () => ({data: [{id: 'kimi', name: 'Kimi', providerID: 'private', enabled: true}]})},
+    session: {
+      create: async (input: Record<string, unknown>) => {
+        calls.create++;
+        const created: NativeSession = {
+          id: 'native-' + (calls.create + 1),
+          location: input.location as {directory: string},
+          permissions: input.permissions,
+          metadata: (input.metadata ?? {}) as Record<string, unknown>,
+        };
+        sessions.set(created.id, created);
+        return created;
+      },
+      get: async ({sessionID}: {sessionID: string}) => {
+        calls.get.push(sessionID);
+        if (options.sessionGet) {
+          return options.sessionGet(sessionID);
+        }
+        return sessions.get(sessionID);
+      },
+      prompt: async (input: {sessionID: string}) => {
+        calls.prompt++;
+        sessions.set(input.sessionID, {
+          id: input.sessionID,
+          location: {directory: workspace},
+          permissions: undefined,
+          metadata: {harnessIntegration: 'platform-b', harnessOwner: ''},
+        });
+        return {id: 'submitted'};
+      },
+      active: async () => ({}),
+      inbox: {list: async () => []},
+      interrupt: async () => ({interrupted: true}),
+      remove: async () => ({}),
+    },
+    message: {list: async ({sessionID}: {sessionID: string}) => ({
+      data: options.messages ? options.messages(sessionID) : finalMessages(sessionID, options.omitQueryEvidence),
+    })},
+    permission: {list: async () => []},
+  };
+  const connection = async () => native as unknown as Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
+  const execution = new ExecutionRegistry([], connection, {
+    workspace,
+    singleServiceIdentity: 'single:' + 'f'.repeat(64),
+  });
+  const fingerprint = computeRecoveryFingerprint({
+    clientId: 'platform-b',
+    workspace,
+    bindingDirectory: workspace,
+    executorType: 'skill',
+    executorName: 'institution-log-query',
+    modelId: 'kimi',
+    permissions: applyToolPolicy(execution.permissions(), sceneAccess.policy('institution-message')),
+    allowInstitutionShell: execution.institutionShellEnabled(),
+  });
+  return {
+    root, db, workspace, sceneConfig, sceneAccess, execution, native, connection, fingerprint, calls, sessions,
+    dispose: () => rm(root, {recursive: true, force: true}),
+  };
+}
+
+function makeService(fixture: Fixture, store: InstitutionTaskStore): InstitutionIntegration {
+  return new InstitutionIntegration(
+    {clientId: 'platform-b', databasePath: fixture.db},
+    {
+      workspace: fixture.workspace,
+      sceneConfig: fixture.sceneConfig,
+      sceneAccess: fixture.sceneAccess,
+      auth: new LocalAuth('unused', 4176),
+      execution: fixture.execution,
+      nativeConnection: fixture.connection,
+    },
+    store,
+  );
+}
+
+function makeDeps(fixture: Fixture) {
+  return {
+    workspace: fixture.workspace,
+    sceneConfig: fixture.sceneConfig,
+    sceneAccess: fixture.sceneAccess,
+    auth: new LocalAuth('unused', 4176),
+    execution: fixture.execution,
+    nativeConnection: fixture.connection,
+  };
+}
+
+/** 与 createApp 的错误响应保持一致，便于在独立 Fastify 实例上断言业务错误码。 */
+function withProblemHandler(app: FastifyInstance): FastifyInstance {
+  app.setErrorHandler((error, _req, reply) => {
+    const problem = error instanceof AuthProblem ? error : null;
+    reply.status(problem?.status ?? 503).send({error: {code: problem?.code ?? 'SERVICE_UNAVAILABLE'}});
+  });
+  return app;
+}
+
+async function waitForTerminal(store: InstitutionTaskStore, taskId: string, timeoutMs = 8000): Promise<string> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const row = store.get('platform-b', 'user-hash', taskId);
+    if (row && ['SUCCEEDED', 'FAILED', 'UNKNOWN'].includes(row.status)) {
+      return row.status;
+    }
+    await delay(30);
+  }
+  throw new Error('TASK_DID_NOT_REACH_TERMINAL');
+}
+
+test('CLAIMED task before Prompt delivery is restored to QUEUED with the same task ID and delivered once', async () => {
+  const fixture = await createFixture();
+  try {
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', 'user-hash', 'req-claimed', '2026-11-25', '000123', 'gateway-01');
+    // 模拟领取成功但尚未创建 Session/投递 Prompt 时进程退出。
+    const claimed = store.take(fixture.fingerprint);
+    assert.equal(claimed?.id, created.row.id);
+    assert.equal(claimed?.delivery_stage, 'CLAIMED');
+    store.close();
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.queuedRestored, 1);
+      assert.equal(summary.dispatchedScheduled, 0);
+      const finalStatus = await waitForTerminal(store, created.row.id);
+      assert.equal(finalStatus, 'SUCCEEDED');
+      assert.equal(fixture.calls.prompt, 1, 'restored task must deliver Prompt exactly once');
+      assert.equal(fixture.calls.create, 1);
+      assert.equal(store.listAdmin(undefined, undefined, 0).items.length, 1, 'no duplicate business task');
+      assert.equal(store.get('platform-b', 'user-hash', created.row.id)?.result_text, '恢复对账得到的报文排查结论');
+    } finally {
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('DISPATCHED task is reconciled read-only against the original Session and never re-prompts', async () => {
+  const fixture = await createFixture();
+  try {
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', 'user-hash', 'req-dispatched', '2026-11-25', '000123', 'gateway-01');
+    const claimed = store.take(fixture.fingerprint);
+    assert.ok(claimed);
+    // 原 Session 已创建并落盘可能已投递阶段；模拟投递瞬间崩溃。
+    store.session(created.row.id, 'existing-native-session');
+    fixture.sessions.set('existing-native-session', {
+      id: 'existing-native-session',
+      location: {directory: fixture.workspace},
+      permissions: undefined,
+      metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+    });
+    store.close();
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.dispatchedScheduled, 1);
+      assert.deepEqual(fixture.calls.get, ['existing-native-session']);
+      assert.equal(fixture.calls.create, 0, 'must not create a second native Session');
+      assert.equal(fixture.calls.prompt, 0, 'must not resend Prompt for a possibly dispatched task');
+      assert.equal(store.get('platform-b', 'user-hash', created.row.id)?.status, 'SUCCEEDED');
+    } finally {
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('DISPATCHED reconciliation fails closed to UNKNOWN on 404 or owner mismatch without resending Prompt', async () => {
+  for (const mode of ['not-found', 'owner-mismatch'] as const) {
+    const fixture = await createFixture({
+      sessionGet: async (sessionID: string) => {
+        if (mode === 'not-found') {
+          throw new AuthProblem(502, 'OPENCODE_HTTP_404');
+        }
+        return {id: sessionID, metadata: {harnessOwner: 'another-task', harnessIntegration: 'platform-b'}};
+      },
+    });
+    try {
+      const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+        {autoReconcile: false, scheduleCleanup: false});
+      const created = store.create('platform-b', 'user-hash', 'req-' + mode, '2026-11-25', '000123', 'gateway-01');
+      const claimed = store.take(fixture.fingerprint);
+      assert.ok(claimed);
+      store.session(created.row.id, 'existing-native-session');
+      const service = makeService(fixture, store);
+      try {
+        await service.recover({awaitDispatched: true});
+        const row = store.get('platform-b', 'user-hash', created.row.id);
+        assert.equal(row?.status, 'UNKNOWN');
+        assert.equal(row?.error_code, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+        assert.equal(fixture.calls.prompt, 0);
+        assert.equal(fixture.calls.create, 0);
+      } finally {
+        service.close();
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  }
+});
+
+test('fingerprint drift fails CLAIMED recovery and keeps DISPATCHED recovery UNKNOWN without Prompt', async () => {
+  const fixture = await createFixture();
+  try {
+    const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const claimedRow = store.create('platform-b', 'user-hash', 'req-drift-claimed', '2026-11-25', '000123', 'gateway-01');
+    store.take('stale-fingerprint');
+    const dispatchedRow = store.create('platform-b', 'user-hash', 'req-drift-dispatched', '2026-11-25', '000124', 'gateway-01');
+    store.take('stale-fingerprint');
+    store.session(dispatchedRow.row.id, 'existing-native-session');
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.failedDrift, 2);
+      assert.equal(store.get('platform-b', 'user-hash', claimedRow.row.id)?.status, 'FAILED');
+      assert.equal(store.get('platform-b', 'user-hash', claimedRow.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      assert.equal(store.get('platform-b', 'user-hash', dispatchedRow.row.id)?.status, 'UNKNOWN');
+      assert.equal(store.get('platform-b', 'user-hash', dispatchedRow.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      assert.equal(fixture.calls.prompt, 0);
+      assert.equal(fixture.calls.create, 0);
+    } finally {
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('expired recoverable tasks and legacy rows without fingerprint never replay Prompt', async () => {
+  const fixture = await createFixture();
+  try {
+    const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const expired = store.create('platform-b', 'user-hash', 'req-expired', '2026-11-25', '000123', 'gateway-01');
+    store.take(fixture.fingerprint);
+    const legacy = store.create('platform-b', 'user-hash', 'req-legacy', '2026-11-25', '000124', 'gateway-01');
+    // 旧库没有投递阶段与指纹，直接处于 RUNNING。
+    const raw = store as unknown as {db: {prepare: (sql: string) => {run: (...args: unknown[]) => unknown}}};
+    raw.db.prepare('UPDATE institution_api_tasks SET created_at=?,status=\'RUNNING\' WHERE id=?')
+      .run(Date.now() - INSTITUTION_LIMITS.RETENTION_MS - 1000, expired.row.id);
+    raw.db.prepare('UPDATE institution_api_tasks SET status=\'RUNNING\' WHERE id=?').run(legacy.row.id);
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.failedExpired, 1);
+      assert.equal(summary.unknownUnverifiable, 1);
+      assert.equal(store.get('platform-b', 'user-hash', expired.row.id)?.status, 'FAILED');
+      assert.equal(store.get('platform-b', 'user-hash', expired.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+      assert.equal(store.get('platform-b', 'user-hash', legacy.row.id)?.status, 'UNKNOWN');
+      assert.equal(store.get('platform-b', 'user-hash', legacy.row.id)?.error_code,
+        INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      assert.equal(fixture.calls.prompt, 0);
+    } finally {
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('graceful close preserves recoverable stage and startup recovery works without any HTTP request', async () => {
+  const fixture = await createFixture();
+  const oldKeys = ['HARNESS_INSTITUTION_API_DB_PATH', 'HARNESS_INSTITUTION_API_ENABLED'] as const;
+  const saved = Object.fromEntries(oldKeys.map(key => [key, process.env[key]]));
+  let app: Awaited<ReturnType<typeof createApp>> | undefined;
+  try {
+    process.env.HARNESS_INSTITUTION_API_DB_PATH = fixture.db;
+    process.env.HARNESS_INSTITUTION_API_ENABLED = '1';
+    const userHash = institutionDigest(JSON.stringify(['platform-b', 'customer-01']));
+    const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', userHash, 'req-graceful', '2026-11-25', '000123', 'gateway-01');
+    store.take(fixture.fingerprint);
+    const first = makeService(fixture, store);
+    first.close();
+    // 优雅关闭保留 RUNNING/CLAIMED；启动恢复前不得处于 UNKNOWN。
+    const inspect = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    assert.equal(inspect.get('platform-b', userHash, created.row.id)?.status, 'RUNNING',
+      'graceful shutdown must not overwrite recoverable RUNNING with UNKNOWN');
+    inspect.close();
+
+    app = await createApp({
+      localOnly: true,
+      workspace: fixture.workspace,
+      auth: new LocalAuth('unused', 4176),
+      execution: fixture.execution,
+      nativeConnection: fixture.connection,
+    });
+    // 不发起任何创建请求，只用只读查单确认启动恢复已完成并投递一次 Prompt。
+    let finalStatus = 'RUNNING';
+    const start = Date.now();
+    while (Date.now() - start < 8000 && finalStatus === 'RUNNING') {
+      const response: {statusCode: number; body: string; json: () => any} = await app.inject({
+        url: API_ROOT + '/' + created.row.id,
+        headers: {'x-workbench-user-id': 'customer-01'},
+      });
+      assert.equal(response.statusCode, 200, response.body);
+      finalStatus = response.json().data.status;
+      if (finalStatus === 'RUNNING' || finalStatus === 'QUEUED') {
+        await delay(30);
+      }
+    }
+    assert.equal(finalStatus, 'SUCCEEDED');
+    assert.equal(fixture.calls.prompt, 1);
+  } finally {
+    await app?.close();
+    for (const key of oldKeys) {
+      if (saved[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = saved[key];
+      }
+    }
+    await fixture.dispose();
+  }
+});
+
+test('startup lease conflict isolates institution routes in isolated mode and fails in strict mode', async () => {
+  const fixture = await createFixture();
+  try {
+    // 占用租约，模拟同一 SQLite 上已有存活实例。
+    const holder = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const localAuth = {
+      isLocal: () => true,
+      origin: () => true,
+      session: () => ({scope: 'local', ownerId: 'local:editor', profile: {name: 'zhangzhanhui'}}),
+      mutation: () => ({scope: 'local', ownerId: 'local:editor', profile: {name: 'zhangzhanhui'}}),
+    } as unknown as LocalAuth;
+    const deps = {...makeDeps(fixture), auth: localAuth};
+    const cfg = {clientId: 'platform-b', databasePath: fixture.db};
+    try {
+      const isolated = withProblemHandler(Fastify());
+      try {
+        await registerInstitutionIntegration(isolated, deps, cfg,
+          {enabled: true, mode: STARTUP_MODE.ISOLATED});
+        const rejected = await isolated.inject({
+          method: 'POST',
+          url: API_ROOT,
+          headers: {'x-workbench-user-id': 'customer-01'},
+          payload: {date: '2026-11-25', msgSn: '000123', requestId: 'req-conflict', gatewayServiceName: 'gateway-01'},
+        });
+        assert.equal(rejected.statusCode, 503);
+        assert.equal(rejected.json().error.code, 'INSTITUTION_API_DB_ALREADY_IN_USE');
+        const health = await isolated.inject({url: '/api/v1/institution-startup-health'});
+        assert.equal(health.statusCode, 200);
+        assert.equal(health.json().data.ok, false);
+        assert.equal(health.json().data.errorCode, 'INSTITUTION_API_DB_ALREADY_IN_USE');
+        assert.equal(health.json().data.sharedPortIsolated, false);
+        assert.ok(health.json().data.checks.some(
+          (check: {name: string; detail?: string}) => check.name === 'api-port-isolation' &&
+            check.detail === 'SHARED_PORT_NOT_ISOLATED'));
+      } finally {
+        await isolated.close();
+      }
+      const strict = Fastify();
+      try {
+        await assert.rejects(
+          registerInstitutionIntegration(strict, deps, cfg, {enabled: true, mode: STARTUP_MODE.STRICT}),
+          /INSTITUTION_API_DB_ALREADY_IN_USE/,
+        );
+      } finally {
+        await strict.close();
+      }
+      const disabled = withProblemHandler(Fastify());
+      try {
+        await registerInstitutionIntegration(disabled, deps, cfg, {enabled: false, mode: STARTUP_MODE.ISOLATED});
+        const rejected = await disabled.inject({
+          method: 'POST',
+          url: API_ROOT,
+          headers: {'x-workbench-user-id': 'customer-01'},
+          payload: {date: '2026-11-25', msgSn: '000123', requestId: 'req-disabled', gatewayServiceName: 'gateway-01'},
+        });
+        assert.equal(rejected.statusCode, 503);
+        assert.equal(rejected.json().error.code, 'INSTITUTION_MODULE_UNAVAILABLE');
+        const health = await disabled.inject({url: '/api/v1/institution-startup-health'});
+        assert.equal(health.json().data.enabled, false);
+      } finally {
+        await disabled.close();
+      }
+    } finally {
+      holder.close();
+    }
+    // 禁用模式不应创建 SQLite 文件；禁用阶段由上方独立 app 验证。
+    const disabledDb = join(fixture.root, 'disabled.sqlite');
+    const disabledCheck = Fastify();
+    try {
+      await registerInstitutionIntegration(disabledCheck,
+        {...makeDeps(fixture), auth: localAuth},
+        {clientId: 'platform-b', databasePath: disabledDb},
+        {enabled: false, mode: STARTUP_MODE.ISOLATED});
+      assert.equal(existsSync(disabledDb), false, 'pure page instance must not acquire SQLite lease');
+    } finally {
+      await disabledCheck.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('DISPATCHED recovery without business query evidence stays UNKNOWN instead of false SUCCEEDED', async () => {
+  const fixture = await createFixture({omitQueryEvidence: true});
+  try {
+    const store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const created = store.create('platform-b', 'user-hash', 'req-no-evidence', '2026-11-25', '000123', 'gateway-01');
+    store.take(fixture.fingerprint);
+    store.session(created.row.id, 'existing-native-session');
+    fixture.sessions.set('existing-native-session', {
+      id: 'existing-native-session',
+      location: {directory: fixture.workspace},
+      permissions: undefined,
+      metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+    });
+    const service = makeService(fixture, store);
+    try {
+      await service.recover({awaitDispatched: true});
+      const row = store.get('platform-b', 'user-hash', created.row.id);
+      assert.equal(row?.status, 'UNKNOWN');
+      assert.equal(row?.result_text, null);
+      assert.equal(fixture.calls.prompt, 0);
+    } finally {
+      service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});

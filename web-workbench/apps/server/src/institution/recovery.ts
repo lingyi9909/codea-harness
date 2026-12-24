@@ -1,0 +1,299 @@
+/**
+ * 服务重启后的分阶段任务恢复与原 Session 只读对账（API06）。
+ *
+ * 业务背景：
+ * - 旧版启动时把 QUEUED/RUNNING 一律改为 UNKNOWN，在途任务既无法恢复也缺少审计依据。
+ * - 直接重放 Prompt 会导致可能已经执行的业务查询重复运行，违反幂等与用户隔离要求。
+ *
+ * 设计原则（Java 阅读提示，可类比启动期的 ReconciliationService）：
+ * 1. CLAIMED（可证明未投递）：核对 7 天有效期、配置指纹、目录与权限后恢复排队，沿用原任务 ID。
+ * 2. DISPATCHED（可能已投递）：先占用并发名额，再按原 Session ID 只读核对，
+ *    绝不调用 session.create()/session.prompt()；404、身份不符或超时均落 UNKNOWN。
+ * 3. 已落库终态：不再执行，仅保留独立待回收记录供后续清理。
+ * 4. 恢复沿用首次投递时持久化的 10 分钟截止时间，重启不重置。
+ */
+import {setTimeout as delay} from 'node:timers/promises';
+import type {ExecutionRegistry} from '../execution-registry.ts';
+import {
+  DIAGNOSTIC_EVENT,
+  EXECUTION_VERDICT,
+  INSTITUTION_ERROR_CODE,
+  INSTITUTION_LIMITS,
+  institutionDigest,
+} from './constants.ts';
+import {TASK_DELIVERY_STAGE} from '../institution-task-store.ts';
+import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
+import type {SnapshotMessage} from './result-evidence.ts';
+import type {InstitutionTaskStore,TaskRow} from '../institution-task-store.ts';
+import type {chatConnection} from '../modules/chat/connection.ts';
+
+type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
+
+/** 计算影响任务结果的配置指纹；任一要素漂移都不得恢复排队。 */
+export function computeRecoveryFingerprint(input: {
+  clientId: string;
+  workspace: string;
+  bindingDirectory: string;
+  executorType: string;
+  executorName: string;
+  modelId: string;
+  permissions: unknown;
+  allowInstitutionShell: boolean;
+}): string {
+  return institutionDigest(JSON.stringify([
+    input.clientId,
+    input.workspace,
+    input.bindingDirectory,
+    input.executorType,
+    input.executorName,
+    input.modelId,
+    input.permissions ?? null,
+    input.allowInstitutionShell,
+  ]));
+}
+
+export type RecoveryContext = {
+  tasks: InstitutionTaskStore;
+  execution: ExecutionRegistry;
+  nativeConnection: () => Promise<NativeClient>;
+  note: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
+  stopSignal: AbortSignal;
+};
+
+/** 启动恢复结果摘要，便于运维与健康检查展示。 */
+export type RecoverySummary = {
+  queuedRestored: number;
+  dispatchedScheduled: number;
+  failedExpired: number;
+  failedDrift: number;
+  unknownUnverifiable: number;
+  completion: Promise<void>;
+};
+
+export type RecoverInstitutionTasksInput = RecoveryContext & {
+  /** 当前启动配置指纹；无法计算时调用方不得进入恢复流程。 */
+  fingerprint: string;
+  /** 恢复对账与新任务共用的最大并发数。 */
+  maxConcurrency: number;
+  /** 对账任务占用名额的回调，确保对账优先于新任务计数。 */
+  onDispatchStart: (taskId: string) => void;
+  onDispatchDone: (taskId: string) => void;
+  /** 测试可等待后台只读对账全部结束；生产启动默认不阻塞 HTTP 服务。 */
+  awaitDispatched?: boolean;
+};
+
+async function readOptionalForms(client: NativeClient, sessionID: string): Promise<PendingForm[]> {
+  const api = client.session.form;
+  if (!api || typeof api.list !== 'function') {
+    return [];
+  }
+  try {
+    const native = await api.list({sessionID});
+    return (Array.isArray(native) ? native : []).filter(form => form.sessionID === sessionID);
+  } catch {
+    // 表单接口可选；不可用时由统一状态机的 formCheckUnavailable 阻止误判成功。
+    return [];
+  }
+}
+
+/**
+ * 对可能已投递的任务执行原 Session 只读对账。
+ * 禁止在此方法内调用 session.prompt() 或 session.create()。
+ */
+export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryContext): Promise<void> {
+  const sessionID = row.session_id;
+  if (!sessionID) {
+    context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+    context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'MISSING_SESSION_ID');
+    return;
+  }
+  await context.execution.run(row.id, async () => {
+    const client = await context.nativeConnection();
+    const native = await client.session.get({sessionID}).catch(() => undefined);
+    if (!native || native.metadata?.harnessOwner !== row.id ||
+      native.metadata?.harnessIntegration !== 'platform-b') {
+      // 404、身份不符或连接不可核实：保持 UNKNOWN，禁止重发 Prompt。
+      context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'ORIGINAL_SESSION_UNVERIFIABLE');
+      return;
+    }
+    context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_DISPATCHED, 'INFO');
+
+    const submittedAt = row.prompt_sent_at ?? row.created_at;
+    const state = new InstitutionExecutionState();
+    state.beginRound({
+      sessionID,
+      submittedAt,
+      baselineMessageIds: new Set<string>(),
+      baselineEventIds: new Set<string>(),
+    });
+    // 沿用首次投递时持久化的截止时间，重启不重置十分钟。
+    const end = row.created_at + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
+    while (!context.stopSignal.aborted && Date.now() < end) {
+      const [active, inbox, messages, permissionsPending, forms] = await Promise.all([
+        client.session.active(),
+        client.session.inbox.list({sessionID}),
+        client.message.list({sessionID, order: 'desc', limit: 100}),
+        client.permission.list({sessionID}),
+        readOptionalForms(client, sessionID),
+      ]);
+      // 只采用投递之后产生的消息，避免旧轮回复或旧 idle 结束恢复对账。
+      const roundMessages = (messages.data as unknown as SnapshotMessage[]).filter(message =>
+        !message.time?.created || message.time.created >= submittedAt - 2000);
+      const assessment = state.observeSnapshot({
+        messages: roundMessages,
+        active: Boolean(active[sessionID]),
+        inboxCount: inbox.length,
+        permissions: permissionsPending as PendingPermission[],
+        forms,
+      });
+      if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
+        context.tasks.finish(row.id, 'FAILED', null, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+        return;
+      }
+      if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
+        const answer = assessment.answer;
+        if (answer.length > INSTITUTION_LIMITS.MAX_RESULT_LENGTH) {
+          context.note(row.id, DIAGNOSTIC_EVENT.RESULT_TRUNCATED, 'WARN',
+            String(INSTITUTION_LIMITS.MAX_RESULT_LENGTH));
+        }
+        context.tasks.finish(row.id, 'SUCCEEDED',
+          answer.slice(0, INSTITUTION_LIMITS.MAX_RESULT_LENGTH), null);
+        return;
+      }
+      if (assessment.verdict === EXECUTION_VERDICT.UNKNOWN) {
+        context.tasks.finish(row.id, 'UNKNOWN', null,
+          assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+        return;
+      }
+      await delay(Math.min(INSTITUTION_LIMITS.NO_EVENT_POLL_MS, Math.max(1, end - Date.now())),
+        undefined, {signal: context.stopSignal});
+    }
+    if (!context.stopSignal.aborted) {
+      context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+    }
+  }).catch(() => {
+    // 对账失败不得断言任务未执行，也不得改变为 FAILED。
+    context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+    context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'RECONCILIATION_UNAVAILABLE');
+  });
+}
+
+/**
+ * 启动期分阶段恢复入口。
+ *
+ * 执行顺序：
+ * 1. 查询 7 天有效期内的 QUEUED/RUNNING 记录；
+ * 2. 无法证明阶段（旧库缺指纹）、过期或配置漂移的记录先明确结论，绝不投递 Prompt；
+ * 3. CLAIMED 且一致的记录恢复到 QUEUED，沿用原任务 ID 与幂等键；
+ * 4. DISPATCHED 且一致的记录按 maxConcurrency 限额并发执行原 Session 只读对账；
+ * 5. 所有恢复对账名额先于新任务计数，避免重启后瞬时超额执行。
+ */
+export async function recoverInstitutionTasks(
+  input: RecoverInstitutionTasksInput,
+): Promise<RecoverySummary> {
+  const {tasks, note, fingerprint, maxConcurrency} = input;
+  const cutoff = Date.now() - INSTITUTION_LIMITS.RETENTION_MS;
+  // 取出所有未完成记录，再按有效期分类：过期未投递任务需明确失败，而非静默留在队列里。
+  const rows = tasks.recoverableTasks(0);
+  const dispatched: TaskRow[] = [];
+  const summary: RecoverySummary = {
+    queuedRestored: 0,
+    dispatchedScheduled: 0,
+    failedExpired: 0,
+    failedDrift: 0,
+    unknownUnverifiable: 0,
+    completion: Promise.resolve(),
+  };
+
+  for (const row of rows) {
+    const isDispatched = row.delivery_stage === TASK_DELIVERY_STAGE.DISPATCHED;
+    if (!row.fingerprint) {
+      // 旧库记录没有投递上下文，无法证明是否送达：保持 UNKNOWN，不重放。
+      tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'MISSING_RECOVERY_FINGERPRINT');
+      summary.unknownUnverifiable++;
+      continue;
+    }
+    if (row.created_at < cutoff) {
+      // 已超出 7 天保留期：未投递任务明确 FAILED；可能已投递任务无法核实，落 UNKNOWN。
+      if (isDispatched) {
+        tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+      } else {
+        tasks.failRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+      }
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+      summary.failedExpired++;
+      continue;
+    }
+    if (row.fingerprint !== fingerprint) {
+      // 配置漂移：未投递任务明确 FAILED；可能已投递任务必须禁止重发，落 UNKNOWN。
+      if (isDispatched) {
+        tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      } else {
+        tasks.failRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      }
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      summary.failedDrift++;
+      continue;
+    }
+    if (isDispatched && row.session_id) {
+      dispatched.push(row);
+    } else if (isDispatched) {
+      tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'MISSING_SESSION_ID');
+      summary.unknownUnverifiable++;
+    } else {
+      tasks.resetToQueued(row.id);
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_READY, 'INFO', TASK_DELIVERY_STAGE.CLAIMED);
+      summary.queuedRestored++;
+    }
+  }
+
+  summary.dispatchedScheduled = dispatched.length;
+  const recoveryContext: RecoveryContext = {
+    tasks,
+    execution: input.execution,
+    nativeConnection: input.nativeConnection,
+    note,
+    stopSignal: input.stopSignal,
+  };
+  summary.completion = runBoundedReconciliation(dispatched, recoveryContext, {
+    maxConcurrency: Math.max(1, maxConcurrency),
+    onDispatchStart: input.onDispatchStart,
+    onDispatchDone: input.onDispatchDone,
+  });
+  if (input.awaitDispatched) {
+    await summary.completion;
+  }
+  return summary;
+}
+
+/** 有界并发对账：running 的恢复任务与新任务共享 maxConcurrency 名额。 */
+async function runBoundedReconciliation(
+  rows: TaskRow[],
+  context: RecoveryContext,
+  options: {
+    maxConcurrency: number;
+    onDispatchStart: (taskId: string) => void;
+    onDispatchDone: (taskId: string) => void;
+  },
+): Promise<void> {
+  if (!rows.length || context.stopSignal.aborted) {
+    return;
+  }
+  let cursor = 0;
+  const workerCount = Math.min(options.maxConcurrency, rows.length);
+  const workers = Array.from({length: workerCount}, async () => {
+    while (cursor < rows.length && !context.stopSignal.aborted) {
+      const row = rows[cursor++];
+      options.onDispatchStart(row.id);
+      try {
+        await reconcileDispatchedTask(row, context);
+      } finally {
+        options.onDispatchDone(row.id);
+      }
+    }
+  });
+  await Promise.all(workers);
+}

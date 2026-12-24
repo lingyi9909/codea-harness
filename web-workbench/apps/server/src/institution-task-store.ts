@@ -49,6 +49,9 @@ export type TaskRow = {
   result_text: string | null;
   error_code: string | null;
   external_user_id: string | null;
+  delivery_stage: TaskDeliveryStage;
+  fingerprint: string | null;
+  prompt_sent_at: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -81,6 +84,12 @@ export type InstitutionTaskStoreOptions = {
   serviceIdentity?: string;
   /** 是否启动定时分批清理；单元测试可关闭以精确控制清理时机。 */
   scheduleCleanup?: boolean;
+  /**
+   * 是否由仓储构造函数直接将 QUEUED/RUNNING 改为 UNKNOWN。
+   * 默认 true 保持旧版直接调用方兼容；服务启动恢复（API06）显式传 false，
+   * 由 InstitutionIntegration 按投递阶段执行分阶段对账，避免误判或重复投递。
+   */
+  autoReconcile?: boolean;
 };
 
 /**
@@ -125,6 +134,8 @@ export class InstitutionTaskStore {
       "request_id TEXT NOT NULL,payload_hash TEXT NOT NULL,day TEXT NOT NULL,msg_sn TEXT NOT NULL," +
       "gateway_service_name TEXT," +
       "status TEXT NOT NULL,session_id TEXT,result_text TEXT,error_code TEXT,external_user_id TEXT," +
+      // API06：投递阶段与配置指纹，用于区分“可证明未投递”与“可能已投递”。
+      "delivery_stage TEXT NOT NULL DEFAULT 'CLAIMED',fingerprint TEXT,prompt_sent_at INTEGER," +
       "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL," +
       "UNIQUE(client_id,user_hash,request_id));" +
       // API01：以 created_at 为首列的索引，供 7 天有效期过滤与分批物理清理命中。
@@ -165,20 +176,34 @@ export class InstitutionTaskStore {
     if (!columns.some(column => column.name === 'gateway_service_name')) {
       this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN gateway_service_name TEXT");
     }
+    // 增量迁移 API06 字段：旧库历史任务的指纹保留 NULL，无法证明投递阶段时不重放。
+    if (!columns.some(column => column.name === 'delivery_stage')) {
+      this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN delivery_stage TEXT NOT NULL DEFAULT 'CLAIMED'");
+    }
+    if (!columns.some(column => column.name === 'fingerprint')) {
+      this.db.exec('ALTER TABLE institution_api_tasks ADD COLUMN fingerprint TEXT');
+    }
+    if (!columns.some(column => column.name === 'prompt_sent_at')) {
+      this.db.exec('ALTER TABLE institution_api_tasks ADD COLUMN prompt_sent_at INTEGER');
+    }
+    this.db.prepare("UPDATE institution_api_tasks SET delivery_stage='DISPATCHED' " +
+      "WHERE session_id IS NOT NULL AND delivery_stage='CLAIMED'").run();
     // 存量有 Session 的任务回填待回收记录；只有回填完成后才允许按 7 天有效期物理清理。
     this.backfillSessionCleanup();
 
-    // 诊断日志写入失败不能阻断重启恢复或导致重复执行。
-    try {
-      this.db.prepare("INSERT INTO institution_api_task_events(task_id,at,level,event_type,detail) " +
-        "SELECT id,?,'WARN','TASK_RESTARTED','PROCESS_RESTARTED' FROM institution_api_tasks " +
-        "WHERE status IN ('QUEUED','RUNNING')").run(Date.now());
-    } catch {
-      // Best effort only.
+    if (options.autoReconcile !== false) {
+      // 兼容旧版直接构造仓储的调用方：诊断日志写入失败不能阻断状态迁移。
+      try {
+        this.db.prepare("INSERT INTO institution_api_task_events(task_id,at,level,event_type,detail) " +
+          "SELECT id,?,'WARN','TASK_RESTARTED','PROCESS_RESTARTED' FROM institution_api_tasks " +
+          "WHERE status IN ('QUEUED','RUNNING')").run(Date.now());
+      } catch {
+        // Best effort only.
+      }
+      // 崩溃或重启不得静默重放模型/工具动作：无法证明投递阶段时统一 UNKNOWN。
+      this.db.prepare("UPDATE institution_api_tasks SET status='UNKNOWN',error_code=?,updated_at=?" +
+        " WHERE status IN ('QUEUED','RUNNING')").run(INSTITUTION_ERROR_CODE.PROCESS_RESTARTED, Date.now());
     }
-    // 崩溃或重启不得静默重放模型/工具动作：无法证明投递阶段时统一 UNKNOWN。
-    this.db.prepare("UPDATE institution_api_tasks SET status='UNKNOWN',error_code=?,updated_at=?" +
-      " WHERE status IN ('QUEUED','RUNNING')").run(INSTITUTION_ERROR_CODE.PROCESS_RESTARTED, Date.now());
 
     // 启动时执行有界分批清理，其余由定时器分批处理，绝不在 GET 中执行 DELETE。
     this.pruneExpiredBatch(Date.now() - RETENTION_MS, CLEANUP_BATCH_SIZE * 10);
@@ -554,19 +579,20 @@ export class InstitutionTaskStore {
    * 从队列领取最早任务：QUEUED -> RUNNING。
    * Java 类比：带状态条件的 CAS 更新；只有 UPDATE changes===1 的调用者领取成功。
    */
-  take(): TaskRow | undefined {
+  take(fingerprint?: string): TaskRow | undefined {
     const row = this.db.prepare("SELECT * FROM institution_api_tasks WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1")
       .get() as TaskRow | undefined;
     if (!row) {
       return undefined;
     }
-    const changed = this.db.prepare("UPDATE institution_api_tasks SET status='RUNNING',updated_at=? WHERE id=? AND status='QUEUED'")
-      .run(Date.now(), row.id);
+    const changed = this.db.prepare("UPDATE institution_api_tasks SET status='RUNNING',delivery_stage=?,fingerprint=?,updated_at=?" +
+      " WHERE id=? AND status='QUEUED'")
+      .run(TASK_DELIVERY_STAGE.CLAIMED, fingerprint ?? null, Date.now(), row.id);
     if (Number(changed.changes) !== 1) {
       return undefined;
     }
     this.recordDiagnostic(row.id, DIAGNOSTIC_EVENT.TASK_RUNNING);
-    return {...row, status: 'RUNNING'};
+    return {...row, status: 'RUNNING', delivery_stage: TASK_DELIVERY_STAGE.CLAIMED, fingerprint: fingerprint ?? null};
   }
 
   /**
@@ -621,15 +647,18 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 保存该任务对应的 OpenCode Session ID，并在同一事务写入独立的待回收关联（API01/API04）。
+   * 保存该任务对应的 OpenCode Session ID 并标记「可能已投递」，同时在同一事务写入独立的待回收关联（API01/API04/API06）。
+   * 原 Session 创建后、Prompt 投递前就落盘阶段与标识：此后若进程崩溃，
+   * 重启只能只读核对原 Session，绝不能重发 Prompt。
    * 待回收记录不设置外键，任务 7 天后被物理清理时仍保留，供后续原 Session 对账。
    */
   session(id: string, nativeId: string): void {
     const now = Date.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare("UPDATE institution_api_tasks SET session_id=?,updated_at=? WHERE id=? AND status='RUNNING'")
-        .run(nativeId, now, id);
+      this.db.prepare("UPDATE institution_api_tasks " +
+        "SET session_id=?,delivery_stage=?,prompt_sent_at=?,updated_at=? WHERE id=? AND status='RUNNING'")
+        .run(nativeId, TASK_DELIVERY_STAGE.DISPATCHED, now, now, id);
       this.db.prepare("INSERT OR IGNORE INTO institution_api_session_cleanup " +
         "(task_id,session_id,owner_instance,status,created_at,due_at) VALUES (?,?,?,?,?,?)")
         .run(id, nativeId, this.serviceIdentity, CLEANUP_STATE.PENDING, now, now + RETENTION_MS);
@@ -666,27 +695,92 @@ export class InstitutionTaskStore {
 
   /** 完成任务并写入最终结果；WHERE status='RUNNING' 防止覆盖已经终止的任务。 */
   finish(id: string, next: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', result: string | null, error: string | null): void {
-    const saved = this.db.prepare("UPDATE institution_api_tasks SET status=?,result_text=?,error_code=?,msg_sn='',updated_at=?" +
-      " WHERE id=? AND status='RUNNING'").run(next, result, error, Date.now(), id);
+    const saved = this.db.prepare("UPDATE institution_api_tasks " +
+      "SET status=?,result_text=?,error_code=?,msg_sn='',delivery_stage=?,updated_at=?" +
+      " WHERE id=? AND status='RUNNING'")
+      .run(next, result, error, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
     if (Number(saved.changes) === 1) {
       this.recordDiagnostic(id, 'TASK_' + next, next === 'SUCCEEDED' ? 'INFO' : 'ERROR', error ?? undefined);
     }
   }
 
   /**
-   * 服务关闭时标记未完成任务 UNKNOWN（不是 FAILED）。
-   * 因为任务可能已经送达模型或 DBHub，不能安全地自动重放。
+   * 查询重启后可参与分阶段对账的任务；不包含已落库终态和无指纹的旧版记录。
+   * 有效期按 created_at 过滤，防止恢复多天前的陈旧排队任务。
    */
-  stopUnfinished(): void {
+  recoverableTasks(minCreatedAt: number): TaskRow[] {
+    return this.db.prepare(
+      "SELECT * FROM institution_api_tasks " +
+      "WHERE status IN ('QUEUED','RUNNING') " +
+      "AND delivery_stage IN ('CLAIMED','DISPATCHED') " +
+      "AND created_at >= ? ORDER BY created_at,id",
+    ).all(minCreatedAt) as TaskRow[];
+  }
+
+  /** 可证明未投递且配置指纹一致：恢复到 QUEUED，沿用原任务 ID（不新建业务任务）。 */
+  resetToQueued(id: string): void {
+    this.db.prepare("UPDATE institution_api_tasks SET status='QUEUED',error_code=NULL,delivery_stage=?,updated_at=?" +
+      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
+      .run(TASK_DELIVERY_STAGE.CLAIMED, Date.now(), id);
+  }
+
+  /** 恢复校验不通过：明确失败并给出可识别原因，禁止投递 Prompt。 */
+  failRecovery(id: string, errorCode: string): void {
+    this.db.prepare("UPDATE institution_api_tasks SET status='FAILED',error_code=?,delivery_stage=?,updated_at=?" +
+      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
+      .run(errorCode, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
+    this.recordDiagnostic(id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'ERROR', errorCode);
+  }
+
+  /** 原 Session 核实失败或身份不符：保持 UNKNOWN，绝不重发 Prompt。 */
+  markUnknownRecovery(id: string, errorCode: string): void {
+    this.db.prepare("UPDATE institution_api_tasks SET status='UNKNOWN',error_code=?,delivery_stage=?,updated_at=?" +
+      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
+      .run(errorCode, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
+    this.recordDiagnostic(id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', errorCode);
+  }
+
+  /** 仅写入停机诊断事件，不改动任务状态；供 API06 分阶段恢复保留可恢复上下文。 */
+  markStoppedDiagnostic(): void {
     try {
       this.db.prepare("INSERT INTO institution_api_task_events(task_id,at,level,event_type,detail) " +
         "SELECT id,?,'WARN','TASK_STOPPED','SERVER_STOPPED' FROM institution_api_tasks " +
         "WHERE status IN ('QUEUED','RUNNING')").run(Date.now());
     } catch {
-      // Continue updating task states even if diagnostic persistence fails.
+      // 诊断写入失败不得阻断服务关闭。
     }
+  }
+
+  /**
+   * 兼容旧版直接调用方：关闭时将未完成任务标记 UNKNOWN（不是 FAILED）。
+   * API06 服务关闭不再调用本方法，而是保留 QUEUED/RUNNING 与 delivery_stage/fingerprint，
+   * 由下次启动按投递阶段恢复或对账，避免把可证明未投递的任务误判为 UNKNOWN。
+   */
+  stopUnfinished(): void {
+    this.markStoppedDiagnostic();
     this.db.prepare("UPDATE institution_api_tasks SET status='UNKNOWN',error_code=?,updated_at=?" +
       " WHERE status IN ('QUEUED','RUNNING')").run(INSTITUTION_ERROR_CODE.SERVER_STOPPED, Date.now());
+  }
+
+  /** 保存启动健康检查摘要（不关联单个任务，便于本机管理员排障）。 */
+  setStartupHealth(eventType: string, level: 'INFO' | 'WARN' | 'ERROR', detail: string): void {
+    this.db.prepare("INSERT INTO institution_api_settings(key,value) VALUES('startup_health',?) " +
+      "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify({at: Date.now(), eventType, level, detail}));
+  }
+
+  /** 读取最近一次启动健康检查摘要。 */
+  getStartupHealth(): {at: number; eventType: string; level: string; detail: string} | null {
+    const row = this.db.prepare("SELECT value FROM institution_api_settings WHERE key='startup_health'")
+      .get() as {value: string} | undefined;
+    if (!row) {
+      return null;
+    }
+    try {
+      return JSON.parse(row.value) as {at: number; eventType: string; level: string; detail: string};
+    } catch {
+      return null;
+    }
   }
 
   /** 释放 SQLite 文件句柄与定时清理器。 */

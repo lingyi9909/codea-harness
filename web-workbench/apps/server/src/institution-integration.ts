@@ -30,7 +30,7 @@ import {type ExecutionRegistry} from './execution-registry.ts';
 import {type Binding,type SceneConfigStore} from './scene-config.ts';
 import {type SceneAccessStore,applyToolPolicy} from './scene-access.ts';
 import type {chatConnection} from './modules/chat/connection.ts';
-import {InstitutionTaskStore,validConcurrency} from './institution-task-store.ts';
+import {InstitutionTaskStore,TASK_DELIVERY_STAGE,validConcurrency} from './institution-task-store.ts';
 import {encodeSafeFailure} from './institution-failure-diagnostics.ts';
 import type {InstitutionConcurrency,TaskRow,TaskStatus} from './institution-task-store.ts';
 import {
@@ -55,6 +55,16 @@ import {
 } from './institution/execution-state.ts';
 import type {SnapshotMessage} from './institution/result-evidence.ts';
 import {effectiveSceneBinding, resolveSceneSkill} from './institution/skill-discovery.ts';
+import {selectInstitutionModel} from './institution/model-selection.ts';
+import {computeRecoveryFingerprint, recoverInstitutionTasks} from './institution/recovery.ts';
+import type {RecoverySummary} from './institution/recovery.ts';
+import {
+  checkInstitutionPrerequisites,
+  handleInstitutionStartupFailure,
+  institutionStartupConfig,
+  recordStartupHealth,
+} from './institution/startup.ts';
+import type {InstitutionStartupHealth,InstitutionStartupConfig} from './institution/startup.ts';
 
 // 兼容旧代码的 import 路径，避免本轮阅读性重构影响现有测试或调用方。
 export {InstitutionTaskStore,INSTITUTION_CONCURRENCY_OPTIONS} from './institution-task-store.ts';
@@ -159,6 +169,12 @@ export class InstitutionIntegration {
   /** 每个原生 Session 对应一个本轮状态机，用于事件归属、去重与终态不可回退。 */
   private readonly roundStates = new Map<string, InstitutionExecutionState>();
   private closed=false;
+  /** 启动恢复期间仍在对账的任务 ID：对账名额先于新任务计入 maxConcurrency。 */
+  private readonly recoveryReserved = new Set<string>();
+  /** 首次启动时计算的配置指纹，写入 take() 供下次启动校验是否发生配置漂移。 */
+  private recoveryFingerprint: string | null = null;
+  /** 启动配置不可用（如 Skill/模型未就绪）时禁止领取新任务，等待人工修复后重启。 */
+  private startupDegraded = false;
   /** AbortController ≈ Java 的取消信号：用于停止轮询等待，不直接撤销已执行的 SQL。 */
   private readonly stop=new AbortController();
   private readonly cfg:InstitutionIntegrationConfig;
@@ -167,6 +183,81 @@ export class InstitutionIntegration {
   constructor(cfg:InstitutionIntegrationConfig,deps:InstitutionIntegrationDeps,tasks:InstitutionTaskStore){
     this.cfg=cfg;this.deps=deps;this.tasks=tasks;
     if(!deps.execution.singleService())throw new Error('INSTITUTION_API_REQUIRES_SINGLE_SERVICE_RUNTIME');
+  }
+
+  /**
+   * 选择本服务使用的模型（与启动恢复指纹计算共用同一选择逻辑）。
+   * 模型由工作台配置与原生目录决定，不接受 B 平台请求参数。
+   */
+  private async selectModel(
+    client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
+    binding: Binding,
+  ) {
+    const models = await client.model.list({location: {directory: binding.directory}});
+    return selectInstitutionModel(models.data, process.env.HARNESS_INSTITUTION_API_MODEL_ID?.trim());
+  }
+
+  /**
+   * 计算当前启动配置指纹与恢复所需上下文。
+   * 要素包括平台标识、工作目录、绑定目录/执行器、模型、工具权限与 Shell 放行开关；
+   * 任一变化都不得把未投递任务按旧上下文恢复排队。
+   */
+  private async computeCurrentRecoveryFingerprint(): Promise<string> {
+    const effective = effectiveSceneBinding(this.deps.sceneConfig, 'institution-message');
+    const binding = effective.binding;
+    if (binding.executor.type !== 'skill') {
+      throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SKILL_NOT_CONFIGURED);
+    }
+    const client = await this.deps.nativeConnection();
+    const model = await this.selectModel(client, binding);
+    const permissions = applyToolPolicy(
+      this.deps.execution.permissions(),
+      this.deps.sceneAccess.policy('institution-message'),
+    );
+    return computeRecoveryFingerprint({
+      clientId: this.cfg.clientId,
+      workspace: this.deps.workspace,
+      bindingDirectory: binding.directory,
+      executorType: binding.executor.type,
+      executorName: binding.executor.name,
+      modelId: model.id,
+      permissions,
+      allowInstitutionShell: this.deps.execution.institutionShellEnabled(),
+    });
+  }
+
+  /**
+   * 启动期分阶段恢复（API06/API07）：无首个 HTTP 请求也必须执行。
+   * 先完成未投递任务排队与指纹计算，再启动原 Session 只读对账和正常调度。
+   * 恢复失败时置 degraded，禁止领取新任务，由启动层按 isolated/strict 处理。
+   */
+  async recover(options: {awaitDispatched?: boolean} = {}): Promise<RecoverySummary> {
+    if (this.closed) {
+      throw new Error('SERVER_STOPPED');
+    }
+    try {
+      this.recoveryFingerprint = await this.computeCurrentRecoveryFingerprint();
+    } catch (error) {
+      this.startupDegraded = true;
+      this.note('startup', DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'ERROR',
+        error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      throw error;
+    }
+    const summary = await recoverInstitutionTasks({
+      tasks: this.tasks,
+      execution: this.deps.execution,
+      nativeConnection: this.deps.nativeConnection,
+      note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
+      stopSignal: this.stop.signal,
+      fingerprint: this.recoveryFingerprint,
+      maxConcurrency: this.tasks.concurrency(),
+      onDispatchStart: taskId => this.recoveryReserved.add(taskId),
+      onDispatchDone: taskId => this.recoveryReserved.delete(taskId),
+      awaitDispatched: options.awaitDispatched,
+    });
+    // 恢复阶段结束后才开放新任务调度；对账中的名额仍由 recoveryReserved 占位。
+    this.pump();
+    return summary;
   }
   /**
    * 读取业务用户标识并生成稳定摘要，用于同一用户的任务隔离和幂等。
@@ -184,6 +275,7 @@ export class InstitutionIntegration {
    * 幂等重放不会重复创建 Session；调用方拿到 taskId 后即可异步轮询。
    */
   create(userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string){
+    if(this.closed||this.startupDegraded)throw new AuthProblem(503,'INSTITUTION_MODULE_UNAVAILABLE');
     const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName,externalUserId);
     if(created.created)this.pump();
     return {data:status(created.row),created:created.created};
@@ -326,11 +418,12 @@ export class InstitutionIntegration {
    * 注意 JS 的 Promise 不等于“新建线程”：模型/DBHub 调用属于异步 I/O。
    */
   private pump(){
-    if(this.closed)return;
-    // Claims are synchronous and conditional in SQLite; each task has its own
-    // Promise, execution context and native OpenCode Session.
-    while(!this.closed&&this.active.size<this.tasks.concurrency()){
-      const task=this.tasks.take();
+    if(this.closed||this.startupDegraded)return;
+    // 领取名额包含启动恢复对账中的任务，确保对账优先于新任务执行。
+    const capacity=this.tasks.concurrency();
+    while(!this.closed&&!this.startupDegraded&&
+      this.active.size+this.recoveryReserved.size<capacity){
+      const task=this.tasks.take(this.recoveryFingerprint??undefined);
       if(!task)break;
       // job 的 Promise 会一直跟踪此任务，直到数据库状态落为终态。
       let job:Promise<void>;
@@ -502,17 +595,8 @@ export class InstitutionIntegration {
         const skill = await this.resolveSkill(task.id, client, binding, effective.source);
         this.note(task.id, 'SKILL_READY');
 
-        // 2. 在可用模型中选择 Kimi（也允许管理员通过环境变量指定）。
-        const models = await client.model.list({location: {directory: binding.directory}});
-        const enabled = models.data.filter(model => model.enabled);
-        const preferred = process.env.HARNESS_INSTITUTION_API_MODEL_ID?.trim();
-        const model = preferred ? enabled.find(item => item.id === preferred) :
-          enabled.find(item => item.id.toLowerCase() === 'kimi' || item.name.toLowerCase() === 'kimi') ??
-          enabled.find(item => (item.id + ' ' + item.name).toLowerCase().includes('kimi')) ??
-          (enabled.length === 1 ? enabled[0] : undefined);
-        if (!model) {
-          throw new AuthProblem(409, INSTITUTION_ERROR_CODE.MODEL_NOT_CONFIGURED);
-        }
+        // 2. 在可用模型中选择 Kimi（与启动恢复指纹使用同一公共选择器）。
+        const model = await this.selectModel(client, binding);
         this.note(task.id, 'MODEL_READY');
 
         // 3. 权限规则在 C 侧决定。每个任务都有独立的 OpenCode Session。
@@ -712,7 +796,11 @@ export class InstitutionIntegration {
       }
     }
   }
-  /** 关闭 C：停止继续领取任务，向轮询发送取消信号，并标记未完成状态。 */
+  /**
+   * 关闭 C：停止继续领取任务并向轮询发送取消信号。
+   * API06：不把 QUEUED/RUNNING 统一改成 UNKNOWN，而是保留 delivery_stage 与 fingerprint，
+   * 由下次启动按投递阶段恢复或只读对账，避免可证明未投递的任务被误判。
+   */
   close() {
     this.closed = true;
     this.stop.abort();
@@ -721,7 +809,8 @@ export class InstitutionIntegration {
     this.roundStates.clear();
     this.nativeWakeups.clear();
     this.recentNativeTerminal.clear();
-    this.tasks.stopUnfinished();
+    this.recoveryReserved.clear();
+    this.tasks.markStoppedDiagnostic();
     this.tasks.close();
   }
 }
@@ -733,14 +822,45 @@ export class InstitutionIntegration {
  *  - B 平台：POST 创建 / GET 查单笔，不提供应用层密钥或 IP 白名单
  *  - C 本机管理员：只读统计、聚合、配置并发；需本机会话+editors 权限
  */
-export function registerInstitutionIntegration(app:FastifyInstance,
-  deps:InstitutionIntegrationDeps,cfg:InstitutionIntegrationConfig){
-  // ??= 是「若左边为 null/undefined 才赋值」，类似 Java 的懒加载单例。
-  // 只有真的访问机构 API 才打开 SQLite，避免无关页面启动时创建数据文件。
+export async function registerInstitutionIntegration(app:FastifyInstance,
+  deps:InstitutionIntegrationDeps,cfg:InstitutionIntegrationConfig,
+  startup:InstitutionStartupConfig=institutionStartupConfig(),
+  options:{sharedPortIsolated?:boolean}={}){
   let manager:InstitutionIntegration|undefined;
-  const getManager=()=>manager??=new InstitutionIntegration(cfg,deps,
-    new InstitutionTaskStore(cfg.databasePath,deps.workspace));
+  let store:InstitutionTaskStore|undefined;
+  const checks=checkInstitutionPrerequisites(cfg,deps);
+  // 共享端口兼容模式下网页与 B API 尚未隔离，必须在健康检查中明确报告。
+  if(!options.sharedPortIsolated){
+    checks.push({name:'api-port-isolation',status:'DEGRADED',detail:'SHARED_PORT_NOT_ISOLATED'});
+  }
+  let health:InstitutionStartupHealth;
+  if(!startup.enabled){
+    // 纯页面实例不抢 SQLite 租约，也不执行机构任务恢复。
+    health={enabled:false,ok:true,mode:startup.mode,recoveryCompleted:false,
+      checks:[{name:'institution-api',status:'DEGRADED',detail:'DISABLED_BY_CONFIG'}],
+      errorCode:null,sharedPortIsolated:Boolean(options.sharedPortIsolated)};
+  }else{
+    try{
+      // API06/API07：启动期即取得唯一租约、完成迁移和分阶段恢复，
+      // 然后才允许注册并开放新任务调度，不再等待首个 HTTP 请求。
+      store=new InstitutionTaskStore(cfg.databasePath,deps.workspace,{autoReconcile:false});
+      manager=new InstitutionIntegration(cfg,deps,store);
+      await manager.recover();
+      health={enabled:true,ok:checks.every(check=>check.status!=='FAILED'),
+        mode:startup.mode,recoveryCompleted:true,checks,errorCode:null,
+        sharedPortIsolated:Boolean(options.sharedPortIsolated)};
+    }catch(error){
+      // isolated（默认）仅隔离机构模块，普通工作台页面继续可用；strict 直接中断启动。
+      health=handleInstitutionStartupFailure(error,startup,checks,
+        Boolean(options.sharedPortIsolated));
+    }
+  }
+  recordStartupHealth(store,health);
   app.addHook('onClose',()=>manager?.close());
+  const requireManager=()=>{
+    if(!manager)throw new AuthProblem(503,health.errorCode??'INSTITUTION_MODULE_UNAVAILABLE');
+    return manager;
+  };
   // 管理接口共用 /config 编辑权限：真实回环地址 + 登录会话 + editors 名单。
   // PATCH 还要求 CSRF（防止从其他网站伪造管理员的更改请求）。
   // B 自报的 X-Workbench-User-Id 绝不能用于判定管理员身份。
@@ -755,16 +875,24 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     if(!deps.sceneConfig.canEdit(session.profile.name))
       throw new AuthProblem(403,'SCENE_CONFIG_EDIT_FORBIDDEN');
   };
+  // 本机管理员可查看启动检查结果、租约异常与共享端口隔离状态，便于现场排障。
+  app.get('/api/v1/institution-startup-health',async(req,reply)=>{
+    authorizeAdmin(req);
+    return reply.header('Cache-Control','no-store').send({data:{
+      ...health,
+      lastStartupHealth:store?.getStartupHealth()??null,
+    },requestId:randomUUID()});
+  });
   // -------- C 本机管理员接口（不可让 B 或普通 LAN 用户直接访问）--------
   app.get('/api/v1/institution-access',async(req,reply)=>{
     authorizeAdmin(req);
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().usageAdmin(),requestId:randomUUID()});
+      .send({data:requireManager().usageAdmin(),requestId:randomUUID()});
   });
   app.get('/api/v1/institution-concurrency',async(req,reply)=>{
     authorizeAdmin(req);
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().concurrencyStatus(),requestId:randomUUID()});
+      .send({data:requireManager().concurrencyStatus(),requestId:randomUUID()});
   });
   // Fastify 的 <{Body:...}> 相当于声明 Request DTO，schema 是运行时 JSON 校验。
   app.patch<{Body:{maxConcurrency:number}}>('/api/v1/institution-concurrency',{
@@ -775,7 +903,7 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     if(!validConcurrency(req.body.maxConcurrency))
       throw new AuthProblem(400,'INSTITUTION_CONCURRENCY_INVALID');
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().setConcurrency(req.body.maxConcurrency),requestId:randomUUID()});
+      .send({data:requireManager().setConcurrency(req.body.maxConcurrency),requestId:randomUUID()});
   });
   const parseAdminOffset=(value:string)=>{
     if(!/^[0-9]{1,7}$/.test(String(value))||Number(value)>1000000)
@@ -791,7 +919,7 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     const {q='',offset='0',limit='50'}=req.query;
     if(q&&!validId(q))throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().groupsAdmin(q||undefined,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
+      .send({data:requireManager().groupsAdmin(q||undefined,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
   });
   app.get<{Querystring:{status?:string;q?:string;offset?:string;limit?:string;userHash?:string}}>(ADMIN_ROOT,async(req,reply)=>{
     authorizeAdmin(req);
@@ -801,7 +929,7 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     if(q&&!validId(q)||userHash&&!/^[a-f0-9]{64}$/.test(userHash))
       throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().listAdmin(state==='ALL'?undefined:state as TaskStatus,q||undefined,
+      .send({data:requireManager().listAdmin(state==='ALL'?undefined:state as TaskStatus,q||undefined,
         parseAdminOffset(offset),userHash,parseAdminLimit(limit)),requestId:randomUUID()});
   });
   // Logs are admin-only, paginated and never exposed by platform B's GET.
@@ -810,13 +938,13 @@ export function registerInstitutionIntegration(app:FastifyInstance,
     if(!taskIdPattern.test(req.params.id))throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
     const {offset='0',limit='20'}=req.query;
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().eventsAdmin(req.params.id,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
+      .send({data:requireManager().eventsAdmin(req.params.id,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
   });
   app.get<{Params:{id:string}}>(ADMIN_ROOT+'/:id',async(req,reply)=>{
     authorizeAdmin(req);
     if(!taskIdPattern.test(req.params.id))throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
     return reply.header('Cache-Control','no-store')
-      .send({data:getManager().detailAdmin(req.params.id),requestId:randomUUID()});
+      .send({data:requireManager().detailAdmin(req.params.id),requestId:randomUUID()});
   });
   // -------- B 平台的外部接口：创建任务须同时提供网管服务名 --------
   app.post<{Body:{date:string;msgSn:string;requestId:string;gatewayServiceName:string}}>(API_ROOT,{
@@ -826,7 +954,7 @@ export function registerInstitutionIntegration(app:FastifyInstance,
       gatewayServiceName:{type:'string',minLength:1,maxLength:256},
     }}},
   },async(req,reply)=>{
-    const service=getManager();
+    const service=requireManager();
     const user=service.ownerFor(req);
     const {date,msgSn,requestId,gatewayServiceName}=req.body;
     institutionDayRange(date);
@@ -839,7 +967,7 @@ export function registerInstitutionIntegration(app:FastifyInstance,
       .send({data:result.data,requestId:randomUUID()});
   });
   app.get<{Params:{id:string}}>(API_ROOT+'/:id',async(req,reply)=>{
-    const service=getManager();
+    const service=requireManager();
     const user=service.ownerFor(req);
     const id=req.params.id;
     if(!taskIdPattern.test(id))

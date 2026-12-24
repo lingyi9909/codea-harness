@@ -156,7 +156,7 @@ export async function createApp(opts:{nativeConnection?:ReturnType<typeof chatCo
   // Multi-user/isolated runtimes do not share this integration's execution context.
   if(localSession&&workspace&&sceneConfig&&sceneAccess&&opts.auth instanceof LocalAuth&&
      opts.execution?.singleService()&&opts.nativeConnection){
-    registerInstitutionIntegration(app,{
+    await registerInstitutionIntegration(app,{
       workspace,sceneConfig,sceneAccess,auth:opts.auth,
       execution:opts.execution,nativeConnection:opts.nativeConnection,
     },institutionIntegrationConfig());
