@@ -327,6 +327,8 @@ export class InstitutionTaskStore {
     msgSn: string,
     gatewayServiceName: string,
     externalUserId?: string,
+    /** 入队时持久化的当前配置指纹；从未领取即重启时据此安全恢复排队（R4）。 */
+    fingerprint?: string | null,
   ): {row: TaskRow; created: boolean} {
     const payloadHash = DIGEST(JSON.stringify([day, msgSn, gatewayServiceName]));
     const id = randomUUID();
@@ -337,8 +339,8 @@ export class InstitutionTaskStore {
     );
     const insert = this.db.prepare(
       "INSERT OR IGNORE INTO institution_api_tasks " +
-      "(id,client_id,user_hash,request_id,payload_hash,day,msg_sn,gateway_service_name,external_user_id,status,created_at,updated_at) " +
-      "VALUES (?,?,?,?,?,?,?,?,?,'QUEUED',?,?)",
+      "(id,client_id,user_hash,request_id,payload_hash,day,msg_sn,gateway_service_name,external_user_id,status,fingerprint,created_at,updated_at) " +
+      "VALUES (?,?,?,?,?,?,?,?,?,'QUEUED',?,?,?)",
     );
     const deleteExpired = this.db.prepare(
       'DELETE FROM institution_api_tasks WHERE id=? AND created_at<?',
@@ -357,7 +359,7 @@ export class InstitutionTaskStore {
       }
       if (!row) {
         const change = insert.run(id, clientId, userHash, requestId, payloadHash, day, msgSn,
-          gatewayServiceName, externalUserId ?? null, now, now);
+          gatewayServiceName, externalUserId ?? null, fingerprint ?? null, now, now);
         created = Number(change.changes) === 1;
       }
       row = lookupKey.get(clientId, userHash, requestId) as TaskRow | undefined;
@@ -577,23 +579,37 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 从队列领取最早任务：QUEUED -> RUNNING。
+   * 从队列领取最早的有效任务：QUEUED -> RUNNING（R4/R5）。
    * Java 类比：带状态条件的 CAS 更新；只有 UPDATE changes===1 的调用者领取成功。
+   * 领取时校验入队指纹：与当前启动配置不一致的排队任务明确 FAILED(RECOVERY_DRIFT)，
+   * 不得按旧 Skill/模型上下文执行，也不得跳过其他有效任务。
    */
   take(fingerprint?: string): TaskRow | undefined {
-    const row = this.db.prepare("SELECT * FROM institution_api_tasks WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1")
-      .get() as TaskRow | undefined;
-    if (!row) {
-      return undefined;
+    const selectQueued = this.db.prepare(
+      "SELECT * FROM institution_api_tasks WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1",
+    );
+    const claim = this.db.prepare(
+      "UPDATE institution_api_tasks SET status='RUNNING',delivery_stage=?,fingerprint=?,updated_at=?" +
+      " WHERE id=? AND status='QUEUED'",
+    );
+    for (;;) {
+      const row = selectQueued.get() as TaskRow | undefined;
+      if (!row) {
+        return undefined;
+      }
+      if (row.fingerprint && fingerprint && row.fingerprint !== fingerprint) {
+        this.failRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+        continue;
+      }
+      const effectiveFingerprint = row.fingerprint ?? fingerprint ?? null;
+      const changed = claim.run(TASK_DELIVERY_STAGE.CLAIMED, effectiveFingerprint, Date.now(), row.id);
+      if (Number(changed.changes) !== 1) {
+        continue;
+      }
+      this.recordDiagnostic(row.id, DIAGNOSTIC_EVENT.TASK_RUNNING);
+      return {...row, status: 'RUNNING', delivery_stage: TASK_DELIVERY_STAGE.CLAIMED,
+        fingerprint: effectiveFingerprint};
     }
-    const changed = this.db.prepare("UPDATE institution_api_tasks SET status='RUNNING',delivery_stage=?,fingerprint=?,updated_at=?" +
-      " WHERE id=? AND status='QUEUED'")
-      .run(TASK_DELIVERY_STAGE.CLAIMED, fingerprint ?? null, Date.now(), row.id);
-    if (Number(changed.changes) !== 1) {
-      return undefined;
-    }
-    this.recordDiagnostic(row.id, DIAGNOSTIC_EVENT.TASK_RUNNING);
-    return {...row, status: 'RUNNING', delivery_stage: TASK_DELIVERY_STAGE.CLAIMED, fingerprint: fingerprint ?? null};
   }
 
   /**
@@ -601,10 +617,17 @@ export class InstitutionTaskStore {
    * 原生事件 ID 去重，避免重复时间线。
    */
   appendEvent(taskId: string, eventType: string, level: 'INFO' | 'WARN' | 'ERROR' = 'INFO', detail?: string, nativeEventId?: string): void {
-    // OM03：所有诊断文本在写入 SQLite 前统一脱敏；编码后的结构化失败已在生成时脱敏。
-    const safeDetail = detail === undefined
-      ? null
-      : detail.startsWith('SAFE_FAILURE_V1:') ? detail : redactDiagnosticText(detail).slice(0, 1024);
+    // R6：所有诊断文本在写入 SQLite 前统一脱敏；SAFE_FAILURE_V1 的 JSON 体单独做
+    // 结构化递归脱敏并保留完整 JSON 供管理员诊断解析，其余文本限制 1024 字符。
+    let safeDetail: string | null = null;
+    if (detail !== undefined) {
+      if (detail.startsWith('SAFE_FAILURE_V1:')) {
+        const safeBody = redactDiagnosticText(detail.slice('SAFE_FAILURE_V1:'.length));
+        safeDetail = ('SAFE_FAILURE_V1:' + safeBody).slice(0, 140000);
+      } else {
+        safeDetail = redactDiagnosticText(detail).slice(0, 1024);
+      }
+    }
     this.db.prepare('INSERT OR IGNORE INTO institution_api_task_events ' +
       '(task_id,at,level,event_type,detail,native_event_id) VALUES (?,?,?,?,?,?)')
       .run(taskId, Date.now(), level, eventType, safeDetail, nativeEventId ?? null);
@@ -721,10 +744,11 @@ export class InstitutionTaskStore {
   }
 
   /** 可证明未投递且配置指纹一致：恢复到 QUEUED，沿用原任务 ID（不新建业务任务）。 */
-  resetToQueued(id: string): void {
-    this.db.prepare("UPDATE institution_api_tasks SET status='QUEUED',error_code=NULL,delivery_stage=?,updated_at=?" +
+  resetToQueued(id: string, fingerprint?: string): void {
+    this.db.prepare("UPDATE institution_api_tasks SET status='QUEUED',error_code=NULL,delivery_stage=?," +
+      "fingerprint=COALESCE(?,fingerprint),updated_at=?" +
       " WHERE id=? AND status IN ('QUEUED','RUNNING')")
-      .run(TASK_DELIVERY_STAGE.CLAIMED, Date.now(), id);
+      .run(TASK_DELIVERY_STAGE.CLAIMED, fingerprint ?? null, Date.now(), id);
   }
 
   /** 恢复校验不通过：明确失败并给出可识别原因，禁止投递 Prompt。 */

@@ -6,7 +6,8 @@
  * 2. 受限模式在独立端口仅开放创建与查询，网页端口不再暴露 B 路由；
  * 3. 来源 IP 白名单（含 CIDR）与服务令牌鉴权，拒绝普通 LAN 客户端；
  * 4. 新旧路径跨端口查回同一任务，共用幂等域与租约，不重复投递 Prompt；
- * 5. 配置缺失、端口冲突、暂停模式的显式行为。
+ * 5. 配置缺失、端口冲突、暂停模式的显式行为；
+ * 6. R8：服务令牌场景强制 HTTPS 传输，仅信任受控 TLS 终止代理的转发头。
  */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -163,13 +164,47 @@ test('access config enforces explicit restricted port and source policy', () => 
     HARNESS_INSTITUTION_API_ALLOWED_IPS: '10.10.20.0/24, 192.168.1.10',
     HARNESS_INSTITUTION_API_AUTH_MODE: 'service-token',
     HARNESS_INSTITUTION_API_SERVICE_TOKEN: 'SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY',
+    HARNESS_INSTITUTION_API_TLS_PROXY_IPS: '10.10.30.5',
   });
   assert.equal(restricted.sharedPortIsolated, true);
+  assert.equal(restricted.requireHttps, true);
   assert.equal(restricted.restrictedPort, 4188);
   assert.deepEqual(restricted.allowedSources, ['10.10.20.0/24', '192.168.1.10']);
   assert.equal(isAllowedInstitutionSource('10.10.20.31', restricted.allowedSources), true);
   assert.equal(isAllowedInstitutionSource('::ffff:192.168.1.10', restricted.allowedSources), true);
   assert.equal(isAllowedInstitutionSource('10.10.21.31', restricted.allowedSources), false);
+});
+
+test('R8 service token mode enforces HTTPS via trusted TLS proxy only', () => {
+  const tokenEnv = {
+    HARNESS_INSTITUTION_API_AUTH_MODE: 'service-token',
+    HARNESS_INSTITUTION_API_SERVICE_TOKEN: 'SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY',
+  };
+  // 缺少 TLS 代理时显式拒绝启动，禁止明文 Bearer 令牌下发。
+  assert.throws(() => institutionAccessConfig(tokenEnv), /INSTITUTION_API_TLS_PROXY_REQUIRED/);
+  assert.throws(() => institutionAccessConfig({
+    ...tokenEnv,
+    HARNESS_INSTITUTION_API_TLS_PROXY_IPS: 'not-an-ip',
+  }), /INSTITUTION_API_TLS_PROXY_IPS_INVALID/);
+  const secure = institutionAccessConfig({
+    ...tokenEnv,
+    HARNESS_INSTITUTION_API_TLS_PROXY_IPS: '10.10.30.5, 10.10.40.0/24',
+  });
+  assert.equal(secure.requireHttps, true);
+  assert.deepEqual(secure.tlsProxyIps, ['10.10.30.5', '10.10.40.0/24']);
+  // 不能通过 REQUIRE_HTTPS=0 降级已启用的服务令牌保护。
+  assert.equal(institutionAccessConfig({
+    ...tokenEnv,
+    HARNESS_INSTITUTION_API_REQUIRE_HTTPS: '0',
+    HARNESS_INSTITUTION_API_TLS_PROXY_IPS: '10.10.30.5',
+  }).requireHttps, true);
+  // 无令牌场景也可显式开启 HTTPS 保护。
+  assert.equal(institutionAccessConfig({
+    HARNESS_INSTITUTION_API_REQUIRE_HTTPS: '1',
+    HARNESS_INSTITUTION_API_TLS_PROXY_IPS: '10.10.30.5',
+  }).requireHttps, true);
+  assert.throws(() => institutionAccessConfig({HARNESS_INSTITUTION_API_REQUIRE_HTTPS: 'yes'}),
+    /INSTITUTION_API_REQUIRE_HTTPS_INVALID/);
 });
 
 test('compatibility mode keeps V1 shared port routes and reports shared port not isolated', async () => {
@@ -259,6 +294,8 @@ test('restricted port serves only B create/query, blocks ordinary LAN clients an
       allowedSources: ['10.10.20.0/24'],
       serviceToken: null,
       sharedPortIsolated: true,
+      requireHttps: false,
+      tlsProxyIps: [],
     });
     try {
       const lan = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.30.9',
@@ -279,29 +316,44 @@ test('restricted port serves only B create/query, blocks ordinary LAN clients an
   }
 });
 
-test('restricted port supports service token auth and rejects missing or wrong credentials', async () => {
+test('restricted port supports service token auth over HTTPS and rejects missing or wrong credentials', async () => {
   const fakeManager = {} as InstitutionIntegration;
   const guarded = createRestrictedInstitutionApp(() => fakeManager, {
     portMode: 'restricted',
     authMode: INSTITUTION_AUTH_MODE.SERVICE_TOKEN,
     restrictedPort: 4192,
     bindHost: '127.0.0.1',
-    allowedSources: ['10.10.20.0/24'],
+    allowedSources: ['10.10.20.0/24', '10.10.30.5'],
     serviceToken: 'SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY',
     sharedPortIsolated: true,
+    requireHttps: true,
+    tlsProxyIps: ['10.10.30.5'],
   });
+  const httpsHeaders = {'x-forwarded-proto': 'https'};
   try {
-    const noToken = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.20.7',
-      headers: {'x-workbench-user-id': 'customer-01'}, payload: BODY});
+    // R8：携带有效令牌但走明文 HTTP 时，必须在鉴权前被拒绝。
+    const plainHttp = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.20.7',
+      headers: {'x-workbench-user-id': 'customer-01',
+        authorization: 'Bearer SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY'}, payload: BODY});
+    assert.equal(plainHttp.statusCode, 403);
+    assert.equal(plainHttp.json().error.code, 'INSTITUTION_HTTPS_REQUIRED');
+    // 不可信对端伪造 X-Forwarded-Proto: https 无效。
+    const forgedProto = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.20.7',
+      headers: {...httpsHeaders, 'x-workbench-user-id': 'customer-01',
+        authorization: 'Bearer SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY'}, payload: BODY});
+    assert.equal(forgedProto.statusCode, 403);
+    assert.equal(forgedProto.json().error.code, 'INSTITUTION_HTTPS_REQUIRED');
+    const noToken = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.30.5',
+      headers: {...httpsHeaders, 'x-workbench-user-id': 'customer-01'}, payload: BODY});
     assert.equal(noToken.statusCode, 401);
     assert.equal(noToken.json().error.code, 'INSTITUTION_SERVICE_AUTH_REQUIRED');
-    const wrongToken = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.20.7',
-      headers: {'x-workbench-user-id': 'customer-01', authorization: 'Bearer SYNTH_WRONG_TOKEN_12345'},
-      payload: BODY});
+    const wrongToken = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.30.5',
+      headers: {...httpsHeaders, 'x-workbench-user-id': 'customer-01',
+        authorization: 'Bearer SYNTH_WRONG_TOKEN_12345'}, payload: BODY});
     assert.equal(wrongToken.statusCode, 401);
-    const ok = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.20.7',
-      headers: {'x-workbench-user-id': 'customer-01', authorization: 'Bearer SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY'},
-      payload: BODY});
+    const ok = await guarded.inject({method: 'POST', url: API_ROOT, remoteAddress: '10.10.30.5',
+      headers: {...httpsHeaders, 'x-workbench-user-id': 'customer-01',
+        authorization: 'Bearer SYNTH_SERVICE_TOKEN_FOR_TEST_ONLY'}, payload: BODY});
     assert.notEqual(ok.statusCode, 401);
     assert.notEqual(ok.statusCode, 403);
   } finally {

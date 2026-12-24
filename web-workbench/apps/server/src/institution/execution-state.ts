@@ -21,7 +21,9 @@ import {
   type ExecutionVerdict,
 } from './constants.ts';
 import {
+  BUSINESS_OUTCOME,
   collectQueryEvidence,
+  detectBusinessOutcome,
   finalizeEvidence,
   findRoundFinalAnswer,
   findRoundIdleOutcome,
@@ -65,6 +67,14 @@ export type SnapshotFacts = {
   inboxCount: number;
   permissions: readonly PendingPermission[];
   forms: readonly PendingForm[];
+  /**
+   * 当前原生运行环境是否具备整轮成功/失败事件能力（R2）。
+   * 具备事件能力时禁止用“无活跃 + 收件箱空”的兼容推断提前确认成功，
+   * 必须等待真实整轮终态，避免延迟到达的 session.execution.failed 被覆盖。
+   */
+  nativeEventsSupported?: boolean;
+  /** 表单读取接口失败时不得凭快照认定成功（恢复阶段交互状态读取失败的安全兜底）。 */
+  formCheckUnavailable?: boolean;
 };
 
 /** 每轮开始时由 Service 捕获的投递前基线；原 Session ID 不改变。 */
@@ -126,9 +136,13 @@ export class InstitutionExecutionState {
     this.interruptRequired = false;
   }
 
-  /** 记录属于本轮的原生事件；返回是否触发终态判定。 */
+  /**
+   * 记录属于本轮的原生事件（R2/R3）。
+   * 已锁定的 FAILED 不可改写；但延迟到达的本轮失败/中断事件允许覆盖先前的
+   * SUCCEEDED（失败优先级始终高于成功证据），避免快照或早到事件误判成功。
+   */
   observeNativeEvent(event: NativeEventInput): void {
-    if (!this.baseline || this.terminal) {
+    if (!this.baseline || this.terminal?.verdict === 'FAILED') {
       return;
     }
     if (event.sessionID && event.sessionID !== this.baseline.sessionID) {
@@ -158,10 +172,12 @@ export class InstitutionExecutionState {
         this.interruptRequired = true;
         break;
       case 'session.execution.succeeded':
-        this.roundSucceeded = true;
+        if (!this.terminal) {
+          this.roundSucceeded = true;
+        }
         break;
       case 'session.tool.success':
-        if (isQueryTool(event.toolName)) {
+        if (!this.terminal && isQueryTool(event.toolName)) {
           this.queryToolNames.add(event.toolName);
         }
         break;
@@ -177,6 +193,11 @@ export class InstitutionExecutionState {
         // 单个 session.tool.failed / session.step.failed 仅用于诊断，不升级为整轮失败。
         break;
     }
+
+    if (this.terminal?.verdict === 'SUCCEEDED' &&
+      (this.roundFailedCode || this.permissionRequired || this.formBlockCode)) {
+      this.decide(this.failureAssessment());
+    }
   }
 
   /** 根据一次只读快照重新评估本轮状态；重复或乱序调用不会回退终态。 */
@@ -184,7 +205,7 @@ export class InstitutionExecutionState {
     if (!this.baseline) {
       throw new Error('INSTITUTION_EXECUTION_ROUND_NOT_STARTED');
     }
-    if (this.terminal) {
+    if (this.terminal?.verdict === 'FAILED') {
       return this.toAssessment(this.terminal);
     }
 
@@ -215,81 +236,130 @@ export class InstitutionExecutionState {
     }
 
     const final = findRoundFinalAnswer(facts.messages, baselineIds);
-
-    // 1. 明确的整轮失败或中断，直接阻断成功分支。
-    if (this.roundFailedCode) {
-      return this.decide({
-        verdict: EXECUTION_VERDICT.FAILED,
-        errorCode: this.roundFailedCode,
-        reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
-      });
-    }
-
-    // 2. 必需的人工表单输入或权限确认：B 端不代填，明确终止并尝试中断。
-    if (this.permissionRequired) {
-      return this.decide({
-        verdict: EXECUTION_VERDICT.FAILED,
-        errorCode: INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED,
-        reason: DIAGNOSTIC_EVENT.PERMISSION_REQUIRED,
-      });
-    }
-    if (this.formBlockCode) {
-      return this.decide({
-        verdict: EXECUTION_VERDICT.FAILED,
-        errorCode: this.formBlockCode,
-        reason: DIAGNOSTIC_EVENT.FORM_REQUIRED,
-      });
-    }
-
-    // 3. 已完成的原生 assistant 错误回复属于确定失败。
+    const business = final ? detectBusinessOutcome(final.answer) : null;
     if (final?.hasError) {
-      return this.decide({
-        verdict: EXECUTION_VERDICT.FAILED,
-        errorCode: INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED,
-        reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
-      });
+      // 已完成的原生 assistant 错误回复属于整轮失败，不能被中间成功文本掩盖。
+      this.roundFailedCode = INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED;
+    }
+
+    // 1. 失败判定始终高于成功证据：即使此前已得到 SUCCEEDED，本轮新出现的
+    //    原生失败、阻断或明确业务失败也必须升级为 FAILED（R2/R3）。
+    const failure = this.detectFailure(business?.outcome);
+    if (failure) {
+      return this.decide(failure);
+    }
+    if (this.terminal?.verdict === 'SUCCEEDED') {
+      return this.toAssessment(this.terminal);
     }
 
     const evidence = finalizeEvidence({
       hasCompletedQueryTool: this.queryToolNames.size > 0,
       queryToolNames: [...this.queryToolNames].sort(),
-      hasStructuredResult: false,
+      hasStructuredResult: Boolean(business?.structured),
       noMatchConfirmed: false,
     }, final?.answer ?? '');
 
-    // 4. 已确认整轮成功：必须再核对最终文本与业务查询证据。
+    // 2. 已确认整轮成功：再核对最终文本、业务结果与查询证据。
     const wholeRoundSucceeded = this.roundSucceeded || idleOutcome === 'succeeded';
     if (wholeRoundSucceeded) {
-      if (!final) {
-        // 原生终态事件可能先于最终消息落盘，继续短暂轮询。
+      // 表单接口不可用时无法排除“需要人工填写表单”的阻断，继续等待或超时落 UNKNOWN。
+      if (!final || facts.formCheckUnavailable) {
         return this.continueAssessment(evidence);
       }
-      return this.evaluateCompletedAnswer(final.answer, evidence, false);
+      return this.evaluateCompletedAnswer(final.answer, evidence, false, business?.outcome);
     }
 
-    // 5. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底：
-    //    仅在“无活跃、收件箱为空、有查询证据且非阶段性回复”时承认完成，并写入诊断标记。
-    if (!facts.active && facts.inboxCount === 0 && final) {
-      return this.evaluateCompletedAnswer(final.answer, evidence, true);
+    // 3. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底（R2）：
+    //    仅在没有整轮事件能力的运行环境中允许；支持原生事件的运行环境不得用
+    //    兼容推断提前覆盖真实终态，否则延迟到达的失败事件会被误判忽略。
+    if (!facts.nativeEventsSupported && !facts.active && facts.inboxCount === 0 && final &&
+      !facts.formCheckUnavailable) {
+      return this.evaluateCompletedAnswer(final.answer, evidence, true, business?.outcome);
     }
 
     return this.continueAssessment(evidence);
   }
 
   /**
+   * 汇总确定失败信号（失败优先于任何成功证据）。
+   * 单独抽取以便快照与延迟原生事件复用同一套业务规则。
+   */
+  private detectFailure(businessOutcome?: string): {
+    verdict: 'FAILED';
+    errorCode: string;
+    reason: string;
+  } | null {
+    if (this.roundFailedCode) {
+      return {
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: this.roundFailedCode,
+        reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
+      };
+    }
+    if (this.permissionRequired) {
+      return {
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED,
+        reason: DIAGNOSTIC_EVENT.PERMISSION_REQUIRED,
+      };
+    }
+    if (this.formBlockCode) {
+      return {
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: this.formBlockCode,
+        reason: DIAGNOSTIC_EVENT.FORM_REQUIRED,
+      };
+    }
+    if (businessOutcome === BUSINESS_OUTCOME.BLOCKED) {
+      return {
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED,
+        reason: DIAGNOSTIC_EVENT.BUSINESS_BLOCKED,
+      };
+    }
+    if (businessOutcome === BUSINESS_OUTCOME.FAILED) {
+      return {
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
+        reason: DIAGNOSTIC_EVENT.BUSINESS_FAILED,
+      };
+    }
+    return null;
+  }
+
+  private failureAssessment(): {verdict: 'FAILED'; errorCode: string; reason: string} {
+    return this.detectFailure() ?? {
+      verdict: EXECUTION_VERDICT.FAILED,
+      errorCode: INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED,
+      reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
+    };
+  }
+
+  /**
    * 整轮成功或等价终态已确认后的业务结果判定。
-   * 缺少查询证据或只有阶段性回复时不能落 SUCCEEDED，由 Service 进行最多两次短复核后落 UNKNOWN。
+   * 缺少查询证据、仅加载 Skill、证据不足或只有阶段性回复时不得落 SUCCEEDED；
+   * 由 Service 对 UNKNOWN 进行最多两次短复核后明确落库。
    */
   private evaluateCompletedAnswer(
     answer: string,
     evidence: BusinessEvidence,
     legacyFallback: boolean,
+    businessOutcome?: string,
   ): OutcomeAssessment {
     if (!answer) {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
         reason: 'EMPTY_ANSWER',
+      });
+    }
+    if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE) {
+      return this.decide({
+        verdict: EXECUTION_VERDICT.UNKNOWN,
+        errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
+        reason: 'INSUFFICIENT_EVIDENCE',
+        answer,
+        evidence,
       });
     }
     if (!evidence.hasCompletedQueryTool && !evidence.hasStructuredResult) {
@@ -355,7 +425,9 @@ export class InstitutionExecutionState {
     };
     // 只有确定成功或确定失败会锁定状态机；UNKNOWN 是暂定判定，
     // 可能被随后到达的本轮原生失败/中断事件覆盖（满足事件与快照乱序回放要求）。
-    if (input.verdict === EXECUTION_VERDICT.FAILED || input.verdict === EXECUTION_VERDICT.SUCCEEDED) {
+    // FAILED 具有最高优先级：允许覆盖先前的 SUCCEEDED，但一旦 FAILED 锁定后不可回退。
+    if (this.terminal?.verdict !== 'FAILED' &&
+      (input.verdict === EXECUTION_VERDICT.FAILED || input.verdict === EXECUTION_VERDICT.SUCCEEDED)) {
       this.terminal = decision;
     }
     return this.toAssessment(decision, input.answer, input.evidence, input.legacyFallback);

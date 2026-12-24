@@ -58,6 +58,7 @@ import {effectiveSceneBinding, resolveSceneSkill} from './institution/skill-disc
 import {selectInstitutionModel} from './institution/model-selection.ts';
 import {computeRecoveryFingerprint, recoverInstitutionTasks} from './institution/recovery.ts';
 import type {RecoverySummary} from './institution/recovery.ts';
+import {runInstitutionTask} from './institution/task-runner.ts';
 import {
   STARTUP_MODE,
   checkInstitutionPrerequisites,
@@ -134,23 +135,27 @@ export class InstitutionIntegration {
   // Event capability alone is not a healthy subscription. An offline stream
   // must retain the original fast read-only polling until it connects.
   private eventStreamOnline=false;
-  private readonly nativeTasks = new Map<string, string>();
-  private readonly nativeWakeups = new Map<string, () => void>();
-  private readonly recentNativeTerminal = new Map<string, number>();
+  /** 以下四个运行时映射由事件订阅与 task-runner.ts 共享，仅本类与 runner 访问。 */
+  readonly nativeTasks = new Map<string, string>();
+  readonly nativeWakeups = new Map<string, () => void>();
+  readonly recentNativeTerminal = new Map<string, number>();
   /** 每个原生 Session 对应一个本轮状态机，用于事件归属、去重与终态不可回退。 */
-  private readonly roundStates = new Map<string, InstitutionExecutionState>();
+  readonly roundStates = new Map<string, InstitutionExecutionState>();
   private closed=false;
   /** 启动恢复期间仍在对账的任务 ID：对账名额先于新任务计入 maxConcurrency。 */
   private readonly recoveryReserved = new Set<string>();
+  /** 中断后无法确认原生停止的任务：保留并发占位，等待下次启动只读对账（R3）。 */
+  readonly unconfirmedStops = new Set<string>();
   /** 首次启动时计算的配置指纹，写入 take() 供下次启动校验是否发生配置漂移。 */
   private recoveryFingerprint: string | null = null;
   /** 启动配置不可用（如 Skill/模型未就绪）时禁止领取新任务，等待人工修复后重启。 */
   private startupDegraded = false;
   /** AbortController ≈ Java 的取消信号：用于停止轮询等待，不直接撤销已执行的 SQL。 */
-  private readonly stop=new AbortController();
-  private readonly cfg:InstitutionIntegrationConfig;
-  private readonly deps:InstitutionIntegrationDeps;
-  private readonly tasks:InstitutionTaskStore;
+  readonly stop = new AbortController();
+  private readonly cfg: InstitutionIntegrationConfig;
+  /** 由 task-runner.ts 通过 TaskRunnerHost 读取，避免重复传递依赖。 */
+  readonly deps: InstitutionIntegrationDeps;
+  readonly tasks: InstitutionTaskStore;
   constructor(cfg:InstitutionIntegrationConfig,deps:InstitutionIntegrationDeps,tasks:InstitutionTaskStore){
     this.cfg=cfg;this.deps=deps;this.tasks=tasks;
     if(!deps.execution.singleService())throw new Error('INSTITUTION_API_REQUIRES_SINGLE_SERVICE_RUNTIME');
@@ -160,7 +165,7 @@ export class InstitutionIntegration {
    * 选择本服务使用的模型（与启动恢复指纹计算共用同一选择逻辑）。
    * 模型由工作台配置与原生目录决定，不接受 B 平台请求参数。
    */
-  private async selectModel(
+  async selectModel(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     binding: Binding,
   ) {
@@ -191,6 +196,7 @@ export class InstitutionIntegration {
       bindingDirectory: binding.directory,
       executorType: binding.executor.type,
       executorName: binding.executor.name,
+      modelProviderID: model.providerID,
       modelId: model.id,
       permissions,
       allowInstitutionShell: this.deps.execution.institutionShellEnabled(),
@@ -223,7 +229,12 @@ export class InstitutionIntegration {
       fingerprint: this.recoveryFingerprint,
       maxConcurrency: this.tasks.concurrency(),
       onDispatchStart: taskId => this.recoveryReserved.add(taskId),
-      onDispatchDone: taskId => this.recoveryReserved.delete(taskId),
+      // R5：恢复对账释放名额后立即补位消费队列，无需等待新的 B 平台请求。
+      onDispatchDone: taskId => {
+        this.recoveryReserved.delete(taskId);
+        this.pump();
+      },
+      onUnconfirmedStop: taskId => this.unconfirmedStops.add(taskId),
       awaitDispatched: options.awaitDispatched,
     });
     // 恢复阶段结束后才开放新任务调度；对账中的名额仍由 recoveryReserved 占位。
@@ -247,7 +258,9 @@ export class InstitutionIntegration {
    */
   create(userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string){
     if(this.closed||this.startupDegraded)throw new AuthProblem(503,'INSTITUTION_MODULE_UNAVAILABLE');
-    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName,externalUserId);
+    // R4：入队即持久化当前有效配置指纹，保证从未领取即重启的 QUEUED 任务可安全恢复。
+    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,
+      gatewayServiceName,externalUserId,this.recoveryFingerprint);
     if(created.created)this.pump();
     return {data:status(created.row),created:created.created};
   }
@@ -272,17 +285,30 @@ export class InstitutionIntegration {
   detailAdmin(id:string){return this.tasks.detailAdmin(id);}
   usageAdmin(){return {...this.tasks.usageAdmin(),currentPlatformLabel:this.cfg.clientId};}
   eventsAdmin(id:string,offset:number,limit=20){return this.tasks.eventsAdmin(id,offset,limit);}
+  /** 任务执行宿主接口：供 task-runner.ts 读取运行时状态，避免在 runner 中复制调度状态。 */
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  isEventStreamOnline(): boolean {
+    return this.eventStreamOnline;
+  }
+
   /** Diagnostics are best effort, never block or re-run the native task. */
-  private note(taskId:string,eventType:string,level:'INFO'|'WARN'|'ERROR'='INFO',detail?:string,nativeId?:string){
-    try{this.tasks.appendEvent(taskId,eventType,level,detail,nativeId);}
-    catch{/* SQLite diagnostic logging must not change model execution semantics. */}
+  note(taskId: string, eventType: string, level: 'INFO' | 'WARN' | 'ERROR' = 'INFO',
+    detail?: string, nativeId?: string): void {
+    try {
+      this.tasks.appendEvent(taskId, eventType, level, detail, nativeId);
+    } catch {
+      // SQLite 诊断写入失败不得改变模型执行语义或已确定的任务终态。
+    }
   }
   /**
    * Subscribe once to the OpenCode event feed and demultiplex by native session ID.
    * Events wake completion checks; a slower polling fallback covers stream gaps.
    * The feed never publishes raw prompts, private reasoning or tool contents.
    */
-  private enableNativeEvents(client:Awaited<ReturnType<ReturnType<typeof chatConnection>>>){
+  enableNativeEvents(client:Awaited<ReturnType<ReturnType<typeof chatConnection>>>){
     if(!client.event||typeof client.event.subscribe!=='function')return false;
     if(!this.eventStream){
       const running=this.consumeNativeEvents(client);
@@ -360,7 +386,7 @@ export class InstitutionIntegration {
     }
   }
 
-  private async awaitNativeProgress(sessionId:string,usingEvents:boolean){
+  async awaitNativeProgress(sessionId:string,usingEvents:boolean){
     if(!usingEvents||!this.eventStreamOnline){
       await delay(NO_EVENT_POLL_MS,undefined,{signal:this.stop.signal});return;
     }
@@ -390,10 +416,10 @@ export class InstitutionIntegration {
    */
   private pump(){
     if(this.closed||this.startupDegraded)return;
-    // 领取名额包含启动恢复对账中的任务，确保对账优先于新任务执行。
+    // 领取名额包含启动恢复对账与停止未确认的任务，确保原生占用不超额（R3/R5）。
     const capacity=this.tasks.concurrency();
     while(!this.closed&&!this.startupDegraded&&
-      this.active.size+this.recoveryReserved.size<capacity){
+      this.active.size+this.recoveryReserved.size+this.unconfirmedStops.size<capacity){
       const task=this.tasks.take(this.recoveryFingerprint??undefined);
       if(!task)break;
       // job 的 Promise 会一直跟踪此任务，直到数据库状态落为终态。
@@ -409,7 +435,7 @@ export class InstitutionIntegration {
     }
   }
   /** 统一 Skill 发现：复用公共解析器，保留 B 平台原有错误码与诊断事件。 */
-  private async resolveSkill(
+  async resolveSkill(
     taskId: string,
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     binding: Binding,
@@ -427,7 +453,7 @@ export class InstitutionIntegration {
    * 投递 Prompt 前读取当前 Session 的消息基线。
    * 新建 Session 没有历史消息；恢复原 Session 时可用它排除上一轮遗留回复。
    */
-  private async readMessageBaseline(
+  async readMessageBaseline(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     sessionID: string,
   ): Promise<Set<string>> {
@@ -470,7 +496,7 @@ export class InstitutionIntegration {
   }
 
   /** 一次只读快照：并行读取活跃状态、收件箱、消息、权限与表单。 */
-  private async readStatusSnapshot(
+  async readStatusSnapshot(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     sessionID: string,
   ): Promise<{
@@ -499,7 +525,7 @@ export class InstitutionIntegration {
   }
 
   /** 仅把失败工具的固定标识与分类写入诊断；不采集工具参数、SQL 或输出。 */
-  private recordSnapshotToolFailures(
+  recordSnapshotToolFailures(
     taskId: string,
     messages: readonly SnapshotMessage[],
     observedFailures: Set<string>,
@@ -527,245 +553,11 @@ export class InstitutionIntegration {
   }
 
   /**
-   * 单任务全生命周期：选 Skill/模型 -> 创建 Session -> 投递 Prompt ->
-   * 等待模型执行 -> 依据统一状态机核验终态与业务证据 -> SQLite 落库。
-   *
-   * Java 对照：像 CompletableFuture 中执行远程 RPC，await 只暂停当前
-   * async 函数，不阻塞事件循环，其余任务仍能继续访问 OpenCode。
+   * 单任务执行入口：将生命周期编排委托给 institution/task-runner.ts（R9）。
+   * 本类只保留调度、事件订阅与运行时宿主状态，职责边界更清晰。
    */
   private async runTask(task: TaskRow): Promise<void> {
-    if (this.closed) {
-      return;
-    }
-
-    // accepted=true 代表请求可能已被原生服务受理：
-    // 哪怕后续网络抖动，也不能确定它完全没执行。
-    let accepted = false;
-    let definiteFailure = false;
-    let nativeId: string | undefined;
-    let usingEvents = false;
-    const hadExistingSession = Boolean(task.session_id);
-    const observedFailures = new Set<string>();
-    this.note(task.id, 'NATIVE_CONNECTING');
-
-    try {
-      const result = await this.deps.execution.run(task.id, async () => {
-        // execution.run 设置每个任务自己的执行上下文（类似 Java ThreadLocal）。
-        const client = await this.deps.nativeConnection();
-        this.note(task.id, 'NATIVE_CONNECTED');
-
-        // 1. 从工作台配置确定 Skill/工作目录，拒绝使用调用者自定义的执行目标。
-        // 与页面预检共用 effectiveSceneBinding()，保证 builtin/chat 继承规则一致。
-        const effective = effectiveSceneBinding(this.deps.sceneConfig, 'institution-message');
-        const binding = effective.binding;
-        if (binding.executor.type !== 'skill') {
-          throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SKILL_NOT_CONFIGURED);
-        }
-        this.note(task.id, DIAGNOSTIC_EVENT.SKILL_BINDING_RESOLVED, 'INFO',
-          JSON.stringify({skill: binding.executor.name, source: effective.source}));
-        const skill = await this.resolveSkill(task.id, client, binding, effective.source);
-        this.note(task.id, 'SKILL_READY');
-
-        // 2. 在可用模型中选择 Kimi（与启动恢复指纹使用同一公共选择器）。
-        const model = await this.selectModel(client, binding);
-        this.note(task.id, 'MODEL_READY');
-
-        // 3. 权限规则在 C 侧决定。每个任务都有独立的 OpenCode Session。
-        const permissions = applyToolPolicy(
-          this.deps.execution.permissions(),
-          this.deps.sceneAccess.policy('institution-message'),
-        );
-        const session = await client.session.create({
-          location: {directory: binding.directory},
-          title: '机构报文排查 API',
-          model: {providerID: model.providerID, id: model.id},
-          metadata: {
-            harnessScenario: 'institution-message-inspection',
-            harnessOwner: task.id,
-            harnessIntegration: 'platform-b',
-          },
-          ...(permissions ? {permissions} : {}),
-        });
-
-        // 校验原生服务没有悄悄修改 Session 的目录或权限。
-        if (!session?.id || session.location?.directory !== binding.directory ||
-          (permissions && JSON.stringify(session.permissions) !== JSON.stringify(permissions))) {
-          if (session?.id) {
-            await client.session.remove({sessionID: session.id}).catch(() => {});
-          }
-          throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SESSION_MISMATCH);
-        }
-        if (this.closed) {
-          await client.session.remove({sessionID: session.id}).catch(() => {});
-          throw new Error('SERVER_STOPPED');
-        }
-        this.tasks.session(task.id, session.id);
-        nativeId = session.id;
-        this.nativeTasks.set(session.id, task.id);
-        try {
-          usingEvents = this.enableNativeEvents(client);
-        } catch {
-          usingEvents = false; // 诊断能力不得拒绝一个已成功创建的原生 Session。
-        }
-        this.note(task.id, 'NATIVE_SESSION_CREATED');
-
-        // 4. 捕获本轮消息基线并初始化统一执行状态机；先标记「可能已受理」再投递 Prompt。
-        // 新建 Session 不可能存在上一轮消息；仅恢复已有原 Session 时才读取投递前基线，
-        // 避免把原生服务预先返回的占位消息误当成“上一轮消息”而漏判本轮结果。
-        const baselineMessageIds = hadExistingSession
-          ? await this.readMessageBaseline(client, session.id)
-          : new Set<string>();
-        const state = new InstitutionExecutionState();
-        const baseline: RoundBaseline = {
-          sessionID: session.id,
-          submittedAt: Date.now(),
-          baselineMessageIds,
-          baselineEventIds: new Set(this.recentNativeTerminal.keys()),
-        };
-        state.beginRound(baseline);
-        this.roundStates.set(session.id, state);
-
-        accepted = true;
-        try {
-          await client.session.prompt({
-            sessionID: session.id,
-            text: institutionPrompt(task.day, task.msg_sn, task.gateway_service_name),
-            skills: [skill],
-            delivery: 'queue',
-          });
-        } catch (error) {
-          // 原生 HTTP 4xx 是确定拒绝，不同于传输超时（Prompt 可能已送达）。
-          if (error instanceof AuthProblem &&
-            /^OPENCODE_HTTP_(?:400|401|403|404|409|422)$/.test(error.code)) {
-            definiteFailure = true;
-          }
-          throw error;
-        }
-        this.note(task.id, DIAGNOSTIC_EVENT.PROMPT_ACCEPTED);
-
-        // 5. 轮询只读快照 + 原生事件唤醒；由状态机按终态优先级给出判定。
-        const end = Date.now() + TIMEOUT_MS;
-        let consecutivePollErrors = 0;
-        let evidenceRechecks = 0;
-        while (!this.closed && Date.now() < end) {
-          let snapshot: Awaited<ReturnType<InstitutionIntegration['readStatusSnapshot']>>;
-          try {
-            snapshot = await this.readStatusSnapshot(client, session.id);
-            if (consecutivePollErrors > 0) {
-              this.note(task.id, DIAGNOSTIC_EVENT.STATUS_READ_RECOVERED);
-            }
-            consecutivePollErrors = 0;
-          } catch (error) {
-            // 只读查询失败不代表正在运行的模型会话失败，不能重发 Prompt。
-            if (!transientInstitutionPollError(error)) {
-              throw error;
-            }
-            consecutivePollErrors++;
-            this.note(task.id, DIAGNOSTIC_EVENT.STATUS_READ_RETRY, 'WARN', String(consecutivePollErrors));
-            if (consecutivePollErrors > MAX_CONSECUTIVE_POLL_ERRORS || Date.now() >= end) {
-              throw new AuthProblem(503, INSTITUTION_ERROR_CODE.POLL_UNAVAILABLE);
-            }
-            await delay(Math.min(consecutivePollErrors, 3) * 1200, undefined, {signal: this.stop.signal});
-            continue;
-          }
-
-          if (!usingEvents || !this.eventStreamOnline) {
-            this.recordSnapshotToolFailures(task.id, snapshot.messages, observedFailures);
-          }
-          if (snapshot.formCheckUnavailable) {
-            this.note(task.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
-          }
-
-          const facts: SnapshotFacts = {
-            messages: snapshot.messages,
-            active: Boolean(snapshot.active[session.id]),
-            inboxCount: snapshot.inboxCount,
-            permissions: snapshot.permissions,
-            forms: snapshot.forms,
-          };
-          const assessment = state.observeSnapshot(facts);
-
-          if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
-            if (assessment.interruptRequired) {
-              await client.session.interrupt({sessionID: session.id}).catch(() => {});
-            }
-            definiteFailure = true;
-            const diagnosticType = assessment.errorCode === INSTITUTION_ERROR_CODE.FORM_REQUIRED
-              ? DIAGNOSTIC_EVENT.FORM_REQUIRED
-              : assessment.errorCode === INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED
-                ? DIAGNOSTIC_EVENT.PERMISSION_REQUIRED
-                : DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR;
-            this.note(task.id, diagnosticType, 'ERROR');
-            throw new AuthProblem(httpStatusForInstitutionCode(assessment.errorCode), assessment.errorCode);
-          }
-
-          if (assessment.verdict === EXECUTION_VERDICT.UNKNOWN) {
-            // 整轮成功已确认但无业务查询证据/仅有阶段性回复：短复核后明确 UNKNOWN，
-            // 不挂满十分钟，也不把不可核验的结论写入结果。
-            if (assessment.errorCode === INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED &&
-              evidenceRechecks < INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS.length &&
-              Date.now() < end) {
-              const recheckDelay = INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS[evidenceRechecks++];
-              this.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_RECHECK, 'WARN',
-                JSON.stringify({reason: assessment.reason, recheck: evidenceRechecks}));
-              await delay(recheckDelay, undefined, {signal: this.stop.signal});
-              continue;
-            }
-            this.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN', assessment.reason);
-            throw new AuthProblem(502, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
-          }
-
-          if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
-            // 表单核验不可用时不能凭快照认定成功，必须继续等待可核验的快照。
-            if (snapshot.formCheckUnavailable) {
-              await this.awaitNativeProgress(session.id, usingEvents);
-              continue;
-            }
-            if (assessment.legacyFallback) {
-              this.note(task.id, DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK, 'INFO',
-                assessment.evidence?.queryToolNames.join(','));
-            }
-            this.note(task.id, DIAGNOSTIC_EVENT.FINAL_RESULT_RECEIVED);
-            const answer = assessment.answer;
-            if (answer.length > INSTITUTION_LIMITS.MAX_RESULT_LENGTH) {
-              this.note(task.id, DIAGNOSTIC_EVENT.RESULT_TRUNCATED, 'WARN',
-                String(INSTITUTION_LIMITS.MAX_RESULT_LENGTH));
-              return answer.slice(0, INSTITUTION_LIMITS.MAX_RESULT_LENGTH);
-            }
-            return answer;
-          }
-
-          await this.awaitNativeProgress(session.id, usingEvents);
-        }
-        if (!this.closed) {
-          await client.session.interrupt({sessionID: session.id}).catch(() => {});
-        }
-        this.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
-        throw new AuthProblem(504, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
-      });
-
-      // 6. 仅在 C 仍运行时写入最终结论；已关闭的服务统一进入 UNKNOWN。
-      if (!this.closed) {
-        this.tasks.finish(task.id, 'SUCCEEDED', result, null);
-      }
-    } catch (error) {
-      if (!this.closed) {
-        const code = error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.EXECUTION_UNAVAILABLE;
-        // Preserve the reason category without persisting raw exception text.
-        this.note(task.id, DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR, 'ERROR',
-          encodeSafeFailure(error, undefined, undefined, 'worker'));
-        // 在 Prompt 投递后出现未知网络错误，不能断言任务没执行 -> UNKNOWN。
-        this.tasks.finish(task.id, accepted && !definiteFailure ? 'UNKNOWN' : 'FAILED', null, code);
-      }
-    } finally {
-      if (nativeId) {
-        this.nativeTasks.delete(nativeId);
-        this.roundStates.delete(nativeId);
-        this.nativeWakeups.get(nativeId)?.();
-        this.nativeWakeups.delete(nativeId);
-        this.recentNativeTerminal.delete(nativeId);
-      }
-    }
+    await runInstitutionTask(this, task);
   }
   /**
    * 关闭 C：停止继续领取任务并向轮询发送取消信号。
@@ -781,6 +573,7 @@ export class InstitutionIntegration {
     this.nativeWakeups.clear();
     this.recentNativeTerminal.clear();
     this.recoveryReserved.clear();
+    this.unconfirmedStops.clear();
     this.tasks.markStoppedDiagnostic();
     this.tasks.close();
   }
@@ -806,6 +599,9 @@ export async function registerInstitutionIntegration(app:FastifyInstance,
     checks.push({name:'api-port-isolation',status:'DEGRADED',detail:'SHARED_PORT_NOT_ISOLATED'});
   }else{
     checks.push({name:'api-port-isolation',status:'READY',detail:access.portMode});
+  }
+  if(access.requireHttps){
+    checks.push({name:'https-transport',status:'READY',detail:'TLS_PROXY_REQUIRED'});
   }
   let health:InstitutionStartupHealth;
   if(!startup.enabled){
@@ -923,7 +719,8 @@ export async function registerInstitutionIntegration(app:FastifyInstance,
   });
   // -------- B 平台对外接口：兼容模式挂在共享端口，受限模式仅挂在独立端口 --------
   if(access.portMode==='compatibility'){
-    registerInstitutionPublicRoutes(app,requireManager);
+    // 兼容模式同样执行访问准入钩子：默认无额外限制，启用服务令牌或显式 HTTPS 要求时生效。
+    registerInstitutionPublicRoutes(app,requireManager,access);
   }else if(access.portMode==='restricted'&&access.restrictedPort!==null){
     // 与主实例共享 requireManager()：同一任务管理器、幂等域与 SQLite 租约。
     const restrictedApp=createRestrictedInstitutionApp(requireManager,access);

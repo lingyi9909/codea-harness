@@ -1,0 +1,444 @@
+/**
+ * 机构排查单任务执行生命周期（R1/R2/R3/R9）。
+ *
+ * 业务背景：
+ * - 原 runTask() 集中在 institution-integration.ts，超过 200 行且混合了配置准备、
+ *   Session 创建、Prompt 投递、轮询判定、中断确认与异常落库，不利于维护人员审阅。
+ * - 审核要求明确区分「Agent 执行结束」「业务成功」「业务失败」「结果未知」，
+ *   并要求无法确认原生执行停止时保留并发占位与后续对账能力。
+ *
+ * 设计说明（Java 阅读提示，可类比拆分为多个私有方法的 Spring Service）：
+ * - 本模块只负责任务执行编排，依赖通过 TaskRunnerHost 注入，不直接访问 SQLite 连接或 Fastify；
+ * - 阅读顺序：runInstitutionTask -> prepareExecution -> createSession -> deliverPrompt
+ *   -> waitForOutcome；
+ * - 正常执行与启动恢复对账共用 InstitutionExecutionState 判定规则，
+ *   保证「失败优先于成功证据」「无查询证据不得成功」在两条路径上一致。
+ */
+import {setTimeout as delay} from 'node:timers/promises';
+import {AuthProblem} from '../auth.ts';
+import {applyToolPolicy} from '../scene-access.ts';
+import type {Binding} from '../scene-config.ts';
+import type {chatConnection} from '../modules/chat/connection.ts';
+import type {InstitutionTaskStore, TaskRow} from '../institution-task-store.ts';
+import type {InstitutionIntegrationDeps} from '../institution-integration.ts';
+import {
+  DIAGNOSTIC_EVENT,
+  EXECUTION_VERDICT,
+  INSTITUTION_ERROR_CODE,
+  INSTITUTION_LIMITS,
+  httpStatusForInstitutionCode,
+  transientInstitutionPollError,
+} from './constants.ts';
+import {
+  InstitutionExecutionState,
+  type RoundBaseline,
+  type SnapshotFacts,
+} from './execution-state.ts';
+import type {SnapshotMessage} from './result-evidence.ts';
+import {interruptAndVerifyStop} from './native-stop.ts';
+import {effectiveSceneBinding} from './skill-discovery.ts';
+import {institutionPrompt} from './request-contract.ts';
+import {encodeSafeFailure} from '../institution-failure-diagnostics.ts';
+
+type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
+type Snapshot = {
+  active: Record<string, unknown>;
+  inboxCount: number;
+  messages: readonly SnapshotMessage[];
+  permissions: SnapshotFacts['permissions'];
+  forms: SnapshotFacts['forms'];
+  formCheckUnavailable: boolean;
+};
+
+/** 由 InstitutionIntegration 提供的运行时宿主能力，避免本模块持有全局状态。 */
+export type TaskRunnerHost = {
+  readonly deps: InstitutionIntegrationDeps;
+  readonly tasks: InstitutionTaskStore;
+  readonly stop: AbortController;
+  readonly nativeTasks: Map<string, string>;
+  readonly roundStates: Map<string, InstitutionExecutionState>;
+  readonly nativeWakeups: Map<string, () => void>;
+  readonly recentNativeTerminal: Map<string, number>;
+  /** 已请求中断但停止状态不可确认的任务：保留并发占位，等待重启对账。 */
+  readonly unconfirmedStops: Set<string>;
+  isClosed(): boolean;
+  isEventStreamOnline(): boolean;
+  note(taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string): void;
+  enableNativeEvents(client: NativeClient): boolean;
+  awaitNativeProgress(sessionId: string, usingEvents: boolean): Promise<void>;
+  recordSnapshotToolFailures(
+    taskId: string,
+    messages: readonly SnapshotMessage[],
+    observedFailures: Set<string>,
+  ): void;
+  readMessageBaseline(client: NativeClient, sessionID: string): Promise<Set<string>>;
+  readStatusSnapshot(client: NativeClient, sessionID: string): Promise<Snapshot>;
+  selectModel(client: NativeClient, binding: Binding): Promise<{id: string; providerID: string}>;
+  resolveSkill(
+    taskId: string,
+    client: NativeClient,
+    binding: Binding,
+    source: string,
+  ): Promise<{id: string}>;
+};
+
+/** 标记无法确认原生执行停止：上层不得写 FAILED，也不得释放并发占位。 */
+class UnconfirmedStopError extends Error {
+  constructor() {
+    super('INSTITUTION_INTERRUPT_UNVERIFIED');
+  }
+}
+
+type PreparedExecution = {
+  binding: Binding;
+  skill: {id: string};
+  model: {id: string; providerID: string};
+  permissions: ReturnType<typeof applyToolPolicy>;
+};
+
+/**
+ * 第 1 步：按工作台配置解析 Skill、模型与权限。
+ * 拒绝使用 B 平台传入的执行目标，与页面预检/启动指纹保持同一套绑定规则。
+ */
+async function prepareExecution(
+  host: TaskRunnerHost,
+  taskId: string,
+  client: NativeClient,
+): Promise<PreparedExecution> {
+  const effective = effectiveSceneBinding(host.deps.sceneConfig, 'institution-message');
+  const binding = effective.binding;
+  if (binding.executor.type !== 'skill') {
+    throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SKILL_NOT_CONFIGURED);
+  }
+  host.note(taskId, DIAGNOSTIC_EVENT.SKILL_BINDING_RESOLVED, 'INFO',
+    JSON.stringify({skill: binding.executor.name, source: effective.source}));
+  const skill = await host.resolveSkill(taskId, client, binding, effective.source);
+  host.note(taskId, 'SKILL_READY');
+  const model = await host.selectModel(client, binding);
+  host.note(taskId, 'MODEL_READY');
+  const permissions = applyToolPolicy(
+    host.deps.execution.permissions(),
+    host.deps.sceneAccess.policy('institution-message'),
+  );
+  return {binding, skill, model, permissions};
+}
+
+/**
+ * 第 2 步：创建独立原生 Session 并校验目录/权限未被原生服务篡改。
+ * session() 在同一事务内标记 DISPATCHED 并登记待回收关联，是「禁止盲目重放」的分界点。
+ */
+async function createSession(
+  host: TaskRunnerHost,
+  task: TaskRow,
+  client: NativeClient,
+  prepared: PreparedExecution,
+): Promise<{sessionId: string; usingEvents: boolean}> {
+  const session = await client.session.create({
+    location: {directory: prepared.binding.directory},
+    title: '机构报文排查 API',
+    model: {providerID: prepared.model.providerID, id: prepared.model.id},
+    metadata: {
+      harnessScenario: 'institution-message-inspection',
+      harnessOwner: task.id,
+      harnessIntegration: 'platform-b',
+    },
+    ...(prepared.permissions ? {permissions: prepared.permissions} : {}),
+  });
+  if (!session?.id || session.location?.directory !== prepared.binding.directory ||
+    (prepared.permissions &&
+      JSON.stringify(session.permissions) !== JSON.stringify(prepared.permissions))) {
+    if (session?.id) {
+      await client.session.remove({sessionID: session.id}).catch(() => {});
+    }
+    throw new AuthProblem(409, INSTITUTION_ERROR_CODE.SESSION_MISMATCH);
+  }
+  if (host.isClosed()) {
+    await client.session.remove({sessionID: session.id}).catch(() => {});
+    throw new Error('SERVER_STOPPED');
+  }
+  host.tasks.session(task.id, session.id);
+  host.nativeTasks.set(session.id, task.id);
+  try {
+    return {sessionId: session.id, usingEvents: host.enableNativeEvents(client)};
+  } catch {
+    // 事件订阅诊断能力不得拒绝已创建的 Session；由只读轮询兜底。
+    return {sessionId: session.id, usingEvents: false};
+  }
+}
+
+/** 第 3 步：绑定本轮消息/事件基线并初始化状态机。 */
+function beginRound(
+  host: TaskRunnerHost,
+  sessionID: string,
+  baselineMessageIds: ReadonlySet<string>,
+): InstitutionExecutionState {
+  const state = new InstitutionExecutionState();
+  const baseline: RoundBaseline = {
+    sessionID,
+    submittedAt: Date.now(),
+    baselineMessageIds,
+    baselineEventIds: new Set(host.recentNativeTerminal.keys()),
+  };
+  state.beginRound(baseline);
+  host.roundStates.set(sessionID, state);
+  return state;
+}
+
+/** 第 4 步：投递 Prompt；原生 HTTP 4xx 由调用方按确定拒绝分类。 */
+async function deliverPrompt(
+  host: TaskRunnerHost,
+  task: TaskRow,
+  client: NativeClient,
+  sessionID: string,
+  skill: {id: string},
+): Promise<void> {
+  await client.session.prompt({
+    sessionID,
+    text: institutionPrompt(task.day, task.msg_sn, task.gateway_service_name),
+    skills: [skill],
+    delivery: 'queue',
+  });
+  host.note(task.id, DIAGNOSTIC_EVENT.PROMPT_ACCEPTED);
+}
+
+/** 将失败错误码映射为管理员可读的诊断事件，避免多层嵌套三元表达式。 */
+function diagnosticForFailureCode(code: string): string {
+  switch (code) {
+    case INSTITUTION_ERROR_CODE.FORM_REQUIRED:
+      return DIAGNOSTIC_EVENT.FORM_REQUIRED;
+    case INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED:
+      return DIAGNOSTIC_EVENT.PERMISSION_REQUIRED;
+    case INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED:
+      return DIAGNOSTIC_EVENT.BUSINESS_BLOCKED;
+    case INSTITUTION_ERROR_CODE.BUSINESS_FAILED:
+      return DIAGNOSTIC_EVENT.BUSINESS_FAILED;
+    default:
+      return DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR;
+  }
+}
+
+/**
+ * 统一处理确定失败：必要时先确认原生会话已停止，再写诊断并抛出业务异常。
+ * 停止不可确认时抛出 UnconfirmedStopError，由上层保留并发占位等待对账（R3）。
+ */
+async function failTask(
+  host: TaskRunnerHost,
+  task: TaskRow,
+  client: NativeClient,
+  sessionID: string,
+  errorCode: string,
+  interruptRequired: boolean,
+  definiteFailure: {value: boolean},
+): Promise<never> {
+  if (interruptRequired) {
+    const stopped = await interruptAndVerifyStop(client, sessionID);
+    if (!stopped) {
+      throw new UnconfirmedStopError();
+    }
+  }
+  definiteFailure.value = true;
+  host.note(task.id, diagnosticForFailureCode(errorCode), 'ERROR');
+  throw new AuthProblem(httpStatusForInstitutionCode(errorCode), errorCode);
+}
+
+/**
+ * 第 5 步：轮询只读快照并结合原生事件判定终态。
+ * 返回确定成立的最终结论；任何失败或不可确认场景均以异常向上传递。
+ */
+async function waitForOutcome(
+  host: TaskRunnerHost,
+  task: TaskRow,
+  client: NativeClient,
+  sessionID: string,
+  state: InstitutionExecutionState,
+  usingEvents: boolean,
+  reportedToolFailures: Set<string>,
+  definiteFailure: {value: boolean},
+): Promise<string> {
+  const end = Date.now() + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
+  let consecutivePollErrors = 0;
+  let evidenceRechecks = 0;
+
+  while (!host.isClosed() && Date.now() < end) {
+    let snapshot: Snapshot;
+    try {
+      snapshot = await host.readStatusSnapshot(client, sessionID);
+      if (consecutivePollErrors > 0) {
+        host.note(task.id, DIAGNOSTIC_EVENT.STATUS_READ_RECOVERED);
+      }
+      consecutivePollErrors = 0;
+    } catch (error) {
+      // 只读查询失败不代表 Session 失败，绝不重发 Prompt。
+      if (error instanceof AuthProblem && /^OPENCODE_HTTP_4\d\d$/.test(error.code)) {
+        definiteFailure.value = true;
+        throw error;
+      }
+      if (!transientInstitutionPollError(error)) {
+        throw error;
+      }
+      consecutivePollErrors++;
+      host.note(task.id, DIAGNOSTIC_EVENT.STATUS_READ_RETRY, 'WARN', String(consecutivePollErrors));
+      if (consecutivePollErrors > INSTITUTION_LIMITS.MAX_CONSECUTIVE_POLL_ERRORS || Date.now() >= end) {
+        throw new AuthProblem(503, INSTITUTION_ERROR_CODE.POLL_UNAVAILABLE);
+      }
+      await delay(Math.min(consecutivePollErrors, 3) * 1200, undefined, {signal: host.stop.signal});
+      continue;
+    }
+
+    if (!usingEvents || !host.isEventStreamOnline()) {
+      host.recordSnapshotToolFailures(task.id, snapshot.messages, reportedToolFailures);
+    }
+    if (snapshot.formCheckUnavailable) {
+      host.note(task.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
+    }
+
+    const facts: SnapshotFacts = {
+      messages: snapshot.messages,
+      active: Boolean(snapshot.active[sessionID]),
+      inboxCount: snapshot.inboxCount,
+      permissions: snapshot.permissions,
+      forms: snapshot.forms,
+      // R2：仅当原生事件流真实在线时禁止用兼容推断提前确认成功；
+      // 事件流不可用时仍须保留旧版快照兜底，避免任务长期挂起。
+      nativeEventsSupported: usingEvents && host.isEventStreamOnline(),
+    };
+    const assessment = state.observeSnapshot(facts);
+
+    if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
+      await failTask(host, task, client, sessionID, assessment.errorCode,
+        assessment.interruptRequired, definiteFailure);
+    }
+
+    if (assessment.verdict === EXECUTION_VERDICT.UNKNOWN) {
+      // 整轮已明确结束但无业务证据/证据不足：短复核后落 UNKNOWN，不挂满十分钟。
+      if (assessment.errorCode === INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED &&
+        evidenceRechecks < INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS.length &&
+        Date.now() < end) {
+        const recheckDelay = INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS[evidenceRechecks++];
+        host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_RECHECK, 'WARN',
+          JSON.stringify({reason: assessment.reason, recheck: evidenceRechecks}));
+        await delay(recheckDelay, undefined, {signal: host.stop.signal});
+        continue;
+      }
+      // 整轮执行已结束但业务证据不足：对外落 UNKNOWN，绝不写 FAILED 或 SUCCEEDED。
+      host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN', assessment.reason);
+      throw new AuthProblem(502, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+    }
+
+    if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
+      // 表单核验不可用时不能凭快照认定成功，继续等待可核验的快照。
+      if (snapshot.formCheckUnavailable) {
+        await host.awaitNativeProgress(sessionID, usingEvents);
+        continue;
+      }
+      // R2：原生事件环境下先给迟到的整轮失败/中断事件留出短确认窗口，
+      // 再复核状态机；失败始终覆盖先前的 SUCCEEDED，避免提前落库。
+      if (usingEvents && host.isEventStreamOnline() && !host.isClosed()) {
+        await delay(INSTITUTION_LIMITS.SUCCEEDED_EVENT_CONFIRM_MS, undefined, {signal: host.stop.signal});
+        const confirmed = state.observeSnapshot(facts);
+        if (confirmed.verdict === EXECUTION_VERDICT.FAILED && confirmed.errorCode) {
+          await failTask(host, task, client, sessionID, confirmed.errorCode,
+            confirmed.interruptRequired, definiteFailure);
+        }
+      }
+      if (assessment.legacyFallback) {
+        host.note(task.id, DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK, 'INFO',
+          assessment.evidence?.queryToolNames.join(','));
+      }
+      host.note(task.id, DIAGNOSTIC_EVENT.FINAL_RESULT_RECEIVED);
+      const answer = assessment.answer;
+      if (answer.length > INSTITUTION_LIMITS.MAX_RESULT_LENGTH) {
+        host.note(task.id, DIAGNOSTIC_EVENT.RESULT_TRUNCATED, 'WARN',
+          String(INSTITUTION_LIMITS.MAX_RESULT_LENGTH));
+        return answer.slice(0, INSTITUTION_LIMITS.MAX_RESULT_LENGTH);
+      }
+      return answer;
+    }
+
+    await host.awaitNativeProgress(sessionID, usingEvents);
+  }
+
+  if (!host.isClosed()) {
+    const stopped = await interruptAndVerifyStop(client, sessionID);
+    if (!stopped) {
+      throw new UnconfirmedStopError();
+    }
+  }
+  definiteFailure.value = true;
+  host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
+  throw new AuthProblem(504, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+}
+
+/**
+ * 单任务主流程入口。
+ * accepted 表示 Prompt 可能已被受理；只有在明确拒绝或确定结论时才可落 FAILED，
+ * 其余不确定异常一律落 UNKNOWN，防止误判为“未执行”后重放。
+ */
+export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): Promise<void> {
+  if (host.isClosed()) {
+    return;
+  }
+  let accepted = false;
+  let nativeId: string | undefined;
+  const hadExistingSession = Boolean(task.session_id);
+  const definiteFailure = {value: false};
+  const reportedToolFailures = new Set<string>();
+  host.note(task.id, 'NATIVE_CONNECTING');
+
+  try {
+    const answer = await host.deps.execution.run(task.id, async () => {
+      const client = await host.deps.nativeConnection();
+      host.note(task.id, 'NATIVE_CONNECTED');
+      const prepared = await prepareExecution(host, task.id, client);
+      const {sessionId, usingEvents} = await createSession(host, task, client, prepared);
+      nativeId = sessionId;
+      host.note(task.id, 'NATIVE_SESSION_CREATED');
+
+      // 新建 Session 不可能存在上一轮消息；仅恢复原 Session 时读取投递前基线。
+      const baselineMessageIds = hadExistingSession
+        ? await host.readMessageBaseline(client, sessionId)
+        : new Set<string>();
+      const state = beginRound(host, sessionId, baselineMessageIds);
+      accepted = true;
+      try {
+        await deliverPrompt(host, task, client, sessionId, prepared.skill);
+      } catch (error) {
+        // 原生 HTTP 4xx 是确定的请求拒绝，可证明 Prompt 未被受理 -> FAILED；
+        // 传输超时等未知异常仍按 UNKNOWN 处理，绝不重放。
+        if (error instanceof AuthProblem &&
+          /^OPENCODE_HTTP_(?:400|401|403|404|409|422)$/.test(error.code)) {
+          definiteFailure.value = true;
+        }
+        throw error;
+      }
+      return waitForOutcome(host, task, client, sessionId, state, usingEvents,
+        reportedToolFailures, definiteFailure);
+    });
+    if (!host.isClosed()) {
+      host.tasks.finish(task.id, 'SUCCEEDED', answer, null);
+    }
+  } catch (error) {
+    if (error instanceof UnconfirmedStopError) {
+      // R3：停止不可确认，保留 RUNNING/DISPATCHED 与并发占位，下次启动只读对账。
+      host.unconfirmedStops.add(task.id);
+      host.note(task.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
+        INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
+      return;
+    }
+    if (!host.isClosed()) {
+      const code = error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.EXECUTION_UNAVAILABLE;
+      // 异常摘要先做分类与安全编码，入库前再由 InstitutionTaskStore 统一脱敏。
+      host.note(task.id, DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR, 'ERROR',
+        encodeSafeFailure(error, undefined, undefined, 'worker'));
+      host.tasks.finish(task.id, accepted && !definiteFailure.value ? 'UNKNOWN' : 'FAILED', null, code);
+    }
+  } finally {
+    if (nativeId) {
+      host.nativeTasks.delete(nativeId);
+      host.roundStates.delete(nativeId);
+      host.nativeWakeups.get(nativeId)?.();
+      host.nativeWakeups.delete(nativeId);
+      host.recentNativeTerminal.delete(nativeId);
+    }
+  }
+}

@@ -19,6 +19,7 @@ import {
 } from './request-contract.ts';
 import {
   INSTITUTION_AUTH_MODE,
+  INSTITUTION_HTTPS_REQUIRED,
   isAllowedInstitutionSource,
   type InstitutionAccessConfig,
 } from './access-config.ts';
@@ -38,8 +39,30 @@ function matchesServiceToken(headerValue: string | undefined, expected: string):
   return timingSafeEqual(actual, wanted);
 }
 
-/** 受限端口的准入检查：来源 IP 白名单和服务令牌可叠加，缺一不可。 */
+/**
+ * R8：判定请求是否经 HTTPS 到达。
+ * - 原生 TLS 连接（req.protocol === 'https'）直接认可；
+ * - 经 TLS 终止代理时，仅当真实 TCP 对端在 tlsProxyIps 且 X-Forwarded-Proto 为 https
+ *   才认可；绝不信任任意调用方自报的转发头。
+ */
+function isHttpsRequest(req: FastifyRequest, access: InstitutionAccessConfig): boolean {
+  if (req.protocol === 'https') {
+    return true;
+  }
+  if (!access.tlsProxyIps.length) {
+    return false;
+  }
+  const header = req.headers['x-forwarded-proto'];
+  const first = (Array.isArray(header) ? header[0] : header)?.split(',')[0]?.trim().toLowerCase();
+  return first === 'https' && isAllowedInstitutionSource(req.ip, access.tlsProxyIps);
+}
+
+/** 受限端口的准入检查：HTTPS 传输、来源 IP 白名单和服务令牌依次校验，缺一不可。 */
 export function enforceInstitutionAccess(req: FastifyRequest, access: InstitutionAccessConfig): void {
+  // 先拒绝明文 HTTP，确保 Bearer 服务令牌不会在未加密链路上被校验或处理。
+  if (access.requireHttps && !isHttpsRequest(req, access)) {
+    throw new AuthProblem(403, INSTITUTION_HTTPS_REQUIRED);
+  }
   if (access.allowedSources.length && !isAllowedInstitutionSource(req.ip, access.allowedSources)) {
     throw new AuthProblem(403, 'INSTITUTION_SOURCE_FORBIDDEN');
   }

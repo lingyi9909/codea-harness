@@ -69,31 +69,36 @@ export type SkillDiscoveryNote = (
   detail?: string,
 ) => void;
 
+/**
+ * 各入口的错误码映射（R7）。
+ * 区分“不存在 / 匹配歧义 / 标识非法 / 目录不符 / 目录不可用”，
+ * 避免页面把所有 Skill 异常笼统显示为“未发现”或“列表无效”。
+ */
 const PROFILE_ERROR_CODES: Record<SkillDiscoveryProfile, Record<SkillDiscoveryClass, string>> = {
   institution: {
     NOT_FOUND: 'INSTITUTION_SKILL_NOT_FOUND',
     AMBIGUOUS: 'INSTITUTION_SKILL_AMBIGUOUS',
+    ID_INVALID: 'INSTITUTION_SKILL_ID_INVALID',
+    DIRECTORY_MISMATCH: 'INSTITUTION_SKILL_DIRECTORY_MISMATCH',
     CATALOG_UNAVAILABLE: 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
-    ID_INVALID: 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
-    DIRECTORY_MISMATCH: 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
     TRANSIENT_UNAVAILABLE: 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
     DEFINITE_REJECTED: 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
   },
   scene: {
     NOT_FOUND: 'SCENE_EXECUTOR_NOT_FOUND',
-    AMBIGUOUS: 'SCENE_EXECUTOR_NOT_FOUND',
+    AMBIGUOUS: 'SCENE_EXECUTOR_AMBIGUOUS',
+    ID_INVALID: 'SCENE_EXECUTOR_ID_INVALID',
+    DIRECTORY_MISMATCH: 'SCENE_EXECUTOR_DIRECTORY_MISMATCH',
     CATALOG_UNAVAILABLE: 'SCENE_EXECUTOR_CATALOG_UNAVAILABLE',
-    ID_INVALID: 'SCENE_EXECUTOR_NOT_FOUND',
-    DIRECTORY_MISMATCH: 'SCENE_EXECUTOR_CATALOG_UNAVAILABLE',
     TRANSIENT_UNAVAILABLE: 'SCENE_EXECUTOR_CATALOG_UNAVAILABLE',
     DEFINITE_REJECTED: 'SCENE_EXECUTOR_CATALOG_UNAVAILABLE',
   },
   'log-query': {
     NOT_FOUND: 'LOG_QUERY_SKILL_MISSING',
     AMBIGUOUS: 'LOG_QUERY_SKILL_AMBIGUOUS',
+    ID_INVALID: 'LOG_QUERY_SKILL_ID_INVALID',
+    DIRECTORY_MISMATCH: 'LOG_QUERY_SKILL_DIRECTORY_MISMATCH',
     CATALOG_UNAVAILABLE: 'LOG_QUERY_CATALOG_UNAVAILABLE',
-    ID_INVALID: 'LOG_QUERY_CATALOG_UNAVAILABLE',
-    DIRECTORY_MISMATCH: 'LOG_QUERY_CATALOG_UNAVAILABLE',
     TRANSIENT_UNAVAILABLE: 'LOG_QUERY_CATALOG_UNAVAILABLE',
     DEFINITE_REJECTED: 'LOG_QUERY_CATALOG_UNAVAILABLE',
   },
@@ -119,7 +124,8 @@ function statusForClass(kind: SkillDiscoveryClass, upstream?: AuthProblem): numb
   }
   if (kind === SKILL_DISCOVERY_CLASS.NOT_FOUND ||
     kind === SKILL_DISCOVERY_CLASS.AMBIGUOUS ||
-    kind === SKILL_DISCOVERY_CLASS.ID_INVALID) {
+    kind === SKILL_DISCOVERY_CLASS.ID_INVALID ||
+    kind === SKILL_DISCOVERY_CLASS.DIRECTORY_MISMATCH) {
     return 409;
   }
   if (kind === SKILL_DISCOVERY_CLASS.TRANSIENT_UNAVAILABLE) {
@@ -129,8 +135,7 @@ function statusForClass(kind: SkillDiscoveryClass, upstream?: AuthProblem): numb
 }
 
 function httpStatusForProfileCode(code: string): number {
-  if (code === 'SCENE_EXECUTOR_NOT_FOUND' || code === 'LOG_QUERY_SKILL_MISSING' ||
-    code === 'LOG_QUERY_SKILL_AMBIGUOUS') {
+  if (/_NOT_FOUND$|_MISSING$|_AMBIGUOUS$|_ID_INVALID$|_DIRECTORY_MISMATCH$/.test(code)) {
     return 409;
   }
   return 502;
@@ -200,8 +205,11 @@ export async function resolveSceneSkill(
     try {
       const catalog = await client.skill.list({location: {directory}});
       options.signal?.throwIfAborted();
-      if (catalog?.location?.directory !== directory || !Array.isArray(catalog.data)) {
+      if (catalog?.location?.directory !== directory) {
         throw new SkillLookupFailure(SKILL_DISCOVERY_CLASS.DIRECTORY_MISMATCH, false);
+      }
+      if (!Array.isArray(catalog.data)) {
+        throw new SkillLookupFailure(SKILL_DISCOVERY_CLASS.CATALOG_UNAVAILABLE, false);
       }
       const matches = catalog.data.filter(skill => skill?.name === skillName);
       nameMatches = matches.length;

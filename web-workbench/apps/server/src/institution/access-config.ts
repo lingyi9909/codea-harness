@@ -28,6 +28,9 @@ export const INSTITUTION_AUTH_MODE = {
 } as const;
 export type InstitutionAuthMode = (typeof INSTITUTION_AUTH_MODE)[keyof typeof INSTITUTION_AUTH_MODE];
 
+/** R8：明文 HTTP 上拒绝使用服务令牌，返回明确错误码。 */
+export const INSTITUTION_HTTPS_REQUIRED = 'INSTITUTION_HTTPS_REQUIRED';
+
 export type InstitutionAccessConfig = {
   portMode: InstitutionPortMode;
   authMode: InstitutionAuthMode;
@@ -39,6 +42,10 @@ export type InstitutionAccessConfig = {
   serviceToken: string | null;
   /** 网页端口是否已与 B 接口隔离。 */
   sharedPortIsolated: boolean;
+  /** R8：要求 HTTPS 传输；使用服务令牌时强制为 true。 */
+  requireHttps: boolean;
+  /** R8：受信任的 TLS 终止代理 IPv4/CIDR；仅其转发的 X-Forwarded-Proto: https 可信。 */
+  tlsProxyIps: string[];
 };
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -117,6 +124,24 @@ export function institutionAccessConfig(env: NodeJS.ProcessEnv = process.env): I
   if (rawSources.length !== allowedSources.length) {
     throw new Error('INSTITUTION_API_ALLOWED_IPS_INVALID');
   }
+  // R8：服务令牌通过 Authorization: Bearer 传输，必须处于 HTTPS 之下；
+  // 也允许无令牌场景显式开启 HARNESS_INSTITUTION_API_REQUIRE_HTTPS=1。
+  const httpsFlag = (env.HARNESS_INSTITUTION_API_REQUIRE_HTTPS ?? '').trim();
+  if (httpsFlag && httpsFlag !== '0' && httpsFlag !== '1') {
+    throw new Error('INSTITUTION_API_REQUIRE_HTTPS_INVALID');
+  }
+  const requireHttps = authMode === INSTITUTION_AUTH_MODE.SERVICE_TOKEN || httpsFlag === '1';
+  const rawTlsProxies = (env.HARNESS_INSTITUTION_API_TLS_PROXY_IPS ?? '')
+    .split(',').map(item => item.trim()).filter(Boolean);
+  const tlsProxyIps = rawTlsProxies.map(parseSource).filter((item): item is string => Boolean(item));
+  if (rawTlsProxies.length !== tlsProxyIps.length) {
+    throw new Error('INSTITUTION_API_TLS_PROXY_IPS_INVALID');
+  }
+  // 没有配置可信 TLS 终止代理时，明文 HTTP 无法转为 HTTPS；显式拒绝启动，
+  // 避免服务令牌在局域网明文传输或配置出一个永远无法访问的接口。
+  if (requireHttps && tlsProxyIps.length === 0) {
+    throw new Error('INSTITUTION_API_TLS_PROXY_REQUIRED');
+  }
 
   let restrictedPort: number | null = null;
   let bindHost = '0.0.0.0';
@@ -146,5 +171,7 @@ export function institutionAccessConfig(env: NodeJS.ProcessEnv = process.env): I
     allowedSources,
     serviceToken,
     sharedPortIsolated: portMode !== INSTITUTION_PORT_MODE.COMPATIBILITY,
+    requireHttps,
+    tlsProxyIps,
   };
 }

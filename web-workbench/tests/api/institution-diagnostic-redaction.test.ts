@@ -96,3 +96,56 @@ test('task store redacts free-form diagnostic details before writing SQLite', as
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test('R6 多 Cookie、Authorization、Token、Password 实际 SQLite 落库无明文', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'institution-redaction-sqlite-'));
+  const db = join(root, 'tasks.sqlite');
+  const store = new InstitutionTaskStore(db, undefined, {scheduleCleanup: false});
+  const secrets = [
+    'SYNTH_COOKIE_A1', 'SYNTH_COOKIE_B2', 'SYNTH_COOKIE_C3',
+    'SYNTH_AUTH_TOKEN_4', 'SYNTH_BEARER_5', 'SYNTH_PASSWORD_6',
+    'SYNTH_API_SECRET_7', 'SYNTH_DB_PASS_8',
+  ];
+  try {
+    const created = store.create('platform-b', 'hash', 'req-redact-sqlite', '2026-11-25', '000124', 'gateway-01');
+    // 1) 多行/多 Cookie 头部：内层键名不含敏感词，必须由整行规则覆盖。
+    store.appendEvent(created.row.id, 'R6_MULTI_COOKIE', 'ERROR',
+      'Cookie: c1=SYNTH_COOKIE_A1; c2=SYNTH_COOKIE_B2; c3=SYNTH_COOKIE_C3\n' +
+      'Set-Cookie: sid=SYNTH_COOKIE_B2; HttpOnly');
+    // 2) 嵌套结构化诊断 + SAFE_FAILURE_V1 编码：入库前统一脱敏，不得绕过。
+    const nested = JSON.stringify({
+      headers: {Authorization: 'Bearer SYNTH_BEARER_5', Cookie: ['c1=SYNTH_COOKIE_A1', 'c2=SYNTH_COOKIE_C3']},
+      auth: {access_token: 'SYNTH_AUTH_TOKEN_4', password: 'SYNTH_PASSWORD_6'},
+      db: 'mysql://svc:SYNTH_DB_PASS_8@10.0.0.8:3306/orders',
+      meta: {api_secret: 'SYNTH_API_SECRET_7', table: 'orders', errorCode: 'ETIMEDOUT'},
+    });
+    store.appendEvent(created.row.id, 'R6_NESTED_FAILURE', 'ERROR', 'SAFE_FAILURE_V1:' + nested);
+    store.setStartupHealth('STARTUP_HEALTH_CHECK', 'WARN',
+      'Authorization: Bearer SYNTH_BEARER_5, Cookie: c1=SYNTH_COOKIE_A1; c2=SYNTH_COOKIE_B2');
+
+    // 直接读取 SQLite 原始表，而不是经过内存对象的脱敏视图。
+    const Database = (await import('node:sqlite')).DatabaseSync;
+    const reader = new Database(db, {readOnly: true});
+    try {
+      const eventRows = reader.prepare('SELECT detail FROM institution_api_task_events WHERE task_id=?').all(created.row.id) as {detail: string | null}[];
+      const healthRows = reader.prepare("SELECT value FROM institution_api_settings WHERE key='startup_health'").all() as {value: string}[];
+      const rawBlob = eventRows.map(row => row.detail ?? '').join('\n') + '\n' +
+        healthRows.map(row => row.value ?? '').join('\n');
+      for (const secret of secrets) {
+        assert.ok(!rawBlob.includes(secret), 'SQLite must not persist plaintext secret: ' + secret);
+      }
+      assert.equal((rawBlob.match(/\[REDACTED\]/g) ?? []).length >= 8, true);
+      // 业务诊断信息必须保留。
+      assert.ok(rawBlob.includes('Cookie'));
+      assert.ok(rawBlob.includes('Authorization'));
+      assert.ok(rawBlob.includes('orders'));
+      assert.ok(rawBlob.includes('ETIMEDOUT'));
+      assert.ok(rawBlob.includes('Cookie: [REDACTED]'));
+    } finally {
+      reader.close();
+    }
+  } finally {
+    store.close();
+    await rm(root, {recursive: true, force: true});
+  }
+});

@@ -147,6 +147,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
     bindingDirectory: workspace,
     executorType: 'skill',
     executorName: 'institution-log-query',
+    modelProviderID: 'private',
     modelId: 'kimi',
     permissions: applyToolPolicy(execution.permissions(), sceneAccess.policy('institution-message')),
     allowInstitutionShell: execution.institutionShellEnabled(),
@@ -231,6 +232,109 @@ test('CLAIMED task before Prompt delivery is restored to QUEUED with the same ta
       assert.equal(store.get('platform-b', 'user-hash', created.row.id)?.result_text, '恢复对账得到的报文排查结论');
     } finally {
       service.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('R4 创建后从未调用 take() 的真实排队任务重启后凭入队指纹恢复并仅投递一次', async () => {
+  const fixture = await createFixture();
+  try {
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    // 入队时即持久化有效配置指纹，进程在 take() 之前退出。
+    const created = store.create('platform-b', 'user-hash', 'req-never-taken',
+      '2026-11-25', '000125', 'gateway-01', undefined, fixture.fingerprint);
+    assert.equal(created.row.fingerprint, fixture.fingerprint);
+    assert.equal(created.row.status, 'QUEUED');
+    store.close();
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: true});
+      assert.equal(summary.queuedRestored, 1);
+      assert.equal(summary.unknownUnverifiable, 0);
+      assert.equal(await waitForTerminal(store, created.row.id), 'SUCCEEDED');
+      assert.equal(fixture.calls.create, 1);
+      assert.equal(fixture.calls.prompt, 1);
+      assert.equal(fixture.calls.get.length, 0, '未投递任务恢复排队后按正常流程执行，无需 DISPATCHED 对账');
+    } finally {
+      service.close();
+      store.close();
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test('R5 满并发恢复完成后无需新增请求即继续消费队列，且恢复名额先于新任务计数', async () => {
+  const fixture = await createFixture();
+  let releaseGate: (() => void) | undefined;
+  const gate = new Promise<void>(resolve => {releaseGate = resolve;});
+  try {
+    let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    store.setConcurrency(3);
+    const dispatchedIds: string[] = [];
+    const dispatchedSessionIds: string[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const created = store.create('platform-b', 'user-hash', 'req-recovered-' + i,
+        '2026-11-25', '0002' + i, 'gateway-01', undefined, fixture.fingerprint);
+      store.take(fixture.fingerprint);
+      const nativeId = 'recovered-session-' + i;
+      store.session(created.row.id, nativeId);
+      fixture.sessions.set(nativeId, {
+        id: nativeId,
+        location: {directory: fixture.workspace},
+        permissions: undefined,
+        metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+      });
+      dispatchedIds.push(created.row.id);
+      dispatchedSessionIds.push(nativeId);
+    }
+    const queued = store.create('platform-b', 'user-hash', 'req-queued-after-recovery',
+      '2026-11-25', '000299', 'gateway-01', undefined, fixture.fingerprint);
+    // 三个恢复对账阻塞在只读快照上，占满 maxConcurrency=3。
+    const recoveredSet = new Set(dispatchedSessionIds);
+    fixture.native.message.list = async ({sessionID}: {sessionID: string}) => {
+      if (recoveredSet.has(sessionID)) {
+        await gate;
+      }
+      return {data: finalMessages(sessionID)};
+    };
+    store.close();
+
+    store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+      {autoReconcile: false, scheduleCleanup: false});
+    const service = makeService(fixture, store);
+    try {
+      const summary = await service.recover({awaitDispatched: false});
+      assert.equal(summary.dispatchedScheduled, 3);
+      // 等待三个恢复对账进入只读快照，确认并发名额已全部被恢复占用。
+      const waitStart = Date.now();
+      while (fixture.calls.get.length < 3 && Date.now() - waitStart < 4000) {
+        await delay(20);
+      }
+      assert.equal(fixture.calls.get.length, 3);
+      await delay(120);
+      assert.equal(store.get('platform-b', 'user-hash', queued.row.id)?.status, 'QUEUED');
+      assert.equal(fixture.calls.create, 0, '恢复名额必须先于新任务计数');
+
+      releaseGate?.();
+      // 全程无任何新的 B 平台请求；恢复名额释放后必须自动补位消费队列。
+      assert.equal(await waitForTerminal(store, queued.row.id, 8000), 'SUCCEEDED');
+      for (const id of dispatchedIds) {
+        assert.equal(await waitForTerminal(store, id, 8000), 'SUCCEEDED');
+      }
+      assert.equal(fixture.calls.create, 1);
+      assert.equal(fixture.calls.prompt, 1);
+    } finally {
+      releaseGate?.();
+      service.close();
+      store.close();
     }
   } finally {
     await fixture.dispose();
@@ -508,6 +612,58 @@ test('startup lease conflict isolates institution routes in isolated mode and fa
     }
   } finally {
     await fixture.dispose();
+  }
+});
+
+test('R5 恢复阶段交互状态读取失败不得凭快照误判成功', async () => {
+  for (const mode of ['form-list-failed', 'permission-list-failed'] as const) {
+    const fixture = await createFixture();
+    try {
+      let store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+        {autoReconcile: false, scheduleCleanup: false});
+      const created = store.create('platform-b', 'user-hash', 'req-interaction-' + mode,
+        '2026-11-25', '000310', 'gateway-01', undefined, fixture.fingerprint);
+      store.take(fixture.fingerprint);
+      const nativeId = 'interaction-session-' + mode;
+      store.session(created.row.id, nativeId);
+      fixture.sessions.set(nativeId, {
+        id: nativeId,
+        location: {directory: fixture.workspace},
+        permissions: undefined,
+        metadata: {harnessOwner: created.row.id, harnessIntegration: 'platform-b'},
+      });
+      if (mode === 'form-list-failed') {
+        fixture.native.session.form = {list: async () => {throw new Error('FORM_LIST_UNAVAILABLE');}};
+      } else {
+        fixture.native.permission.list = async () => {throw new Error('PERMISSION_LIST_UNAVAILABLE');};
+      }
+      store.close();
+      // 仅剩 300ms 到期，避免测试等待完整 10 分钟窗口。
+      const Database = (await import('node:sqlite')).DatabaseSync;
+      const writer = new Database(fixture.db);
+      try {
+        writer.prepare('UPDATE institution_api_tasks SET prompt_sent_at=? WHERE id=?')
+          .run(Date.now() - INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS + 300, created.row.id);
+      } finally {
+        writer.close();
+      }
+
+      store = new InstitutionTaskStore(fixture.db, fixture.workspace,
+        {autoReconcile: false, scheduleCleanup: false});
+      const service = makeService(fixture, store);
+      try {
+        await service.recover({awaitDispatched: true});
+        const final = store.get('platform-b', 'user-hash', created.row.id);
+        assert.equal(final?.status, 'UNKNOWN', mode);
+        assert.notEqual(final?.error_code, null, mode);
+        assert.equal(fixture.calls.prompt, 0, '恢复对账绝不重发 Prompt');
+      } finally {
+        service.close();
+        store.close();
+      }
+    } finally {
+      await fixture.dispose();
+    }
   }
 });
 

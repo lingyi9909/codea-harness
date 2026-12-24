@@ -85,7 +85,7 @@ test('AG06 统一重试：暂缺和临时故障有限重查，重名/空 ID/目�
     () => resolveSceneSkill(emptyId.client, directory, 'target', {
       profile: 'scene', retryDelaysMs: [1, 1],
     }),
-    (error: unknown) => error instanceof AuthProblem && error.code === 'SCENE_EXECUTOR_NOT_FOUND',
+    (error: unknown) => error instanceof AuthProblem && error.code === 'SCENE_EXECUTOR_ID_INVALID',
   );
   assert.equal(emptyId.getAttempts(), 1);
 
@@ -94,7 +94,7 @@ test('AG06 统一重试：暂缺和临时故障有限重查，重名/空 ID/目�
     () => resolveSceneSkill(wrongDirectory.client, directory, 'target', {
       profile: 'institution', retryDelaysMs: [1, 1],
     }),
-    (error: unknown) => error instanceof AuthProblem && error.code === 'INSTITUTION_SKILL_CATALOG_UNAVAILABLE',
+    (error: unknown) => error instanceof AuthProblem && error.code === 'INSTITUTION_SKILL_DIRECTORY_MISMATCH',
   );
   assert.equal(wrongDirectory.getAttempts(), 1);
 
@@ -138,4 +138,58 @@ test('AG06 诊断只记录目录指纹，不暴露真实路径或 Skill 内容',
   assert.ok(serialized.includes('SKILL_LOOKUP_RESULT'));
   assert.equal(serialized.includes(directory), false);
   assert.equal(serialized.includes('secret-skill-id'), false);
+});
+
+test('R7 Skill 不存在、匹配歧义、标识非法与目录不符返回不同错误码且页面均有文案', async () => {
+  const directory = '/private/tmp/skill-error-directory';
+  const expected = {
+    institution: {
+      NOT_FOUND: 'INSTITUTION_SKILL_NOT_FOUND',
+      AMBIGUOUS: 'INSTITUTION_SKILL_AMBIGUOUS',
+      ID_INVALID: 'INSTITUTION_SKILL_ID_INVALID',
+      DIRECTORY_MISMATCH: 'INSTITUTION_SKILL_DIRECTORY_MISMATCH',
+    },
+    scene: {
+      NOT_FOUND: 'SCENE_EXECUTOR_NOT_FOUND',
+      AMBIGUOUS: 'SCENE_EXECUTOR_AMBIGUOUS',
+      ID_INVALID: 'SCENE_EXECUTOR_ID_INVALID',
+      DIRECTORY_MISMATCH: 'SCENE_EXECUTOR_DIRECTORY_MISMATCH',
+    },
+    'log-query': {
+      NOT_FOUND: 'LOG_QUERY_SKILL_MISSING',
+      AMBIGUOUS: 'LOG_QUERY_SKILL_AMBIGUOUS',
+      ID_INVALID: 'LOG_QUERY_SKILL_ID_INVALID',
+      DIRECTORY_MISMATCH: 'LOG_QUERY_SKILL_DIRECTORY_MISMATCH',
+    },
+  } as const;
+  const catalogs = {
+    NOT_FOUND: () => ({location: {directory}, data: []}),
+    AMBIGUOUS: () => ({location: {directory}, data: [{id: 'a', name: 'target'}, {id: 'b', name: 'target'}]}),
+    ID_INVALID: () => ({location: {directory}, data: [{id: '  ', name: 'target'}]}),
+    DIRECTORY_MISMATCH: () => ({location: {directory: directory + '/other'}, data: []}),
+  };
+  const codes = new Set<string>();
+  for (const [profile, cases] of Object.entries(expected)) {
+    for (const [kind, code] of Object.entries(cases)) {
+      const client = fakeClient(catalogs[kind as keyof typeof catalogs]);
+      await assert.rejects(
+        () => resolveSceneSkill(client.client, directory, 'target', {
+          profile: profile as any, retryDelaysMs: [1, 1],
+        }),
+        (error: unknown) => error instanceof AuthProblem &&
+          error.code === code && error.status === 409,
+        profile + '/' + kind,
+      );
+      codes.add(code);
+    }
+  }
+  const {readFile} = await import('node:fs/promises');
+  const pageSources = await Promise.all([
+    readFile(new URL('../../apps/web/src/InstitutionTaskManagementPage.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../../apps/web/src/DirectChat.tsx', import.meta.url), 'utf8'),
+  ]);
+  for (const code of codes) {
+    assert.ok(pageSources.some(source => source.includes(code + ':')),
+      '页面缺少错误码文案：' + code);
+  }
 });

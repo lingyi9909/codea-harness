@@ -260,6 +260,8 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 | `HARNESS_INSTITUTION_API_ALLOWED_IPS` | 空 | 独立端口来源 IPv4 / CIDR 白名单（逗号分隔），只认真实 TCP 对端，不信任 `X-Forwarded-For` |
 | `HARNESS_INSTITUTION_API_AUTH_MODE` | `none` | `none` 或 `service-token`（`Authorization: Bearer <token>`，按摘要恒定时间比较） |
 | `HARNESS_INSTITUTION_API_SERVICE_TOKEN` | 无 | `service-token` 模式必填，至少 16 字符，不写日志或数据库 |
+| `HARNESS_INSTITUTION_API_REQUIRE_HTTPS` | `0` | `1` 强制 HTTPS 传输；`service-token` 模式自动强制开启，不能通过 `0` 降级 |
+| `HARNESS_INSTITUTION_API_TLS_PROXY_IPS` | 空 | 开启 HTTPS 保护时必填，受信任 TLS 终止代理的 IPv4 / CIDR 白名单；仅信任来自这些对端且带 `X-Forwarded-Proto: https` 的请求 |
 | `HARNESS_INSTITUTION_API_STARTUP_MODE` | `isolated` | `isolated` 仅隔离机构模块；`strict` 在租约/端口冲突时中断启动 |
 | `HARNESS_INSTITUTION_API_ENABLED` | `1` | 设为 `0` 时纯页面实例不抢 SQLite 租约、不执行恢复 |
 
@@ -267,4 +269,5 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 - `restricted` 模式必须配置来源 IP 白名单或服务令牌之一，否则显式报 `INSTITUTION_API_SOURCE_POLICY_REQUIRED`；端口占用报 `INSTITUTION_API_PORT_CONFLICT`，绝不自动回退到共享端口暴露 B 路由。
 - 独立受限端口只开放 POST 创建与 GET 查询两条 V1 路由，不提供管理接口、嵌入页或静态资源；本机管理员可通过 `/api/v1/institution-startup-health` 查看启动检查、`sharedPortIsolated` 与受限端口状态。
 - 兼容模式下健康检查明确报告 `SHARED_PORT_NOT_ISOLATED`；上线前须核实 B 后端实际来源 IP、是否共享 NAT，并由 Windows 防火墙按来源 IP 放行。共享出口无法区分来源时启用 `service-token` 或受控代理，不得仅信任 `X-Workbench-User-Id` 请求头。
+- HTTPS 传输保护（R8）：使用 `service-token` 时自动强制 HTTPS，明文 HTTP 请求在进入令牌校验前即以 `INSTITUTION_HTTPS_REQUIRED` 拒绝；未配置 `HARNESS_INSTITUTION_API_TLS_PROXY_IPS` 时启动即报 `INSTITUTION_API_TLS_PROXY_REQUIRED`，禁止服务令牌在局域网明文下发。TLS 由前置受信任代理终止，工作台只认可来自代理对端且携带 `X-Forwarded-Proto: https` 的请求；代理侧仍须限制 B 后端真实来源 IP，并将自身地址加入 `HARNESS_INSTITUTION_API_ALLOWED_IPS`（若启用该白名单）。
 - 切换步骤：先用旧端口创建任务，切换至受限端口后用原 `taskId` 查回，以相同 `requestId` 重放不重复执行、异参仍返回 409；确认后再关闭网页端口的两条 B 路由。回退时设为 `disabled` 可暂停新建并保全在途任务，禁止故障自动开放旧路由。

@@ -168,6 +168,8 @@ async function main(){
     await ensurePortAvailable(apiPort,env.HARNESS_INSTITUTION_API_BIND??'0.0.0.0');
     process.stdout.write('机构 B 平台独立受限端口：'+apiPort+
       '（请用 Windows 防火墙仅放行授权 B 来源）\n');
+    if(env.HARNESS_INSTITUTION_API_AUTH_MODE==='service-token'||env.HARNESS_INSTITUTION_API_REQUIRE_HTTPS==='1')
+      process.stdout.write('HTTPS 保护已启用：服务凭证仅在受信任 TLS 代理转发下生效，请配置 HARNESS_INSTITUTION_API_TLS_PROXY_IPS\n');
   }
   else if(institutionMode==='compatibility')
     process.stdout.write('机构 B 平台接口：兼容模式共用网页端口 '+port+'（共享端口尚未隔离，请限定防火墙来源）\n');

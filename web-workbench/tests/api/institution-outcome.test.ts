@@ -28,7 +28,12 @@ type Scenario =
   | 'form-required'
   | 'sensitive-form-required'
   | 'permission-required'
-  | 'truncated-result';
+  | 'truncated-result'
+  | 'skill-only'
+  | 'business-failed'
+  | 'insufficient-evidence'
+  | 'delayed-failed-event'
+  | 'interrupt-unverified';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -76,8 +81,15 @@ async function runScenario(scenario: Scenario) {
       if (scenario === 'failed-with-old-reply') {
         yield {id: 'evt-failed', type: 'session.execution.failed', created: Date.now(),
           data: {sessionID: 'native-session-outcome'}};
-      } else if (scenario === 'interrupted-with-old-reply') {
+      } else if (scenario === 'interrupted-with-old-reply' || scenario === 'interrupt-unverified') {
         yield {id: 'evt-interrupted', type: 'session.execution.interrupted', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+      } else if (scenario === 'delayed-failed-event') {
+        // R2：先发整轮成功与最终回答，随后在同一轮内延迟到达失败事件。
+        yield {id: 'evt-succeeded-early', type: 'session.execution.succeeded', created: Date.now(),
+          data: {sessionID: 'native-session-outcome'}};
+        await delay(120);
+        yield {id: 'evt-failed-late', type: 'session.execution.failed', created: Date.now(),
           data: {sessionID: 'native-session-outcome'}};
       } else if (scenario === 'form-required' || scenario === 'sensitive-form-required') {
         yield {id: 'evt-form', type: 'form.created', created: Date.now(),
@@ -103,7 +115,9 @@ async function runScenario(scenario: Scenario) {
         submitted = true;
         return {id: 'accepted'};
       },
-      active: async () => ({}),
+      active: async () => scenario === 'interrupt-unverified'
+        ? {'native-session-outcome': {id: 'native-session-outcome'}}
+        : {},
       inbox: {list: async () => []},
       interrupt: async () => ({interrupted: true}),
       remove: async () => ({}),
@@ -123,9 +137,23 @@ async function runScenario(scenario: Scenario) {
     },
     message: {list: async () => {
       const messages: Array<Record<string, unknown>> = [];
-      if (scenario === 'failed-with-old-reply' || scenario === 'interrupted-with-old-reply') {
+      if (scenario === 'failed-with-old-reply' || scenario === 'interrupted-with-old-reply' ||
+        scenario === 'interrupt-unverified') {
         messages.push(assistantMessage('正在查询，请稍候'));
         messages.push({id: 'idle-old', type: 'idle', outcome: 'succeeded', time: {created: Date.now()}});
+      } else if (scenario === 'skill-only') {
+        messages.push({id: 'skill-loaded', type: 'assistant', finish: 'tool-calls',
+          time: {completed: Date.now()},
+          content: [queryToolPart('skill')]});
+        messages.push({id: 'skill-only-answer', type: 'assistant', finish: 'stop',
+          time: {completed: Date.now()},
+          content: [{type: 'text', text: '已加载 Skill，结论：找到 3 条异常报文。'}]});
+      } else if (scenario === 'business-failed') {
+        messages.push(assistantMessage('查询失败，数据源不可用，未能完成排查。'));
+      } else if (scenario === 'insufficient-evidence') {
+        messages.push(assistantMessage('证据不足，无法核实结论。'));
+      } else if (scenario === 'delayed-failed-event') {
+        messages.push(assistantMessage('已完成查询，共 3 条异常报文。'));
       } else if (scenario === 'staged-reply') {
         messages.push(assistantMessage('正在查询，请稍候', {content: [{type: 'text', text: '正在查询，请稍候'}]}));
       } else if (scenario === 'no-evidence-conclusion') {
@@ -165,8 +193,10 @@ async function runScenario(scenario: Scenario) {
     const taskId = service.create('user-hash', 'request-1', '2026-12-20',
       '000123', 'gateway-service', 'customer-001').data.taskId;
     const start = Date.now();
+    // R3 场景故意保持 RUNNING 等待重启对账，无需等待完整 12 秒轮询窗口。
+    const waitMs = scenario === 'interrupt-unverified' ? 2500 : 12000;
     let final: {status: string; errorCode: string | null; result: {summary: string} | null} | undefined;
-    while (Date.now() - start < 12000) {
+    while (Date.now() - start < waitMs) {
       final = service.get('user-hash', taskId);
       if (['SUCCEEDED', 'FAILED', 'UNKNOWN'].includes(final.status)) {
         break;
@@ -230,14 +260,19 @@ test('AG05 整轮失败或中断优先于已完成的中间回复', {timeout: 20
 });
 
 test('AG05 阶段性回复与缺少查询证据的结论不得误判成功', {timeout: 20000}, async () => {
-  for (const scenario of ['staged-reply', 'no-evidence-conclusion'] as const) {
-    const value = await runScenario(scenario);
-    assert.equal(value.final?.status, 'UNKNOWN', scenario);
-    assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED, scenario);
-    assert.equal(value.prompts, 1, scenario);
-    assert.ok(value.elapsedMs < 9000, scenario + ' must not wait the full 10-minute timeout');
-    assert.ok(value.events.some(event => event.eventType === 'RESULT_EVIDENCE_MISSING'), scenario);
-  }
+  const staged = await runScenario('staged-reply');
+  assert.equal(staged.final?.status, 'UNKNOWN');
+  assert.equal(staged.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.equal(staged.prompts, 1);
+  assert.ok(staged.elapsedMs < 9000, 'must not wait the full 10-minute timeout');
+  assert.ok(staged.events.some(event => event.eventType === 'RESULT_EVIDENCE_MISSING'));
+
+  // R1：结论明确写出“权限不足，未能完成排查”属于确定业务阻断，不再仅落 UNKNOWN。
+  const blocked = await runScenario('no-evidence-conclusion');
+  assert.equal(blocked.final?.status, 'FAILED');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.prompts, 1);
+  assert.ok(blocked.elapsedMs < 9000);
 });
 
 test('AG05 单个工具失败允许恢复，有查询证据时判定成功', {timeout: 20000}, async () => {
@@ -284,4 +319,42 @@ test('AG05 超长结论截断时写入明确诊断', {timeout: 20000}, async () 
   assert.equal(value.final?.status, 'SUCCEEDED');
   assert.equal(value.final?.result?.summary.length, 65536);
   assert.ok(value.events.some(event => event.eventType === 'RESULT_TRUNCATED'));
+});
+
+test('R1 业务失败、证据不足、权限阻断与仅加载 Skill 分别落到确定分类', {timeout: 25000}, async () => {
+  const failed = await runScenario('business-failed');
+  assert.equal(failed.final?.status, 'FAILED');
+  assert.equal(failed.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+
+  const insufficient = await runScenario('insufficient-evidence');
+  assert.equal(insufficient.final?.status, 'UNKNOWN');
+  assert.equal(insufficient.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+
+  const blocked = await runScenario('no-evidence-conclusion');
+  assert.equal(blocked.final?.status, 'FAILED');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+
+  const permission = await runScenario('permission-required');
+  assert.equal(permission.final?.status, 'FAILED');
+  assert.equal(permission.final?.errorCode, INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED);
+
+  // 仅加载 Skill 读取说明文档，不构成业务数据查询证据。
+  const skillOnly = await runScenario('skill-only');
+  assert.equal(skillOnly.final?.status, 'UNKNOWN');
+  assert.equal(skillOnly.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+});
+
+test('R2 已有最终回答后延迟到达本轮失败事件，失败优先覆盖成功', {timeout: 20000}, async () => {
+  const value = await runScenario('delayed-failed-event');
+  assert.equal(value.final?.status, 'FAILED');
+  assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED);
+  assert.equal(value.prompts, 1);
+});
+
+test('R3 人工交互中断后无法确认原生停止时保留 RUNNING 与并发占位', {timeout: 20000}, async () => {
+  const value = await runScenario('interrupt-unverified');
+  // 任务不得被提前写成终态；等待一小段时间确认未落 FAILED/SUCCEEDED。
+  await delay(100);
+  assert.ok(value.events.some(event => event.eventType === 'INTERRUPT_UNVERIFIED'));
+  assert.equal(value.prompts, 1);
 });

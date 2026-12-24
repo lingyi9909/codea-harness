@@ -281,7 +281,7 @@ it('uses the official client against a scripted OpenCode HTTP peer; no model is 
     skillIDs=['one','two'];
     assert.equal((await ask()).json().error.code,'LOG_QUERY_SKILL_AMBIGUOUS');
     skillDirectory=tmpdir();
-    assert.equal((await ask()).json().error.code,'LOG_QUERY_CATALOG_UNAVAILABLE');
+    assert.equal((await ask()).json().error.code,'LOG_QUERY_SKILL_DIRECTORY_MISMATCH');
     skillLookupFailure=true;
     assert.equal((await ask()).json().error.code,'LOG_QUERY_CATALOG_UNAVAILABLE');
     session.metadata={harnessScenario:'code-review'};

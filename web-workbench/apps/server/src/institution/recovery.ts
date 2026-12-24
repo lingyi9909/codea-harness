@@ -23,6 +23,7 @@ import {
 } from './constants.ts';
 import {TASK_DELIVERY_STAGE} from '../institution-task-store.ts';
 import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
+import {interruptAndVerifyStop} from './native-stop.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
 import type {InstitutionTaskStore,TaskRow} from '../institution-task-store.ts';
 import type {chatConnection} from '../modules/chat/connection.ts';
@@ -36,6 +37,8 @@ export function computeRecoveryFingerprint(input: {
   bindingDirectory: string;
   executorType: string;
   executorName: string;
+  /** 模型提供方 ID；与模型 ID 一起覆盖模型切换导致的结果差异（R4）。 */
+  modelProviderID: string;
   modelId: string;
   permissions: unknown;
   allowInstitutionShell: boolean;
@@ -46,6 +49,7 @@ export function computeRecoveryFingerprint(input: {
     input.bindingDirectory,
     input.executorType,
     input.executorName,
+    input.modelProviderID,
     input.modelId,
     input.permissions ?? null,
     input.allowInstitutionShell,
@@ -58,6 +62,8 @@ export type RecoveryContext = {
   nativeConnection: () => Promise<NativeClient>;
   note: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
   stopSignal: AbortSignal;
+  /** 停止无法确认时保留安全并发占位，交由下次启动继续对账（R3/R5）。 */
+  onUnconfirmedStop?: (taskId: string) => void;
 };
 
 /** 启动恢复结果摘要，便于运维与健康检查展示。 */
@@ -82,17 +88,27 @@ export type RecoverInstitutionTasksInput = RecoveryContext & {
   awaitDispatched?: boolean;
 };
 
-async function readOptionalForms(client: NativeClient, sessionID: string): Promise<PendingForm[]> {
+/**
+ * 读取原 Session 的表单交互状态。
+ * 接口可选，但一旦读取失败或返回格式异常，必须标记 formCheckUnavailable，
+ * 由统一状态机阻止误判成功（恢复阶段交互状态读取失败不得放行 SUCCEEDED）。
+ */
+async function readOptionalForms(
+  client: NativeClient,
+  sessionID: string,
+): Promise<{forms: PendingForm[]; unavailable: boolean}> {
   const api = client.session.form;
   if (!api || typeof api.list !== 'function') {
-    return [];
+    return {forms: [], unavailable: false};
   }
   try {
     const native = await api.list({sessionID});
-    return (Array.isArray(native) ? native : []).filter(form => form.sessionID === sessionID);
+    if (!Array.isArray(native)) {
+      return {forms: [], unavailable: true};
+    }
+    return {forms: native.filter(form => form.sessionID === sessionID), unavailable: false};
   } catch {
-    // 表单接口可选；不可用时由统一状态机的 formCheckUnavailable 阻止误判成功。
-    return [];
+    return {forms: [], unavailable: true};
   }
 }
 
@@ -127,16 +143,20 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
       baselineMessageIds: new Set<string>(),
       baselineEventIds: new Set<string>(),
     });
-    // 沿用首次投递时持久化的截止时间，重启不重置十分钟。
-    const end = row.created_at + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
+    // 沿用首次 Prompt 投递时持久化的截止时间，重启不重置十分钟（R5）；
+    // 排队等待时间不计入执行超时，故以 prompt_sent_at 为基准。
+    const end = submittedAt + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
     while (!context.stopSignal.aborted && Date.now() < end) {
-      const [active, inbox, messages, permissionsPending, forms] = await Promise.all([
+      const [active, inbox, messages, permissionsPending, formResult] = await Promise.all([
         client.session.active(),
         client.session.inbox.list({sessionID}),
         client.message.list({sessionID, order: 'desc', limit: 100}),
         client.permission.list({sessionID}),
         readOptionalForms(client, sessionID),
       ]);
+      if (formResult.unavailable) {
+        context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
+      }
       // 只采用投递之后产生的消息，避免旧轮回复或旧 idle 结束恢复对账。
       const roundMessages = (messages.data as unknown as SnapshotMessage[]).filter(message =>
         !message.time?.created || message.time.created >= submittedAt - 2000);
@@ -145,7 +165,10 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         active: Boolean(active[sessionID]),
         inboxCount: inbox.length,
         permissions: permissionsPending as PendingPermission[],
-        forms,
+        forms: formResult.forms,
+        formCheckUnavailable: formResult.unavailable,
+        // 恢复对账只读取快照，不订阅原生事件；保留旧版快照等价终态判定能力。
+        nativeEventsSupported: false,
       });
       if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
         context.tasks.finish(row.id, 'FAILED', null, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
@@ -170,7 +193,15 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         undefined, {signal: context.stopSignal});
     }
     if (!context.stopSignal.aborted) {
-      context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+      // 超时后必须确认原生会话已停止；无法确认时保留 RUNNING 与并发占位，禁止断言已结束。
+      const stopped = await interruptAndVerifyStop(client, sessionID);
+      if (stopped) {
+        context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+      } else {
+        context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
+          INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+        context.onUnconfirmedStop?.(row.id);
+      }
     }
   }).catch(() => {
     // 对账失败不得断言任务未执行，也不得改变为 FAILED。
@@ -209,7 +240,16 @@ export async function recoverInstitutionTasks(
   for (const row of rows) {
     const isDispatched = row.delivery_stage === TASK_DELIVERY_STAGE.DISPATCHED;
     if (!row.fingerprint) {
-      // 旧库记录没有投递上下文，无法证明是否送达：保持 UNKNOWN，不重放。
+      if (row.status === 'QUEUED' && !row.session_id && row.delivery_stage === TASK_DELIVERY_STAGE.CLAIMED) {
+        // R4：创建后从未调用 take() 的真实排队任务不存在“可能已执行”的风险；
+        // 补写当前有效配置指纹后恢复排队，避免因旧库缺字段误判 UNKNOWN。
+        // 已被 take() 置为 RUNNING 的旧库记录仍按 fail-closed 保持 UNKNOWN。
+        tasks.resetToQueued(row.id, fingerprint);
+        note(row.id, DIAGNOSTIC_EVENT.RECOVERY_READY, 'INFO', 'LEGACY_QUEUED_FINGERPRINTED');
+        summary.queuedRestored++;
+        continue;
+      }
+      // 已可能投递却缺少上下文：保持 UNKNOWN，不重放。
       tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
       note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'MISSING_RECOVERY_FINGERPRINT');
       summary.unknownUnverifiable++;
@@ -257,6 +297,7 @@ export async function recoverInstitutionTasks(
     nativeConnection: input.nativeConnection,
     note,
     stopSignal: input.stopSignal,
+    onUnconfirmedStop: input.onUnconfirmedStop,
   };
   summary.completion = runBoundedReconciliation(dispatched, recoveryContext, {
     maxConcurrency: Math.max(1, maxConcurrency),

@@ -137,14 +137,14 @@ for(const [label,error,retry] of [
 
 test('a catalog from another directory is unavailable and never retried as missing',async()=>{
   const value=await execute((_,directory)=>({location:{directory:join(directory,'other')},data:[skill(directory)]}));
-  assert.equal(value.states[0].error_code,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+  assert.equal(value.states[0].error_code,'INSTITUTION_SKILL_DIRECTORY_MISMATCH');
   assert.equal(value.reads,1);
   assert.equal(value.prompts.length,0);
 });
 
 test('a matching entry without a usable ID is a malformed catalog, not a missing Skill',async()=>{
   const value=await execute((_,directory)=>({location:{directory},data:[skill(directory,'')]}));
-  assert.equal(value.states[0].error_code,'INSTITUTION_SKILL_CATALOG_UNAVAILABLE');
+  assert.equal(value.states[0].error_code,'INSTITUTION_SKILL_ID_INVALID');
   assert.equal(value.creates,0);
 });
 
