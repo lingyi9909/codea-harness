@@ -9,6 +9,7 @@ on:
       - feature/workbench-institution-b-proxy-access
       - feature/workbench-task-diagnostics-p0-20261126
       - feature/institution-gateway-service-name-20261204
+      - feature/workbench-stability-phase1
     paths:
       - 'web-workbench/**'
       - '.github/workflows/workbench-offline-windows.yml'
@@ -73,6 +74,10 @@ jobs:
             'apps/server/src/scene-access.ts',
             'apps/web/src/ComponentLabPage.tsx',
             'apps/server/src/embedded-app.ts',
+            'apps/server/src/institution/access-config.ts',
+            'apps/server/src/institution/public-routes.ts',
+            'apps/server/src/institution/recovery.ts',
+            'apps/server/src/institution/startup.ts',
             'packages/storage/src/sqlite-embed.ts',
             'packages/storage/migrations/sqlite/001_embedded.sql',
             'scripts/embedded-storage.ts',
@@ -105,6 +110,7 @@ jobs:
           不需要 npm ci，不需要 npm run web:build，不需要安装 MySQL。
           Node 和一个现有 OpenCode 服务沿用已有环境，不包含在此 ZIP 中。
           机构页直接提交绑定执行入口，不依赖单独业务查询适配接口；Shell 默认受限，可经启动菜单显式放行，MCP 规则不变。真实业务查询需内网验证。
+          B 平台机构接口默认兼容模式，沿用原 IP+端口直连并提示共享端口尚未隔离；如需独立受限端口，请按 docs/institution-b2b-api-v1.md 第 13 节配置 HARNESS_INSTITUTION_API_PORT_MODE=restricted、HARNESS_INSTITUTION_API_PORT 与 HARNESS_INSTITUTION_API_ALLOWED_IPS，并用 Windows 防火墙仅放行授权 B 来源。
           OFFLINE-MANIFEST.json 记录本包文件大小和 SHA256。
           "@ | Set-Content -LiteralPath (Join-Path $base '离线运行说明.txt') -Encoding utf8
           $entries=@(Get-ChildItem -LiteralPath $base -Recurse -File -Force | ForEach-Object {
