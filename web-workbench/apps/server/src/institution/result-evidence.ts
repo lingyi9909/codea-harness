@@ -14,8 +14,9 @@
  */
 import {DIAGNOSTIC_EVENT} from './constants.ts';
 import {
-  hasStructuredBusinessResult,
+  type BusinessContract,
   isStageOnlyReply,
+  investigationNarrative,
   parseBusinessContract,
 } from './business-contract.ts';
 
@@ -118,14 +119,24 @@ export function collectQueryEvidence(
   };
 }
 
-/** 结合最终结论补全证据判定；结构化声明不替代业务查询工具记录。 */
-export function finalizeEvidence(evidence: BusinessEvidence, answer: string): BusinessEvidence {
+/**
+ * 结合最终结论补全证据判定；结构化声明不替代业务查询工具记录。
+ * 无匹配数据与阶段性回复统一在业务叙述文本上判断，避免 records/data 中的数据状态误导；
+ * 可传入已解析的 contract 复用结果，原 answer 不改写、完整保留用于业务展示。
+ */
+export function finalizeEvidence(
+  evidence: BusinessEvidence,
+  answer: string,
+  contract?: BusinessContract | null,
+): BusinessEvidence {
+  const parsed = contract === undefined ? parseBusinessContract(answer) : contract;
+  const narrative = investigationNarrative(answer, parsed);
   const hasQuery = evidence.hasCompletedQueryTool;
   return {
     ...evidence,
-    hasStructuredResult: hasStructuredBusinessResult(answer),
-    noMatchConfirmed: hasQuery && NO_MATCH_REPLY.test(answer) &&
-      !isStageOnlyReply(answer),
+    hasStructuredResult: parsed !== null,
+    noMatchConfirmed: hasQuery && NO_MATCH_REPLY.test(narrative) &&
+      !isStageOnlyReply(answer, parsed),
   };
 }
 

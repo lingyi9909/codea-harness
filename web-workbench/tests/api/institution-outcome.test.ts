@@ -12,7 +12,14 @@ import {ExecutionRegistry} from '../../apps/server/src/execution-registry.ts';
 import {InstitutionTaskStore} from '../../apps/server/src/institution-task-store.ts';
 import {InstitutionIntegration} from '../../apps/server/src/institution-integration.ts';
 import {InstitutionExecutionState} from '../../apps/server/src/institution/execution-state.ts';
-import {BUSINESS_OUTCOME, detectBusinessOutcome} from '../../apps/server/src/institution/business-contract.ts';
+import {
+  BUSINESS_OUTCOME,
+  detectBusinessOutcome,
+  isStageOnlyReply,
+  investigationNarrative,
+  parseBusinessContract,
+} from '../../apps/server/src/institution/business-contract.ts';
+import {finalizeEvidence} from '../../apps/server/src/institution/result-evidence.ts';
 import {
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
@@ -60,7 +67,13 @@ type Scenario =
   | 'structured-records-pending-status'
   | 'complete-business-pending-status'
   | 'complete-business-not-ended'
-  | 'partial-blocked-after-evidence';
+  | 'partial-blocked-after-evidence'
+  | 'structured-records-waiting-confirm'
+  | 'structured-records-waiting-audit'
+  | 'structured-records-processing'
+  | 'structured-data-result-stage-words'
+  | 'stage-only-structured-summary-querying'
+  | 'stage-only-structured-summary-waiting';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -280,6 +293,23 @@ async function runScenario(scenario: Scenario) {
         messages.push(assistantMessage('已完成排查，报文显示业务未结束。'));
       } else if (scenario === 'partial-blocked-after-evidence') {
         messages.push(assistantMessage('已取得部分证据，后续查询权限不足导致排查终止。'));
+      } else if (scenario === 'structured-records-waiting-confirm') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，查到一笔交易。","records":[{"交易状态":"等待用户确认"}]}'));
+      } else if (scenario === 'structured-records-waiting-audit') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，查到一笔交易。","records":[{"交易状态":"等待人工审核"}]}'));
+      } else if (scenario === 'structured-records-processing') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，查到一笔交易。","records":[{"交易状态":"处理中，请稍候"}]}'));
+      } else if (scenario === 'structured-data-result-stage-words') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，查到一笔交易。",' +
+          '"data":[{"备注":"正在查询，请稍候"}],"result":{"说明":"等待人工确认、下一步将查询"}}'));
+      } else if (scenario === 'stage-only-structured-summary-querying') {
+        messages.push(assistantMessage('{"status":"found","summary":"正在查询，请稍候"}'));
+      } else if (scenario === 'stage-only-structured-summary-waiting') {
+        messages.push(assistantMessage('{"status":"found","summary":"等待人工确认后继续排查。"}'));
       }
       return {data: messages};
     }},
@@ -723,4 +753,78 @@ test('R1 第五轮统一回归表：业务数据状态不干预排查仲裁，�
     BUSINESS_OUTCOME.FAILED);
   assert.equal(detectBusinessOutcome('仅查到部分记录，证据不足，无法核实结论。', true).outcome,
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
+});
+
+test('R1 第六轮：业务载荷中的数据/过程描述不影响执行状态，原始完整结果完整保留', {timeout: 45000}, async () => {
+  const cases: Array<{scenario: Scenario; marker: string}> = [
+    {scenario: 'structured-records-waiting-confirm', marker: '等待用户确认'},
+    {scenario: 'structured-records-waiting-audit', marker: '等待人工审核'},
+    {scenario: 'structured-records-processing', marker: '处理中，请稍候'},
+    {scenario: 'structured-data-result-stage-words', marker: '正在查询，请稍候'},
+  ];
+  for (const item of cases) {
+    const value = await runScenario(item.scenario);
+    assert.equal(value.final?.status, 'SUCCEEDED', item.scenario);
+    assert.ok(String(value.final?.result?.summary ?? '').includes(item.marker),
+      `${item.scenario} 原始完整结果（含 records/data/result）必须保留用于业务展示`);
+    assert.equal(value.prompts, 1, item.scenario);
+  }
+});
+
+test('R1 第六轮：实际排查摘要处于进行中或等待人工时不得返回成功', {timeout: 30000}, async () => {
+  for (const scenario of [
+    'staged-reply',
+    'stage-only-structured-summary-querying',
+    'stage-only-structured-summary-waiting',
+  ] as Scenario[]) {
+    const value = await runScenario(scenario);
+    assert.equal(value.final?.status, 'UNKNOWN', scenario);
+    assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED, scenario);
+    assert.ok(value.events.some(event =>
+      event.eventType === 'RESULT_EVIDENCE_RECHECK' && String(event.detail ?? '').includes('STAGE_ONLY_REPLY')),
+    scenario);
+    assert.equal(value.prompts, 1, scenario);
+  }
+});
+
+test('R1 第六轮公共语义输入单测：叙述提取、阶段性回复与无匹配数据统一口径', () => {
+  const base = {hasCompletedQueryTool: true, queryToolNames: ['dbhub_execute_sql'],
+    hasStructuredResult: false, noMatchConfirmed: false};
+  const payloadStageOnly = '{"status":"found","summary":"已完成排查，查到一笔交易。",'
+    + '"records":[{"交易状态":"等待用户确认"},{"备注":"处理中，请稍候"}],'
+    + '"data":{"下一步":"需要人工审核"},"result":{"进度":"正在查询"}}';
+  const contract = parseBusinessContract(payloadStageOnly);
+  const narrative = investigationNarrative(payloadStageOnly, contract);
+  assert.ok(narrative.includes('已完成排查，查到一笔交易。'));
+  assert.ok(!narrative.includes('等待用户确认'));
+  assert.ok(!narrative.includes('请稍候'));
+  assert.equal(isStageOnlyReply(payloadStageOnly, contract), false);
+  assert.equal(detectBusinessOutcome(payloadStageOnly, true, contract).outcome, BUSINESS_OUTCOME.SUCCESS);
+  assert.equal(detectBusinessOutcome(payloadStageOnly, true, contract).reason, 'STRUCTURED_SUCCESS');
+  assert.equal(finalizeEvidence(base, payloadStageOnly, contract).hasStructuredResult, true);
+
+  // 载荷里出现「未查询到匹配报文」而摘要没有，不能据此伪造无数据确认。
+  const payloadNoMatchOnly = '{"status":"found","summary":"已完成排查，查到一笔交易。",'
+    + '"records":[{"结论":"未查询到匹配报文"}]}';
+  assert.equal(finalizeEvidence(base, payloadNoMatchOnly).noMatchConfirmed, false);
+
+  // 摘要明确仍在查询/等待人工确认时，即使结构化 status 为 found 也返回 UNKNOWN(STAGE_ONLY_REPLY)。
+  for (const answer of [
+    '{"status":"found","summary":"正在查询，请稍候"}',
+    '{"status":"found","summary":"正在排查中，请稍候"}',
+    '{"status":"found","summary":"等待人工确认后才可以出结果"}',
+  ]) {
+    assert.equal(isStageOnlyReply(answer), true, answer);
+    assert.equal(detectBusinessOutcome(answer, true).outcome, BUSINESS_OUTCOME.UNKNOWN, answer);
+    assert.equal(detectBusinessOutcome(answer, true).reason, 'STAGE_ONLY_REPLY', answer);
+  }
+
+  // 无匹配数据成功、部分取证、证据不足、明确失败保持既有口径。
+  assert.equal(finalizeEvidence(base, '{"status":"no_match","summary":"已完成查询，未查询到匹配报文"}').noMatchConfirmed,
+    true);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，排查尚未完成。', true).outcome, BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome('证据不足，无法核实结论。', true).outcome,
+    BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
+  assert.equal(detectBusinessOutcome('查询失败，数据源不可用，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.FAILED);
 });

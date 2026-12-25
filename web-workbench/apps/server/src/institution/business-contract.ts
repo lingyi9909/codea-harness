@@ -143,11 +143,6 @@ const STAGE_ONLY_REPLY =
 const LEGACY_BLOCKED_RE = /查询权限不足|权限不足|未能完成排查|需要人工|需要授权|认证失败|凭证失效|无权限访问/;
 const LEGACY_FAILED_RE = /查询失败|排查失败|数据源不可用|数据库连接失败|服务不可用|调用失败/;
 
-/** 判断最终文本是否只是阶段性回复（仅用于阻断无证据的中间文本）。 */
-export function isStageOnlyReply(answer: string): boolean {
-  return STAGE_ONLY_REPLY.test(answer);
-}
-
 function extractJsonCandidates(answer: string): string[] {
   const candidates: string[] = [];
   const fenced = answer.match(/```(?:json)?\s*([\s\S]*?)```/gi);
@@ -164,13 +159,18 @@ function extractJsonCandidates(answer: string): string[] {
 }
 
 /**
- * 提取用于仲裁「排查是否完成」的叙述文本（R1 第五轮）：
+ * 统一提取用于排查状态判断的业务叙述文本（R1 第五/六轮公共语义输入）：
  * 结构化结果先解析再判断，只取摘要/结论等业务叙述字段；
- * records/data/result 等载荷是被查询业务数据，其状态描述（如「待核验」）
- * 只反映业务本身，不得影响 Agent 的排查完成状态。
+ * records/data/result 等载荷是被查询业务数据，其中的状态或过程描述（如「待核验」
+ * 「等待用户确认」「处理中，请稍候」）只反映业务本身，不得影响 Agent 执行状态与排查完成判断。
+ * 可传入已解析的 contract 复用结果，避免各模块重复解析同一 JSON；原 answer 始终保留用于展示。
  */
-function investigationNarrative(answer: string, contract: BusinessContract | null): string {
-  if (!contract) {
+export function investigationNarrative(
+  answer: string,
+  contract?: BusinessContract | null,
+): string {
+  const parsed = contract === undefined ? parseBusinessContract(answer) : contract;
+  if (!parsed) {
     return answer;
   }
   let prose = answer;
@@ -179,12 +179,20 @@ function investigationNarrative(answer: string, contract: BusinessContract | nul
   }
   const narrative: string[] = [prose];
   for (const key of NARRATIVE_KEYS) {
-    const value = contract.structured[key];
+    const value = parsed.structured[key];
     if (typeof value === 'string') {
       narrative.push(value);
     }
   }
   return narrative.join('\n');
+}
+
+/**
+ * 判断最终文本是否只是阶段性回复：统一基于业务叙述文本判断，不扫描 JSON 原文与数据载荷；
+ * 可传入已解析的 contract 复用解析结果。
+ */
+export function isStageOnlyReply(answer: string, contract?: BusinessContract | null): boolean {
+  return STAGE_ONLY_REPLY.test(investigationNarrative(answer, contract));
 }
 
 /** 判断载荷字段是否包含实际业务内容；null、空串、空数组、空对象都不是有效结论。 */
@@ -279,18 +287,23 @@ export function legacyBusinessOutcome(answer: string, hasQueryEvidence: boolean)
  *    显式正向结构化契约仅接受窄口径「排查动作未完成」冲突，不接受目标系统故障词；
  * 3. 明确部分取证/排查尚未闭环信号 -> PARTIAL，不依赖数据级错误报告关键词，
  *    也不允许结构化正向状态（如 status=found）覆盖；
+ *    阶段性回复统一按业务叙述文本判定为 UNKNOWN（STAGE_ONLY_REPLY）；
  * 4. 完整排查成功：结构化正向契约（有效载荷 + 查询证据），或
  *    完整排查确认 / 确定性数据级错误报告 + 查询证据；
  * 5. 仅有局部数据级错误报告与查询证据 -> PARTIAL；
  * 6. 正向契约载荷为空或缺少查询证据 -> INSUFFICIENT_EVIDENCE；
  * 7. 其余为阶段性回复或 UNKNOWN，交由查询证据规则继续核验。
  */
-export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean): {
+export function detectBusinessOutcome(
+  answer: string,
+  hasQueryEvidence: boolean,
+  parsedContract?: BusinessContract | null,
+): {
   outcome: BusinessOutcome;
   structured: Record<string, unknown> | null;
   reason: string;
 } {
-  const contract = parseBusinessContract(answer);
+  const contract = parsedContract === undefined ? parseBusinessContract(answer) : parsedContract;
   const structured = contract?.structured ?? null;
   const narrative = investigationNarrative(answer, contract);
   const complete = INVESTIGATION_COMPLETE.test(narrative);
@@ -318,6 +331,10 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   if (partial) {
     return {outcome: BUSINESS_OUTCOME.PARTIAL, structured, reason: 'PARTIAL_EVIDENCE'};
   }
+  // 阶段性回复统一基于业务叙述判断：摘要明确仍在查询/等待人工确认时，即使声明正向状态也不报成功。
+  if (STAGE_ONLY_REPLY.test(narrative)) {
+    return {outcome: BUSINESS_OUTCOME.UNKNOWN, structured, reason: 'STAGE_ONLY_REPLY'};
+  }
 
   // 第 4 层：完整排查成功。
   if (contract) {
@@ -339,9 +356,6 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   // 第 5 层：部分取证成功，已取得业务事实但不足以形成完整结论。
   if (dataFinding) {
     return {outcome: BUSINESS_OUTCOME.PARTIAL, structured: null, reason: 'PARTIAL_EVIDENCE'};
-  }
-  if (isStageOnlyReply(answer)) {
-    return {outcome: BUSINESS_OUTCOME.UNKNOWN, structured: null, reason: 'STAGE_ONLY_REPLY'};
   }
   return {outcome: BUSINESS_OUTCOME.UNKNOWN, structured: null, reason: 'NO_STRUCTURED_CONTRACT'};
 }

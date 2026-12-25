@@ -34,7 +34,11 @@ import {
   type BusinessEvidence,
   type SnapshotMessage,
 } from './result-evidence.ts';
-import {legacyBusinessOutcome} from './business-contract.ts';
+import {
+  type BusinessContract,
+  legacyBusinessOutcome,
+  parseBusinessContract,
+} from './business-contract.ts';
 
 export type NativeEventInput = {
   id?: string;
@@ -257,15 +261,20 @@ export class InstitutionExecutionState {
     }
 
     const final = findRoundFinalAnswer(facts.messages, baselineIds);
+    // R1 第六轮：同一快照只解析一次结构化契约，证据核验、业务仲裁、部分取证与阶段性回复
+    // 统一复用 business-contract 的业务叙述文本；final.answer 原文始终保留用于最终展示。
+    const parsedContract = final ? parseBusinessContract(final.answer) : null;
     const evidence = finalizeEvidence({
       hasCompletedQueryTool: this.queryToolNames.size > 0,
       queryToolNames: [...this.queryToolNames].sort(),
       hasStructuredResult: false,
       noMatchConfirmed: false,
-    }, final?.answer ?? '');
+    }, final?.answer ?? '', parsedContract);
     // R1：业务结果仲裁以「已完成的业务查询工具证据」为前提，
     // 结构化 status 仅声明业务结论，不能代替真实查询记录。
-    const business = final ? detectBusinessOutcome(final.answer, evidence.hasCompletedQueryTool) : null;
+    const business = final
+      ? detectBusinessOutcome(final.answer, evidence.hasCompletedQueryTool, parsedContract)
+      : null;
     if (final?.hasError) {
       // 已完成的原生 assistant 错误回复属于整轮失败，不能被中间成功文本掩盖。
       this.roundFailedCode = INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED;
@@ -287,7 +296,8 @@ export class InstitutionExecutionState {
       if (!final || facts.formCheckUnavailable) {
         return this.continueAssessment(evidence);
       }
-      return this.evaluateCompletedAnswer(final.answer, evidence, false, business?.outcome);
+      return this.evaluateCompletedAnswer(
+        final.answer, evidence, false, business?.outcome, parsedContract);
     }
 
     // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底（R2）：
@@ -298,7 +308,8 @@ export class InstitutionExecutionState {
       capability === NATIVE_EVENT_CAPABILITY.UNAVAILABLE;
     if (legacyInferenceAllowed && !facts.active && facts.inboxCount === 0 && final &&
       !facts.formCheckUnavailable) {
-      return this.evaluateCompletedAnswer(final.answer, evidence, true, business?.outcome);
+      return this.evaluateCompletedAnswer(
+        final.answer, evidence, true, business?.outcome, parsedContract);
     }
 
     return this.continueAssessment(evidence);
@@ -369,6 +380,7 @@ export class InstitutionExecutionState {
     evidence: BusinessEvidence,
     legacyFallback: boolean,
     businessOutcome?: string,
+    contract?: BusinessContract | null,
   ): OutcomeAssessment {
     if (!answer) {
       return this.decide({
@@ -395,12 +407,12 @@ export class InstitutionExecutionState {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
-        reason: isStageOnlyReply(answer) ? 'STAGE_ONLY_REPLY' : 'QUERY_EVIDENCE_MISSING',
+        reason: isStageOnlyReply(answer, contract) ? 'STAGE_ONLY_REPLY' : 'QUERY_EVIDENCE_MISSING',
         answer,
         evidence,
       });
     }
-    if (isStageOnlyReply(answer) && !evidence.noMatchConfirmed) {
+    if (isStageOnlyReply(answer, contract) && !evidence.noMatchConfirmed) {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
