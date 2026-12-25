@@ -51,7 +51,10 @@ type Scenario =
   | 'execution-timeout'
   | 'legacy-conclusive-business-report'
   | 'structured-found-target-auth-failure'
-  | 'structured-found-target-db-failure';
+  | 'structured-found-target-db-failure'
+  | 'partial-plain-text-incomplete'
+  | 'partial-structured-found-incomplete'
+  | 'partial-data-error-incomplete';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -248,6 +251,14 @@ async function runScenario(scenario: Scenario) {
         const answer = '{"status":"found","summary":"下游数据库连接失败，服务不可用，调用失败","result":{"records":1}}';
         messages.push(assistantMessage(answer,
           {content: [{type: 'text', text: answer}, queryToolPart()]}));
+      } else if (scenario === 'partial-plain-text-incomplete') {
+        messages.push(assistantMessage('仅查到部分记录，其余报文尚未核验，排查尚未完成。'));
+      } else if (scenario === 'partial-structured-found-incomplete') {
+        const answer = '{"status":"found","summary":"仅查到部分记录，其余报文尚未核验，排查尚未完成。"}';
+        messages.push(assistantMessage(answer,
+          {content: [{type: 'text', text: answer}, queryToolPart()]}));
+      } else if (scenario === 'partial-data-error-incomplete') {
+        messages.push(assistantMessage('仅查到部分记录，报文返回错误码，其余报文尚未核验。'));
       }
       return {data: messages};
     }},
@@ -569,4 +580,65 @@ test('P0-5 合法业务根因与旧 Skill 确定性报告不被误杀，并记�
   assert.equal(dbFailure.final?.status, 'SUCCEEDED');
   assert.match(dbFailure.final?.result?.summary ?? '', /数据库连接失败/);
   assert.equal(dbFailure.prompts, 1);
+});
+
+test('R1 第四轮审核反例：明确部分取证与未闭环结构化结论均不得判成功', {timeout: 45000}, async () => {
+  // 反例一：普通文本，未出现数据级错误报告关键词，但明确「部分记录 / 尚未核验 / 排查尚未完成」。
+  const plain = await runScenario('partial-plain-text-incomplete');
+  assert.equal(plain.final?.status, 'UNKNOWN');
+  assert.equal(plain.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.ok(plain.events.some(event =>
+    event.eventType === 'RESULT_EVIDENCE_RECHECK' && String(event.detail ?? '').includes('PARTIAL_EVIDENCE')));
+  assert.equal(plain.prompts, 1);
+
+  // 反例二：结构化正向状态 found 不得覆盖摘要中的排查尚未完成信号。
+  const structured = await runScenario('partial-structured-found-incomplete');
+  assert.equal(structured.final?.status, 'UNKNOWN');
+  assert.equal(structured.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.ok(structured.events.some(event =>
+    event.eventType === 'RESULT_EVIDENCE_RECHECK' && String(event.detail ?? '').includes('PARTIAL_EVIDENCE')));
+  assert.equal(structured.prompts, 1);
+
+  // 对照场景：已含数据级错误报告关键词的部分取证，继续落 UNKNOWN。
+  const control = await runScenario('partial-data-error-incomplete');
+  assert.equal(control.final?.status, 'UNKNOWN');
+  assert.equal(control.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.ok(control.events.some(event =>
+    event.eventType === 'RESULT_EVIDENCE_RECHECK' && String(event.detail ?? '').includes('PARTIAL_EVIDENCE')));
+  assert.equal(control.prompts, 1);
+});
+
+test('R1 部分取证同类表达与优先级统一回归：不依赖错误报告关键词，失败/阻断优先', () => {
+  const partials = [
+    '仅查到部分记录，其余报文尚未核验，排查尚未完成。',
+    '只查到第一条报文，其余尚未核验。',
+    '仅完成部分取证，剩余记录待核验。',
+    '已取回部分报文，排查尚未结束。',
+    '仅取得部分记录，其余数据未核验。',
+    '已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。',
+  ];
+  for (const answer of partials) {
+    assert.equal(detectBusinessOutcome(answer, true).outcome, BUSINESS_OUTCOME.PARTIAL, answer);
+    assert.equal(detectBusinessOutcome(answer, false).outcome, BUSINESS_OUTCOME.PARTIAL, answer);
+  }
+  const structuredPartial = '{"status":"found","summary":"仅查到部分记录，其余报文尚未核验，排查尚未完成。"}';
+  assert.equal(detectBusinessOutcome(structuredPartial, true).outcome, BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome(structuredPartial, true).reason, 'PARTIAL_EVIDENCE');
+
+  // 明确执行失败、权限阻断与证据不足保持更高优先级。
+  assert.equal(detectBusinessOutcome('仅查到部分记录，但后续数据库查询失败，排查中断。', true).outcome,
+    BUSINESS_OUTCOME.FAILED);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，查询权限不足，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.BLOCKED);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，证据不足，无法核实结论。', true).outcome,
+    BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
+
+  // 完整排查成功、查出目标系统故障根因、确认无匹配数据等合法场景继续保留。
+  assert.equal(detectBusinessOutcome('已完成排查，查出交易失败原因为机构权限不足。', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
+  assert.equal(detectBusinessOutcome('已完成查询，未查询到匹配报文，共 0 条。', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
+  assert.equal(detectBusinessOutcome(
+    '{"status":"found","summary":"下游数据库连接失败，服务不可用","result":{"records":1}}', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
 });

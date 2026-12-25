@@ -17,9 +17,10 @@
  * - 第 1 层：结构化契约显式声明负向状态 -> 直接生效；
  * - 第 2 层：明确指向「排查动作本身」的阻断/证据不足/执行失败信号 -> 按冲突仲裁；
  *   对显式正向结构化契约只采用窄口径冲突信号，避免宽泛业务故障词翻盘；
- * - 第 3 层：完整成功（结构化正向契约 + 载荷 + 查询证据，或完整排查/确定性业务事实报告）；
- * - 第 4 层：部分取证成功（仅局部业务事实，排查未结束） -> PARTIAL；
- * - 第 5 层：载荷为空、缺查询证据、阶段性回复或未知；
+ * - 第 3 层：明确部分取证/排查尚未闭环信号 -> PARTIAL；
+ *   独立于是否出现数据级错误报告关键词，且优先于任何正向状态声明；
+ * - 第 4 层：完整成功（结构化正向契约 + 载荷 + 查询证据，或完整排查/确定性业务事实报告）；
+ * - 第 5 层：仅有局部数据级错误报告 -> PARTIAL；载荷为空、缺查询证据、阶段性回复或未知；
  * - 另提供 legacyBusinessOutcome() 供状态机做新旧判定并行采样与差异记录。
  */
 /** 结构化结果中的业务状态枚举（Skill 输出契约）。 */
@@ -101,8 +102,15 @@ const AGENT_FAILED_SIGNAL =
 /** 证据不足与排查未闭环信号。 */
 const INSUFFICIENT_SIGNAL =
   /证据不足|缺少(?:必要)?证据|无法(?:核实|证明|形成结论)|数据不足|不足以(?:判断|确认|得出结论)|无有效证据/;
-/** 部分取证信号：已有局部事实，但明确表示其余部分尚未核验。 */
-const PARTIAL_SIGNAL = /尚未(?:核验|完成|查询)|仅(?:查到|查询到|完成)(?:部分|第一条)|其余(?:记录|报文)(?:尚未|未)/;
+/**
+ * 部分取证/排查未闭环信号（统一规则，不按单个反例堆叠正则）：
+ * 「尚未/未/待 + 核验/完成/结束/查完/查询完/核实完」、
+ * 「仅/只 + 查到/查询到/完成/取得 + 部分/第一条」、
+ * 「其余/剩余 + 记录/报文/数据 + 尚未/未/待」。
+ * 独立于数据级错误报告关键词，也优先于结构化正向状态声明。
+ */
+const PARTIAL_SIGNAL =
+  /(?:尚未|未|待)(?:核验|完成|结束|查完|查询完|核实完)|(?:仅|只)(?:查到|查询到|完成|取得)(?:部分|第一条)|(?:其余|剩余)(?:记录|报文|数据)?(?:尚未|未|待)/;
 /**
  * 数据级错误报告：查询已取回报文，报文内容本身携带错误码与原因。
  * 只有不存在排查动作级负向信号、且形成确定性结论时才属于业务事实成功。
@@ -232,11 +240,13 @@ export function legacyBusinessOutcome(answer: string, hasQueryEvidence: boolean)
  * 2. 排查动作级负向信号统一先于正向证据生效：
  *    阻断(BLOCKED) > 证据不足(INSUFFICIENT_EVIDENCE) > 执行失败(FAILED)。
  *    显式正向结构化契约仅接受窄口径「排查动作未完成」冲突，不接受目标系统故障词；
- * 3. 完整排查成功：结构化正向契约（有效载荷 + 查询证据），或
+ * 3. 明确部分取证/排查尚未闭环信号 -> PARTIAL，不依赖数据级错误报告关键词，
+ *    也不允许结构化正向状态（如 status=found）覆盖；
+ * 4. 完整排查成功：结构化正向契约（有效载荷 + 查询证据），或
  *    完整排查确认 / 确定性数据级错误报告 + 查询证据；
- * 4. 部分取证成功：仅有局部数据级错误报告与查询证据，排查未完整结束 -> PARTIAL；
- * 5. 正向契约载荷为空或缺少查询证据 -> INSUFFICIENT_EVIDENCE；
- * 6. 其余为阶段性回复或 UNKNOWN，交由查询证据规则继续核验。
+ * 5. 仅有局部数据级错误报告与查询证据 -> PARTIAL；
+ * 6. 正向契约载荷为空或缺少查询证据 -> INSUFFICIENT_EVIDENCE；
+ * 7. 其余为阶段性回复或 UNKNOWN，交由查询证据规则继续核验。
  */
 export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean): {
   outcome: BusinessOutcome;
@@ -265,8 +275,13 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   if ((!structuredPositive || partial) && AGENT_FAILED_SIGNAL.test(answer)) {
     return {outcome: BUSINESS_OUTCOME.FAILED, structured, reason: 'AGENT_FAILED'};
   }
+  // 第 3 层：明确部分取证/排查尚未闭环，统一优先于正向结论与结构化正向状态，
+  // 不以数据级错误报告关键词为前提。
+  if (partial) {
+    return {outcome: BUSINESS_OUTCOME.PARTIAL, structured, reason: 'PARTIAL_EVIDENCE'};
+  }
 
-  // 第 3 层：完整排查成功。
+  // 第 4 层：完整排查成功。
   if (contract) {
     if (!contract.hasEffectivePayload) {
       return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured,
@@ -283,7 +298,7 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
       reason: dataFinding ? 'BUSINESS_ERROR_CODE_FOUND' : 'INVESTIGATION_COMPLETE'};
   }
 
-  // 第 4 层：部分取证成功，已取得业务事实但不足以形成完整结论。
+  // 第 5 层：部分取证成功，已取得业务事实但不足以形成完整结论。
   if (dataFinding) {
     return {outcome: BUSINESS_OUTCOME.PARTIAL, structured: null, reason: 'PARTIAL_EVIDENCE'};
   }

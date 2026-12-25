@@ -379,7 +379,9 @@ export class InstitutionExecutionState {
     }
     if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE ||
       businessOutcome === BUSINESS_OUTCOME.PARTIAL) {
-      // 部分取证成功与证据不足均不得对外报成功；保留明确诊断原因以便区分。
+      // R1：明确部分取证（含结构化正向状态包裹的未闭环摘要）与证据不足均不得对外报成功。
+      // 部分取证由 business-contract 统一仲裁，不依赖是否命中数据级错误报告关键词；
+      // 明确执行失败与权限阻断已在 detectFailure 中优先落 FAILED。
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
