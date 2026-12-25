@@ -137,13 +137,16 @@ async function waitFinal(
 test('R11 模型列表调度阶段瞬断后自动恢复消费，Prompt 仅投递一次', {timeout: 20000}, async () => {
   const fixture = await readyFixture();
   try {
-    // 创建请求的刷新成功，紧随其后的调度刷新瞬断一次。
+    // 第一次 model.list（创建前配置解析）成功；调度阶段第二次 model.list 瞬断一次。
+    // P0-7：HTTP 创建入口与紧随其后的 pump 合并为同一次远端刷新，因此通过
+    // 入队 + 调度触发精确复现「首次成功、调度阶段第二次瞬断」。
+    const config = await fixture.service.refreshExecutionConfig();
     const baseline = fixture.calls.modelList;
-    fixture.failures.modelFail = call => call === baseline + 2;
-    const created = await fixture.service.createWithConfig(
-      'user-hash', 'req-model-blip', '2026-12-24', '000001', 'gw', 'customer-01');
-    const taskId = created.data.taskId;
-    assert.equal(created.created, true);
+    fixture.failures.modelFail = call => call === baseline + 1;
+    const created = fixture.tasks.create('platform-b', 'user-hash', 'req-model-blip',
+      '2026-12-24', '000001', 'gw', 'customer-01', config.fingerprint);
+    const taskId = created.row.id;
+    fixture.service.setConcurrency(5);
     assert.equal(fixture.service.get('user-hash', taskId).status, 'QUEUED');
     assert.equal(fixture.calls.prompt, 0);
 
@@ -211,12 +214,14 @@ test('R11 无新增 B 平台请求时积压队列在配置恢复后自动消费'
 test('R11 配置持续不可用期间提供有界退避诊断，恢复后无需重启自动续跑', {timeout: 25000}, async () => {
   const fixture = await readyFixture();
   try {
-    // 仅放行创建请求的首次配置刷新，之后持续不可用。
+    // 仅放行首次配置解析，之后调度与退避探测持续不可用。
+    const config = await fixture.service.refreshExecutionConfig();
     const baseline = fixture.calls.modelList;
-    fixture.failures.modelFail = call => call > baseline + 1;
-    const created = await fixture.service.createWithConfig(
-      'user-hash', 'req-persistent', '2026-12-24', '000004', 'gw', 'customer-01');
-    const taskId = created.data.taskId;
+    fixture.failures.modelFail = call => call > baseline;
+    const created = fixture.tasks.create('platform-b', 'user-hash', 'req-persistent',
+      '2026-12-24', '000004', 'gw', 'customer-01', config.fingerprint);
+    const taskId = created.row.id;
+    fixture.service.setConcurrency(5);
     await delay(2600);
     assert.equal(fixture.service.get('user-hash', taskId).status, 'QUEUED');
     const health = fixture.service.getConfigRecoveryHealth();

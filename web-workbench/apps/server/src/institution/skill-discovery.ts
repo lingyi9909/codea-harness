@@ -14,6 +14,7 @@
  *   重名、目录不匹配、ID 无效与原生 HTTP 4xx 立即失败，绝不任选一个 Skill 执行。
  * - 诊断只记录配置名称、目录指纹、尝试次数和匹配数量，不记录目录原文或 Skill 内容。
  */
+import {realpathSync, statSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {AuthProblem} from '../auth.ts';
 import {
@@ -238,6 +239,10 @@ export async function resolveSceneSkill(
       }
       throw new SkillLookupFailure(SKILL_DISCOVERY_CLASS.NOT_FOUND, true);
     } catch (error) {
+      // P1-2：取消信号必须向上透传，不能被末次尝试的 catch 转成目录不可用错误码。
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw error;
+      }
       if (error instanceof SkillLookupFailure) {
         lastClass = error.kind;
         if (!error.retryable) {
@@ -298,5 +303,15 @@ export function effectiveSceneBinding(
       source = BINDING_SOURCE.DEFAULT;
     }
   }
-  return {binding, source};
+  // P1-2：与 scene-config.ts binding() 保持同一路径规范化口径，避免软链或
+  // 非规范大小写路径在 OpenCode 目录比对时误报 INSTITUTION_SKILL_DIRECTORY_MISMATCH。
+  try {
+    const directory = realpathSync.native(binding.directory);
+    if (!statSync(directory).isDirectory()) {
+      throw new Error('NOT_DIRECTORY');
+    }
+    return {binding: {...binding, directory}, source};
+  } catch {
+    throw new AuthProblem(409, 'SCENE_DIRECTORY_INVALID');
+  }
 }

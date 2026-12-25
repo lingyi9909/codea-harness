@@ -150,3 +150,54 @@ test('R6 多 Cookie、Authorization、Token、Password 实际 SQLite 落库无�
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test('P0-2 含 Cookie 的 SAFE_FAILURE_V1 JSON 保持可解析，驼峰凭证键全部脱敏', async () => {
+  const root = await realTempDir('institution-p02-redaction-');
+  const db = join(root, 'tasks.sqlite');
+  const store = new InstitutionTaskStore(db, undefined, {scheduleCleanup: false});
+  try {
+    const created = store.create('platform-b', 'hash', 'req-p02', '2026-12-25', '000777', 'gw');
+    // 直接构造与大 JSON 同形态的 SAFE_FAILURE_V1：字段内含 Cookie 头部与驼峰凭证键。
+    const failure = makeSafeFailure({message: 'ETIMEDOUT'}, 'dbhub.query', 'call-p02', 'worker');
+    const body = JSON.stringify({
+      ...failure,
+      rawError: 'HTTP failed with Cookie: sid=SYNTH_P02_COOKIE; c2=SYNTH_P02_COOKIE2, errorCode=E403',
+      dbPassword: 'SYNTH_P02_DB_PASSWORD',
+      mysqlPassword: 'SYNTH_P02_MYSQL_PASSWORD',
+      apiSecret: 'SYNTH_P02_API_SECRET',
+      authToken: 'SYNTH_P02_AUTH_TOKEN',
+      secretKey: 'SYNTH_P02_SECRET_KEY',
+      sessionToken: 'SYNTH_P02_SESSION_TOKEN',
+      table: 'orders',
+    });
+    store.appendEvent(created.row.id, 'TASK_EXECUTION_ERROR', 'ERROR', 'SAFE_FAILURE_V1:' + body);
+    const Database = (await import('node:sqlite')).DatabaseSync;
+    const reader = new Database(db, {readOnly: true});
+    let rawDetail = '';
+    try {
+      const rows = reader.prepare(
+        "SELECT detail FROM institution_api_task_events WHERE task_id=? AND event_type='TASK_EXECUTION_ERROR'",
+      ).all(created.row.id) as {detail: string | null}[];
+      rawDetail = rows[0]?.detail ?? '';
+    } finally {
+      reader.close();
+    }
+    const jsonText = rawDetail.slice('SAFE_FAILURE_V1:'.length);
+    const parsed = decodeSafeFailure(rawDetail);
+    assert.ok(parsed, 'SAFE_FAILURE_V1 JSON must stay parseable after redaction');
+    assert.equal(parsed.errorCode, 'ETIMEDOUT');
+    assert.ok(rawDetail.includes('E403'), '同行后续错误码不得被 Cookie 规则吞掉');
+    assert.ok(rawDetail.includes('orders'));
+    for (const secret of [
+      'SYNTH_P02_COOKIE', 'SYNTH_P02_COOKIE2', 'SYNTH_P02_DB_PASSWORD',
+      'SYNTH_P02_MYSQL_PASSWORD', 'SYNTH_P02_API_SECRET', 'SYNTH_P02_AUTH_TOKEN',
+      'SYNTH_P02_SECRET_KEY', 'SYNTH_P02_SESSION_TOKEN',
+    ]) {
+      assert.ok(!rawDetail.includes(secret), '明文凭证落库: ' + secret);
+    }
+    assert.equal(redactDiagnosticText(jsonText), jsonText, '脱敏必须幂等');
+  } finally {
+    store.close();
+    await rm(root, {recursive: true, force: true});
+  }
+});

@@ -157,3 +157,34 @@ test('API01 5 万条任务下 GET 平均耗时显著低于旧版扫描基线', {
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test('P0-6 超过七天但未物理清理的行在所有查询侧与领取侧均不可见', {timeout: 15000}, async () => {
+  const {root, db, store} = await makeStore();
+  try {
+    const fresh = store.create('platform-b', 'h-fresh', 'req-fresh', '2026-12-25', '000001', 'gw');
+    const stale = store.create('platform-b', 'h-stale', 'req-stale', '2026-12-25', '000002', 'gw');
+    const writer = new DatabaseSync(db);
+    writer.prepare('UPDATE institution_api_tasks SET created_at=? WHERE id=?')
+      .run(Date.now() - INSTITUTION_LIMITS.RETENTION_MS - 1000, stale.row.id);
+    writer.close();
+    // 过期行仍物理存在（尚未到 15 分钟分批清理窗口）。
+    const check = new DatabaseSync(db, {readOnly: true});
+    assert.ok(check.prepare('SELECT 1 FROM institution_api_tasks WHERE id=?').get(stale.row.id));
+    check.close();
+
+    assert.equal(store.get('platform-b', 'h-stale', stale.row.id), undefined);
+    assert.ok(store.get('platform-b', 'h-fresh', fresh.row.id));
+    assert.equal(store.byId(stale.row.id), undefined);
+    assert.equal(store.listAdmin(undefined, undefined, 0).total, 1);
+    assert.equal(store.groupsAdmin(undefined, 0).total, 1);
+    assert.equal(store.usageAdmin().users.length, 1);
+    assert.throws(() => store.detailAdmin(stale.row.id));
+    assert.equal(store.take('any-fingerprint')?.id, fresh.row.id);
+    assert.equal(store.take('any-fingerprint'), undefined);
+    assert.equal(store.queuedTaskIds().includes(stale.row.id), false);
+    assert.equal(store.hasQueued(), false);
+  } finally {
+    store.close();
+    await rm(root, {recursive: true, force: true});
+  }
+});

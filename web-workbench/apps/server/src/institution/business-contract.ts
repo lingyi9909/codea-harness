@@ -1,21 +1,26 @@
 /**
- * 机构排查的结构化业务结果契约与冲突处理（R1）。
+ * 机构排查的结构化业务结果契约与有序仲裁（R1 / P0-5）。
  *
  * 业务背景：
  * - Agent 执行成功只代表「模型跑完了」，不等于「业务排查成功」。
- * - 必须把完整排查成功、部分取证成功、排查执行失败、排查受阻与证据不足分开：
+ * - 必须把四类事实分开：完整排查成功、部分取证成功、排查执行失败/受阻、证据不足：
  *   `{"status":"success","result":null}` 无查询证据、`{"status":"blocked"}` 有查询工具、
  *   `{"status":"found","summary":"权限不足，未能完成排查。"}` 状态与摘要冲突，
  *   「已查到报文返回错误码，后续数据库查询失败，证据不足」与
  *   「报文返回错误码，但查询权限不足，未能完成排查」均不得返回成功；
- *   而「已完成查询/排查，报文返回错误码，原因为机构权限不足」或
- *   「已完成排查，查出交易失败原因为机构权限不足」属于成功查出业务事实。
+ *   而「已完成排查/查询，报文返回错误码，原因为机构权限不足」或旧 Skill 直接给出
+ *   「报文返回错误码 E403，原因为机构证书过期，建议联系机构更新证书」属于成功查出业务事实。
+ * - 银行业务排查报告常常包含「认证失败」「无权限访问」「凭证失效」「数据库连接失败」
+ *   等目标系统故障根因，绝不能把它们当成 Agent 自身执行失败/阻断而误杀合法结论（P0-5）。
  *
- * 设计说明（Java 阅读提示）：
- * - 本模块是纯函数，相当于业务结果解析器 + 有序冲突仲裁器；
- * - 仲裁顺序固定为：结构化负向状态 -> 排查动作级负向信号 -> 完整成功证据
- *   -> 部分取证成功 -> 证据不足/未知；数据级错误报告只允许出现在正向证据层，
- *   绝不提前返回成功，也不靠堆叠特例正则修补反例。
+ * 设计说明（Java 阅读提示，可类比有序 RuleChain + 新旧判定并行采样）：
+ * - 第 1 层：结构化契约显式声明负向状态 -> 直接生效；
+ * - 第 2 层：明确指向「排查动作本身」的阻断/证据不足/执行失败信号 -> 按冲突仲裁；
+ *   对显式正向结构化契约只采用窄口径冲突信号，避免宽泛业务故障词翻盘；
+ * - 第 3 层：完整成功（结构化正向契约 + 载荷 + 查询证据，或完整排查/确定性业务事实报告）；
+ * - 第 4 层：部分取证成功（仅局部业务事实，排查未结束） -> PARTIAL；
+ * - 第 5 层：载荷为空、缺查询证据、阶段性回复或未知；
+ * - 另提供 legacyBusinessOutcome() 供状态机做新旧判定并行采样与差异记录。
  */
 /** 结构化结果中的业务状态枚举（Skill 输出契约）。 */
 export const STRUCTURED_BUSINESS_STATUS = {
@@ -84,27 +89,38 @@ const INSUFFICIENT_STATUSES = new Set<string>([
 const PAYLOAD_KEYS = ['result', 'summary', 'records', 'matches', 'evidence', 'conclusion', 'data', 'message'];
 
 /**
- * 排查动作级阻断信号：只匹配「Agent 自身无法继续排查」的表达，
- * 不把「查到的报文内容含机构权限不足」误判为 Agent 阻断。
+ * 排查动作级阻断（窄口径）：仅匹配「Agent 自身无法继续排查」的表达。
+ * 目标系统故障根因（认证失败、无权限访问、凭证失效、数据库连接失败等）属于业务事实，
+ * 只要没有「未能完成排查 / 查询权限不足」等动作受阻措辞，就不参与冲突仲裁。
  */
 const AGENT_BLOCKED_SIGNAL =
-  /查询权限不足|权限不足[，,]\s*(?:未能|无法)|无权限(?:访问|查询|执行)|访问被拒绝|需要(?:人工|登录|授权|认证|验证码|审批|用户确认)|认证失败|登录(?:已)?失效|凭证失效/;
+  /查询权限不足|权限不足[，,]\s*(?:未能|无法)(?:完成|继续)?(?:排查|核验|查询)|需要(?:人工|登录|授权|认证|验证码|审批|用户确认)(?:才能|方可)(?:继续|完成)|(?:登录|凭证)(?:已)?失效[，,]\s*(?:未能|无法)(?:完成|继续)?排查/;
+/** 排查动作级执行失败：必须明确指向查询/排查/核验动作或说明排查中断。 */
 const AGENT_FAILED_SIGNAL =
-  /(?:查询|排查|执行|调用|核验)(?:过程)?失败|数据源(?:不可用|异常)|(?:数据库|连接|服务)(?:连接)?(?:失败|不可用)|未能(?:取证|核实|获取查询)/;
+  /(?:查询|排查|取证|核验)(?:过程)?失败|(?:后续|随后)(?:数据库)?查询失败|数据源(?:不可用|异常)|未能(?:完成|继续|取证|核实|获取查询)|排查(?:被)?中断/;
+/** 证据不足与排查未闭环信号。 */
 const INSUFFICIENT_SIGNAL =
   /证据不足|缺少(?:必要)?证据|无法(?:核实|证明|形成结论)|数据不足|不足以(?:判断|确认|得出结论)|无有效证据/;
+/** 部分取证信号：已有局部事实，但明确表示其余部分尚未核验。 */
+const PARTIAL_SIGNAL = /尚未(?:核验|完成|查询)|仅(?:查到|查询到|完成)(?:部分|第一条)|其余(?:记录|报文)(?:尚未|未)/;
 /**
  * 数据级错误报告：查询已取回报文，报文内容本身携带错误码与原因。
- * 仅在「无排查动作失败/受阻/证据不足」且完整排查成立时，才属于业务事实成功。
+ * 只有不存在排查动作级负向信号、且形成确定性结论时才属于业务事实成功。
  */
 const DATA_LEVEL_ERROR_REPORT =
   /报文返回(?:错误码|异常|失败)|返回错误码[，,]\s*原因为|报文(?:中|的)?(?:错误码|响应码)/;
 /** 完整排查确认：区分「已查完并下结论」与「只完成了一部分取证」。 */
 const INVESTIGATION_COMPLETE = /已(?:完成|结束)(?:全部)?(?:查询|排查|核验)|排查(?:已)?完成/;
+/** 确定性业务事实报告：给出错误码/原因/处置建议，且未声明排查未闭环。 */
+const CONCLUSIVE_DATA_REPORT = /原因为|原因[:：]|建议(?:联系|检查|更新|处理)|错误码\s*[A-Za-z0-9_-]{2,}/;
 
 /** 阶段性回复特征：只表示过程，不能作为排查结论。 */
 const STAGE_ONLY_REPLY =
   /正在(?:查询|排查|检索|执行|加载|分析)|(?:查询|排查|检索)中[，。！!…]*|请稍候|稍等(?:片刻|一下)|等待(?:下一|进一步|用户|人工)|需要(?:继续|确认|授权|补充输入)|是否继续|下一步(?:将|需要)/;
+
+/** 旧版判定口径（并行采样对照）：仅按粗粒度关键词与查询证据判断。 */
+const LEGACY_BLOCKED_RE = /查询权限不足|权限不足|未能完成排查|需要人工|需要授权|认证失败|凭证失效|无权限访问/;
+const LEGACY_FAILED_RE = /查询失败|排查失败|数据源不可用|数据库连接失败|服务不可用|调用失败/;
 
 /** 判断最终文本是否只是阶段性回复（仅用于阻断无证据的中间文本）。 */
 export function isStageOnlyReply(answer: string): boolean {
@@ -197,13 +213,27 @@ export function hasStructuredBusinessResult(answer: string): boolean {
 }
 
 /**
- * 业务结果仲裁（R1 有序分层，失败优先于任何局部取证结果）：
+ * 旧版判定口径：供新旧判定并行采样，记录宽泛关键词规则与新契约的差异（P0-5）。
+ * 仅用于观测诊断，不参与最终状态判定。
+ */
+export function legacyBusinessOutcome(answer: string, hasQueryEvidence: boolean): BusinessOutcome {
+  if (LEGACY_BLOCKED_RE.test(answer)) {
+    return BUSINESS_OUTCOME.BLOCKED;
+  }
+  if (LEGACY_FAILED_RE.test(answer) || INSUFFICIENT_SIGNAL.test(answer)) {
+    return BUSINESS_OUTCOME.FAILED;
+  }
+  return hasQueryEvidence ? BUSINESS_OUTCOME.SUCCESS : BUSINESS_OUTCOME.UNKNOWN;
+}
+
+/**
+ * 业务结果仲裁（有序分层，失败优先于任何局部取证结果）：
  * 1. 结构化契约的负向状态直接生效（BLOCKED / FAILED / INSUFFICIENT_EVIDENCE）；
  * 2. 排查动作级负向信号统一先于正向证据生效：
- *    阻断(BLOCKED) > 证据不足(INSUFFICIENT_EVIDENCE) > 执行失败(FAILED)，
- *    因此「已查到错误码但后续失败/权限不足/无法核实」不会被数据级错误报告提前判成功；
+ *    阻断(BLOCKED) > 证据不足(INSUFFICIENT_EVIDENCE) > 执行失败(FAILED)。
+ *    显式正向结构化契约仅接受窄口径「排查动作未完成」冲突，不接受目标系统故障词；
  * 3. 完整排查成功：结构化正向契约（有效载荷 + 查询证据），或
- *    完整排查确认 + 查询证据（含查出报文错误码等业务事实）；
+ *    完整排查确认 / 确定性数据级错误报告 + 查询证据；
  * 4. 部分取证成功：仅有局部数据级错误报告与查询证据，排查未完整结束 -> PARTIAL；
  * 5. 正向契约载荷为空或缺少查询证据 -> INSUFFICIENT_EVIDENCE；
  * 6. 其余为阶段性回复或 UNKNOWN，交由查询证据规则继续核验。
@@ -216,7 +246,10 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   const contract = parseBusinessContract(answer);
   const structured = contract?.structured ?? null;
   const complete = INVESTIGATION_COMPLETE.test(answer);
+  const partial = PARTIAL_SIGNAL.test(answer);
   const dataFinding = hasQueryEvidence && DATA_LEVEL_ERROR_REPORT.test(answer);
+  // 显式结构化正向契约不允许宽泛业务故障词翻盘，只检查窄口径的排查动作冲突。
+  const structuredPositive = Boolean(contract && contract.outcome === BUSINESS_OUTCOME.SUCCESS);
 
   // 第 1 层：结构化契约明确声明负向业务结果，直接生效。
   if (contract && contract.outcome !== BUSINESS_OUTCOME.SUCCESS) {
@@ -229,7 +262,7 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
   if (INSUFFICIENT_SIGNAL.test(answer)) {
     return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured, reason: 'INSUFFICIENT_EVIDENCE'};
   }
-  if (AGENT_FAILED_SIGNAL.test(answer)) {
+  if ((!structuredPositive || partial) && AGENT_FAILED_SIGNAL.test(answer)) {
     return {outcome: BUSINESS_OUTCOME.FAILED, structured, reason: 'AGENT_FAILED'};
   }
 
@@ -245,7 +278,7 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
     }
     return {outcome: BUSINESS_OUTCOME.SUCCESS, structured, reason: 'STRUCTURED_SUCCESS'};
   }
-  if (hasQueryEvidence && complete) {
+  if (hasQueryEvidence && !partial && (complete || (dataFinding && CONCLUSIVE_DATA_REPORT.test(answer)))) {
     return {outcome: BUSINESS_OUTCOME.SUCCESS, structured: null,
       reason: dataFinding ? 'BUSINESS_ERROR_CODE_FOUND' : 'INVESTIGATION_COMPLETE'};
   }

@@ -461,9 +461,13 @@ test('expired recoverable tasks and legacy rows without fingerprint never replay
       const summary = await service.recover({awaitDispatched: true});
       assert.equal(summary.failedExpired, 1);
       assert.equal(summary.unknownUnverifiable, 1);
-      assert.equal(store.get('platform-b', 'user-hash', expired.row.id)?.status, 'FAILED');
-      assert.equal(store.get('platform-b', 'user-hash', expired.row.id)?.error_code,
-        INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+      // P0-6：过期但未物理清理的行对 GET 不可见，直接读库核验恢复落库结果。
+      assert.equal(store.get('platform-b', 'user-hash', expired.row.id), undefined);
+      const rawReader = store as unknown as {db: {prepare: (sql: string) => {get: (...args: unknown[]) => any}}};
+      const expiredRow = rawReader.db.prepare('SELECT status,error_code FROM institution_api_tasks WHERE id=?')
+        .get(expired.row.id);
+      assert.equal(expiredRow.status, 'FAILED');
+      assert.equal(expiredRow.error_code, INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
       assert.equal(store.get('platform-b', 'user-hash', legacy.row.id)?.status, 'UNKNOWN');
       assert.equal(store.get('platform-b', 'user-hash', legacy.row.id)?.error_code,
         INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);

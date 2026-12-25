@@ -318,6 +318,15 @@ export class InstitutionTaskStore {
     return deleted;
   }
 
+  /**
+   * P0-6：查询侧统一七天有效期截止时间戳。
+   * 物理清理按 15 分钟分批执行，在行尚未删除的窗口内，所有读路径与 take()
+   * 必须使用同一 cutoff 过滤，保证 GET 不可见与 POST 幂等覆盖口径一致。
+   */
+  private retentionCutoff(): number {
+    return Date.now() - RETENTION_MS;
+  }
+
   /** 创建任务（Java 类比：幂等 insertIfAbsent）。 */
   create(
     clientId: string,
@@ -385,14 +394,15 @@ export class InstitutionTaskStore {
    * API01：纯只读 SELECT，不调用 prune()，不会在执行读事务时升级为写锁。
    */
   get(clientId: string, userHash: string, id: string): TaskRow | undefined {
-    return this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=? AND client_id=? AND user_hash=?')
-      .get(id, clientId, userHash) as TaskRow | undefined;
+    return this.db.prepare(
+      'SELECT * FROM institution_api_tasks WHERE id=? AND client_id=? AND user_hash=? AND created_at>=?',
+    ).get(id, clientId, userHash, this.retentionCutoff()) as TaskRow | undefined;
   }
 
   /** 按任务 ID 读取完整行，供运行期间停止未确认任务的安全复核使用。 */
   byId(id: string): TaskRow | undefined {
-    return this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=?')
-      .get(id) as TaskRow | undefined;
+    return this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=? AND created_at>=?')
+      .get(id, this.retentionCutoff()) as TaskRow | undefined;
   }
 
   /** 读取管理员设置的最大并发数。数据库值只允许 3/5/10/15。 */
@@ -418,8 +428,9 @@ export class InstitutionTaskStore {
   /** 用于后台仪表盘的运行中/排队中数量。 */
   queueCounts(): {running: number; queued: number} {
     const rows = this.db.prepare(
-      "SELECT status,COUNT(*) AS n FROM institution_api_tasks WHERE status IN ('QUEUED','RUNNING') GROUP BY status",
-    ).all() as Array<{status: string; n: number}>;
+      "SELECT status,COUNT(*) AS n FROM institution_api_tasks WHERE status IN ('QUEUED','RUNNING') " +
+      'AND created_at>=? GROUP BY status',
+    ).all(this.retentionCutoff()) as Array<{status: string; n: number}>;
     return {
       running: rows.find(row => row.status === 'RUNNING')?.n ?? 0,
       queued: rows.find(row => row.status === 'QUEUED')?.n ?? 0,
@@ -428,8 +439,13 @@ export class InstitutionTaskStore {
 
   /** 按业务用户聚合（类比 SQL 的 GROUP BY）；只读，不触发清理。 */
   groupsAdmin(query: string | undefined, offset: number, limit = 50) {
-    const where = query ? ' WHERE external_user_id=?' : '';
-    const params = query ? [query] : [];
+    const clauses = ['created_at>=?'];
+    const params: Array<string | number> = [this.retentionCutoff()];
+    if (query) {
+      clauses.push('external_user_id=?');
+      params.push(query);
+    }
+    const where = ' WHERE ' + clauses.join(' AND ');
     const count = this.db.prepare('SELECT COUNT(*) AS n FROM (SELECT 1 FROM institution_api_tasks' + where +
       ' GROUP BY client_id,user_hash)').get(...params) as {n: number};
     const rows = this.db.prepare(
@@ -474,8 +490,8 @@ export class InstitutionTaskStore {
 
   /** 管理后台任务列表：参数采用绑定值，不拼接用户输入到 SQL 语句；只读。 */
   listAdmin(statusFilter: TaskStatus | undefined, query: string | undefined, offset: number, userHash?: string, limit = 50) {
-    const clauses: string[] = [];
-    const params: string[] = [];
+    const clauses: string[] = ['created_at>=?'];
+    const params: Array<string | number> = [this.retentionCutoff()];
     if (statusFilter) {
       clauses.push('status=?');
       params.push(statusFilter);
@@ -522,7 +538,8 @@ export class InstitutionTaskStore {
 
   /** 仅管理员可读取完整排查结论；列表接口故意不查询 result_text；只读。 */
   detailAdmin(id: string) {
-    const row = this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=?').get(id) as TaskRow | undefined;
+    const row = this.db.prepare('SELECT * FROM institution_api_tasks WHERE id=? AND created_at>=?')
+      .get(id, this.retentionCutoff()) as TaskRow | undefined;
     if (!row) {
       throw new AuthProblem(404, 'INVESTIGATION_NOT_FOUND');
     }
@@ -549,9 +566,9 @@ export class InstitutionTaskStore {
       "SELECT client_id,MAX(external_user_id) AS external_user_id,user_hash,COUNT(*) AS task_count," +
       "MIN(created_at) AS first_seen,MAX(created_at) AS last_seen," +
       "SUM(CASE WHEN status='SUCCEEDED' THEN 1 ELSE 0 END) AS succeeded " +
-      "FROM institution_api_tasks GROUP BY client_id,user_hash " +
-      "ORDER BY last_seen DESC LIMIT 100",
-    ).all() as Array<{
+      'FROM institution_api_tasks WHERE created_at>=? GROUP BY client_id,user_hash ' +
+      'ORDER BY last_seen DESC LIMIT 100',
+    ).all(this.retentionCutoff()) as Array<{
       client_id: string;
       external_user_id: string | null;
       user_hash: string;
@@ -580,14 +597,16 @@ export class InstitutionTaskStore {
   /** 查询是否还有待执行任务，可用于运维监测。 */
   hasQueued(): boolean {
     return Boolean(
-      this.db.prepare("SELECT 1 FROM institution_api_tasks WHERE status='QUEUED' LIMIT 1").get(),
+      this.db.prepare("SELECT 1 FROM institution_api_tasks WHERE status='QUEUED' AND created_at>=? LIMIT 1")
+        .get(this.retentionCutoff()),
     );
   }
 
   /** 读取排队中的任务 ID（有界），用于配置不可用时写入明确诊断，避免无解释的 QUEUED。 */
   queuedTaskIds(limit = 50): string[] {
     return (this.db.prepare("SELECT id FROM institution_api_tasks WHERE status='QUEUED' " +
-      'ORDER BY created_at,id LIMIT ?').all(limit) as Array<{id: string}>).map(row => row.id);
+      'AND created_at>=? ORDER BY created_at,id LIMIT ?')
+      .all(this.retentionCutoff(), limit) as Array<{id: string}>).map(row => row.id);
   }
 
   /**
@@ -623,14 +642,16 @@ export class InstitutionTaskStore {
    */
   take(fingerprint?: string): TaskRow | undefined {
     const selectQueued = this.db.prepare(
-      "SELECT * FROM institution_api_tasks WHERE status='QUEUED' ORDER BY created_at,id LIMIT 1",
+      "SELECT * FROM institution_api_tasks WHERE status='QUEUED' AND created_at>=? " +
+      'ORDER BY created_at,id LIMIT 1',
     );
     const claim = this.db.prepare(
       "UPDATE institution_api_tasks SET status='RUNNING',delivery_stage=?,fingerprint=?,updated_at=?" +
       " WHERE id=? AND status='QUEUED'",
     );
+    const cutoff = this.retentionCutoff();
     for (;;) {
-      const row = selectQueued.get() as TaskRow | undefined;
+      const row = selectQueued.get(cutoff) as TaskRow | undefined;
       if (!row) {
         return undefined;
       }
@@ -681,7 +702,8 @@ export class InstitutionTaskStore {
 
   /** 最新事件在前；分页避免无界响应。 */
   eventsAdmin(taskId: string, offset: number, limit = 20) {
-    const exists = this.db.prepare('SELECT 1 FROM institution_api_tasks WHERE id=?').get(taskId);
+    const exists = this.db.prepare('SELECT 1 FROM institution_api_tasks WHERE id=? AND created_at>=?')
+      .get(taskId, this.retentionCutoff());
     if (!exists) {
       throw new AuthProblem(404, 'INVESTIGATION_NOT_FOUND');
     }

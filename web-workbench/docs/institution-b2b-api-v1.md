@@ -102,7 +102,7 @@ set "HARNESS_PUBLIC_ORIGIN=http://10.20.30.40:4176"
 
 可选：`HARNESS_INSTITUTION_API_MODEL_ID` 精确指定已启用模型；未指定时优先寻找 Kimi，或在只启用了一个模型时使用该模型。默认 `HARNESS_INSTITUTION_API_CLIENT_ID` 是 platform-b，只有未来接入场景需要另行分组时才考虑配置。
 
-接口不读取 `HARNESS_INSTITUTION_API_KEY` 或 `HARNESS_INSTITUTION_API_ALLOWED_IPS`：即使旧启动脚本里存在这两个环境变量，也不会用它们验证请求。
+接口不读取历史遗留的 `HARNESS_INSTITUTION_API_KEY`（不提供应用层密钥）；`HARNESS_INSTITUTION_API_ALLOWED_IPS` 在兼容模式下不参与请求校验，但在受限端口模式下作为来源 IPv4 / CIDR 白名单生效（详见第 13 节 OM02）。
 
 机构场景必须绑定有效 Skill；API V1 不允许由 B 指定任意 Skill、工作目录、模型、SQL、Shell 或 Prompt。沿用当前机构场景权限和 C 启动时配置的 Shell 策略。
 
@@ -215,7 +215,7 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 
 - 本机管理员进入 `/institution-tasks`，点击任务行的「诊断」（或「详情」下方的诊断区）查看按任务 ID 保存的阶段时间线，日志**最新在前**。
 - 管理员只读接口：`GET /api/v1/institution-tasks/{taskId}/logs?offset=0&limit=20`，`limit` 允许 20/50/100；分页有 `total` / `offset` / `limit` / `items`。
-- 日志事件写在同一个 `institution-api.sqlite` 的 `institution_api_task_events` 表，随关联任务的 7 天保留期级联清理。一般阶段只记录日期、枚举和元数据；**原生工具/执行失败事件额外保留完整原始错误对象**（可能包含 SQL、报文、路径或令牌），但不主动采集正常工具输入、模型推理或 Prompt。
+- 日志事件写在同一个 `institution-api.sqlite` 的 `institution_api_task_events` 表，随关联任务的 7 天保留期级联清理。一般阶段只记录日期、枚举和元数据；原生工具/执行失败事件以 `SAFE_FAILURE_V1` 结构化记录**脱敏后的**错误分类、错误码、SQL 结构、表名与堆栈路径（OM03：写入前统一递归脱敏 Cookie / Authorization / Bearer / Token / Password / Secret 及驼峰凭证键，绝不保留原始令牌或完整凭证对象），不主动采集正常工具输入、模型推理或 Prompt。
 - 任务执行阶段记录连接、Skill/模型检查、Session 创建、Prompt 受理、原生工具调用状态、状态读取重试、最终结果接收及任务终态。服务关闭/重启时对未完成任务补记异常阶段，不自动重投 Prompt。
 - 同一 C 进程的机构任务复用**一条** OpenCode 原生事件流，以 Session ID 将事件匹配回任务。终态与权限事件可以唤醒状态核验；若事件流缺失/断线，正常原生客户端约每 6.5 秒只读轮询一次。测试桩不提供事件接口时继续使用原 1.2 秒轮询作兼容。最多等待 10 分钟、不确定结果标记 UNKNOWN 的安全语义不变。
 - 仅 C 真实回环地址、有效登录会话及 `.workbench/config-access.json` 的 editors 可以读取日志；LAN 普通用户及 B 对外接口不能读取。
@@ -243,10 +243,12 @@ CI 的模拟 OpenCode 测试不能代替公司内网真实业务及网络验证�
 | `INSTITUTION_SKILL_NOT_FOUND` | 三次列表查询仍未发现配置的名称，不能单凭此错误断言磁盘上的 Skill 不存在 |
 | `INSTITUTION_SKILL_AMBIGUOUS` | 当前目录的列表返回多个同名 Skill，需要检查重复安装或来源冲突 |
 | `INSTITUTION_SKILL_CATALOG_UNAVAILABLE` | 列表格式无效、返回目录与配置目录不匹配，或匹配项没有可用 ID |
+| `INSTITUTION_SKILL_ID_INVALID` | 匹配到唯一 Skill 但标识为空或不是字符串（AG06 新增分类） |
+| `INSTITUTION_SKILL_DIRECTORY_MISMATCH` | 实际绑定目录经 `realpathSync.native` 规范化后与 OpenCode 目录不一致（AG06 新增分类） |
 
 管理员任务诊断新增 `SKILL_LOOKUP_RESULT`、`SKILL_LOOKUP_RETRY`、`SKILL_LOOKUP_RECOVERED`、`SKILL_LOOKUP_UNAVAILABLE`。匹配结果仅记录配置 Skill 名称、工作目录 SHA-256 指纹前 16 位、尝试序号、列表总数和同名数量；不保存真实目录、Skill 内容或完整列表。对比成功与失败任务的指纹和数量，可区分运行目录变化、列表暂时缺失和同名冲突。
 
-重查发生在创建 Session、投递 Prompt 之前，不使用跨任务缓存 ID，也不自动重跑已失败的任务。持续 HTTP/网络错误保留原失败分类；停止服务会取消尚未开始的重查。此调整只覆盖机构 B API；普通对话与页面入口的执行逻辑沿用原实现。现场偶发问题的具体触发原因仍需结合新版任务诊断确认。
+重查发生在创建 Session、投递 Prompt 之前，执行配置解析缓存仅以本地绑定/权限/模型环境为键，命中时不再请求 OpenCode；显式刷新（HTTP 创建入口、调度前与配置恢复探测）强制重读远端，也不自动重跑已失败的任务。持续 HTTP/网络错误保留原失败分类；停止服务会取消尚未开始的重查。统一 Skill 发现（AG06）由页面预检、配置展示和 B 任务执行共用；场景绑定目录读取阶段统一执行 `realpathSync.native` 与目录合法性校验。现场偶发问题的具体触发原因仍需结合新版任务诊断确认。
 
 ## 13. 访问边界与独立受限端口（OM02）
 

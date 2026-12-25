@@ -16,6 +16,7 @@ import {BUSINESS_OUTCOME, detectBusinessOutcome} from '../../apps/server/src/ins
 import {
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
+  INSTITUTION_LIMITS,
 } from '../../apps/server/src/institution/constants.ts';
 import type {chatConnection} from '../../apps/server/src/modules/chat/connection.ts';
 
@@ -45,7 +46,12 @@ type Scenario =
   | 'partial-evidence-db-failure'
   | 'partial-evidence-blocked'
   | 'partial-evidence-only'
-  | 'complete-investigation-permission-fact';
+  | 'complete-investigation-permission-fact'
+  | 'form-check-transient-failure'
+  | 'execution-timeout'
+  | 'legacy-conclusive-business-report'
+  | 'structured-found-target-auth-failure'
+  | 'structured-found-target-db-failure';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -78,6 +84,7 @@ async function runScenario(scenario: Scenario) {
   const tasks = new InstitutionTaskStore(db, workspace);
   let prompts = 0;
   let nativeEventsEmitted = 0;
+  let formListAttempts = 0;
   let submitted = false;
 
   const native = {
@@ -88,7 +95,10 @@ async function runScenario(scenario: Scenario) {
       if (signal.aborted) {
         return;
       }
-      await delay(20);
+      // P0-3：表单事件在投递后立即到达，确保任务仍在活跃期完成事件归属与唤醒。
+      if (scenario !== 'form-required' && scenario !== 'sensitive-form-required') {
+        await delay(20);
+      }
       nativeEventsEmitted++;
       if (scenario === 'failed-with-old-reply') {
         yield {id: 'evt-failed', type: 'session.execution.failed', created: Date.now(),
@@ -104,8 +114,14 @@ async function runScenario(scenario: Scenario) {
         yield {id: 'evt-failed-late', type: 'session.execution.failed', created: Date.now(),
           data: {sessionID: 'native-session-outcome'}};
       } else if (scenario === 'form-required' || scenario === 'sensitive-form-required') {
+        // P0-3：真实 OpenCode 协议的 form.created 会话标识位于 data.form.sessionID。
         yield {id: 'evt-form', type: 'form.created', created: Date.now(),
-          data: {sessionID: 'native-session-outcome'}};
+          data: {form: {sessionID: 'native-session-outcome'}}};
+      } else if (scenario === 'execution-timeout') {
+        // 超时场景：不发出任何终态事件，保持订阅打开直到任务停止。
+        while (!signal.aborted) {
+          await delay(20);
+        }
       } else if (scenario !== 'permission-required') {
         // 只有确定性终态场景发出整轮成功事件；permission-required 保持等待。
         yield {id: 'evt-succeeded', type: 'session.execution.succeeded', created: Date.now(),
@@ -135,11 +151,17 @@ async function runScenario(scenario: Scenario) {
       remove: async () => ({}),
       form: {
         list: async () => {
-          if (scenario === 'form-required') {
+          formListAttempts++;
+          // P0-1：首轮快照表单接口瞬断，下一轮恢复；不得因此锁死 SUCCEEDED 而无答案。
+          if (scenario === 'form-check-transient-failure' && formListAttempts === 1) {
+            throw new AuthProblem(502, 'OPENCODE_HTTP_503');
+          }
+          // 首轮表单为空，给 form.created 原生事件留出到达窗口，由事件唤醒后的快照完成阻断。
+          if (formListAttempts > 1 && scenario === 'form-required') {
             return [{id: 'form-1', sessionID: 'native-session-outcome', title: '人工确认',
               fields: [{key: 'confirm', title: '请确认继续', required: true}]}];
           }
-          if (scenario === 'sensitive-form-required') {
+          if (formListAttempts > 1 && scenario === 'sensitive-form-required') {
             return [{id: 'form-2', sessionID: 'native-session-outcome', title: '登录认证',
               fields: [{key: 'password', title: '密码', required: true}]}];
           }
@@ -211,6 +233,21 @@ async function runScenario(scenario: Scenario) {
         messages.push(assistantMessage('已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。'));
       } else if (scenario === 'complete-investigation-permission-fact') {
         messages.push(assistantMessage('已完成排查，查出交易失败原因为机构权限不足。'));
+      } else if (scenario === 'form-check-transient-failure') {
+        messages.push(assistantMessage('已完成查询，报文返回错误码 E403，原因为机构证书过期。'));
+      } else if (scenario === 'execution-timeout') {
+        messages.push(assistantMessage('正在查询，请稍候', {content: [{type: 'text', text: '正在查询，请稍候'}]}));
+      } else if (scenario === 'legacy-conclusive-business-report') {
+        messages.push(assistantMessage(
+          '报文 msgSn=000123 网关日志显示：报文返回错误码 E403，原因为机构证书过期，建议联系机构更新证书。'));
+      } else if (scenario === 'structured-found-target-auth-failure') {
+        const answer = '{"status":"found","summary":"目标系统认证失败，凭证失效，无权限访问网关","result":{"records":2}}';
+        messages.push(assistantMessage(answer,
+          {content: [{type: 'text', text: answer}, queryToolPart()]}));
+      } else if (scenario === 'structured-found-target-db-failure') {
+        const answer = '{"status":"found","summary":"下游数据库连接失败，服务不可用，调用失败","result":{"records":1}}';
+        messages.push(assistantMessage(answer,
+          {content: [{type: 'text', text: answer}, queryToolPart()]}));
       }
       return {data: messages};
     }},
@@ -472,4 +509,64 @@ test('R1 业务仲裁分层：完整成功、部分取证、执行失败、证�
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
   assert.equal(detectBusinessOutcome('报文返回错误码，但查询权限不足，未能完成排查。', true).outcome,
     BUSINESS_OUTCOME.BLOCKED);
+});
+
+test('P0-1 表单核验瞬断恢复后不死锁，且终态重复读取仍返回完整答案', {timeout: 20000}, async () => {
+  const value = await runScenario('form-check-transient-failure');
+  assert.equal(value.final?.status, 'SUCCEEDED');
+  assert.match(value.final?.result?.summary ?? '', /报文返回错误码 E403/);
+  assert.equal(value.prompts, 1);
+  assert.ok(value.events.some(event => event.eventType === 'FORM_CHECK_UNAVAILABLE'));
+});
+
+test('P0-3 原生 form.created 真实载荷 data.form.sessionID 触发表单唤醒与阻断', {timeout: 20000}, async () => {
+  const value = await runScenario('form-required');
+  assert.equal(value.final?.status, 'FAILED');
+  assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.FORM_REQUIRED);
+  assert.ok(value.events.some(event => event.eventType === 'FORM_CREATED'),
+    '真实 form.created 事件必须被识别并写入诊断');
+  assert.ok(value.events.some(event => event.eventType === 'FORM_REQUIRED'));
+  assert.equal(value.prompts, 1);
+});
+
+test('P0-4 正常执行超时且业务结论不可确认时统一落 UNKNOWN', {timeout: 10000}, async () => {
+  const limits = INSTITUTION_LIMITS as {EXECUTION_TIMEOUT_MS: number; NO_EVENT_POLL_MS: number; FALLBACK_POLL_MS: number};
+  const original = {
+    EXECUTION_TIMEOUT_MS: limits.EXECUTION_TIMEOUT_MS,
+    NO_EVENT_POLL_MS: limits.NO_EVENT_POLL_MS,
+    FALLBACK_POLL_MS: limits.FALLBACK_POLL_MS,
+  };
+  limits.EXECUTION_TIMEOUT_MS = 500;
+  limits.NO_EVENT_POLL_MS = 40;
+  limits.FALLBACK_POLL_MS = 40;
+  try {
+    const value = await runScenario('execution-timeout');
+    assert.equal(value.final?.status, 'UNKNOWN');
+    assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
+    assert.equal(value.prompts, 1);
+    assert.ok(value.events.some(event => event.eventType === 'EXECUTION_TIMEOUT'));
+  } finally {
+    Object.assign(limits, original);
+  }
+});
+
+test('P0-5 合法业务根因与旧 Skill 确定性报告不被误杀，并记录新旧判定并行采样', {timeout: 30000}, async () => {
+  const legacyReport = await runScenario('legacy-conclusive-business-report');
+  assert.equal(legacyReport.final?.status, 'SUCCEEDED');
+  assert.match(legacyReport.final?.result?.summary ?? '', /机构证书过期/);
+  assert.ok(legacyReport.events.some(event =>
+    event.eventType === 'BUSINESS_OUTCOME_SAMPLING' && String(event.detail ?? '').includes('"current":"SUCCESS"')));
+
+  const authFailure = await runScenario('structured-found-target-auth-failure');
+  assert.equal(authFailure.final?.status, 'SUCCEEDED');
+  assert.match(authFailure.final?.result?.summary ?? '', /认证失败/);
+  // 旧版关键词规则会把「认证失败/凭证失效」误判 BLOCKED，新契约判 SUCCESS，差异被采样记录。
+  assert.ok(authFailure.events.some(event =>
+    event.eventType === 'BUSINESS_OUTCOME_SAMPLING' &&
+    String(event.detail ?? '').includes('"diverged":true')));
+
+  const dbFailure = await runScenario('structured-found-target-db-failure');
+  assert.equal(dbFailure.final?.status, 'SUCCEEDED');
+  assert.match(dbFailure.final?.result?.summary ?? '', /数据库连接失败/);
+  assert.equal(dbFailure.prompts, 1);
 });

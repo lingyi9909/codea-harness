@@ -61,7 +61,7 @@ export type InstitutionUserGroup={
 export type InstitutionUserGroupPage={total:number;offset:number;limit:number;items:InstitutionUserGroup[]};
 /** 接口使用观测数据：不是平台认证、授权白名单或可信身份信息。 */
 export type InstitutionAccessOverview={
-  authMode:'NONE';platformIdentityVerified:false;platformAllowlistEnabled:false;
+  authMode:'NONE'|'SERVICE_TOKEN';platformIdentityVerified:boolean;platformAllowlistEnabled:boolean;
   currentPlatformLabel:string;retentionDays:number;
   users:Array<{clientId:string;externalUserId:string|null;userHash:string;
     taskCount:number;successCount:number;firstSeen:string;lastSeen:string}>;

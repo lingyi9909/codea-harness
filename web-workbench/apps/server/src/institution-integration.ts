@@ -80,11 +80,12 @@ import type {
 } from './institution/startup.ts';
 import {institutionAccessConfig} from './institution/access-config.ts';
 import type {InstitutionAccessConfig} from './institution/access-config.ts';
-import {ADMIN_ROOT, institutionPrompt, taskIdPattern, validId} from './institution/request-contract.ts';
+import {institutionPrompt, validId} from './institution/request-contract.ts';
 import {
   createRestrictedInstitutionApp,
   registerInstitutionPublicRoutes,
 } from './institution/public-routes.ts';
+import {registerInstitutionAdminRoutes} from './institution/admin-routes.ts';
 
 // 兼容旧代码的 import 路径，避免本轮阅读性重构影响现有测试或调用方。
 export {InstitutionTaskStore,INSTITUTION_CONCURRENCY_OPTIONS} from './institution-task-store.ts';
@@ -93,11 +94,8 @@ export {institutionDayRange,institutionPrompt} from './institution/request-contr
 export type {InstitutionConcurrency} from './institution-task-store.ts';
 export type {InstitutionIntegrationConfig} from './institution/constants.ts';
 
-const TIMEOUT_MS = INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
-const MAX_CONSECUTIVE_POLL_ERRORS = INSTITUTION_LIMITS.MAX_CONSECUTIVE_POLL_ERRORS;
 const FALLBACK_POLL_MS = INSTITUTION_LIMITS.FALLBACK_POLL_MS;
 const NO_EVENT_POLL_MS = INSTITUTION_LIMITS.NO_EVENT_POLL_MS;
-const SKILL_LOOKUP_RETRY_MS = INSTITUTION_LIMITS.SKILL_LOOKUP_RETRY_MS;
 const DIGEST = institutionDigest;
 
 /** 兼容原有导出路径；实现已统一迁移至 institution/constants.ts。 */
@@ -113,10 +111,8 @@ export type InstitutionIntegrationDeps = {
   nativeConnection: ReturnType<typeof chatConnection>;
 };
 
-const ADMIN_STATUSES: readonly TaskStatus[] = ['QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'UNKNOWN'];
-
 /** 将数据库实体转为 B API 的安全 DTO：刻意过滤 nativeSessionId、msgSn 和内部日志。 */
-const status = (row: TaskRow) => ({
+export const institutionTaskStatus = (row: TaskRow) => ({
   taskId: row.id,
   status: row.status,
   requestId: row.request_id,
@@ -125,6 +121,7 @@ const status = (row: TaskRow) => ({
   result: row.status === 'SUCCEEDED' && row.result_text ? {summary: row.result_text} : null,
   errorCode: row.status === 'FAILED' || row.status === 'UNKNOWN' ? row.error_code : null,
 });
+const status = institutionTaskStatus;
 
 /**
  * 任务执行服务（类比 Java 的 @Service + 有界线程池 ExecutorService）。
@@ -165,8 +162,11 @@ export class InstitutionIntegration {
   private startupDegraded = false;
   /** R11：运行期配置读取瞬断的有界退避恢复调度；不阻塞队列，也不绕过指纹校验。 */
   private configRecoveryTimer?: ReturnType<typeof setTimeout>;
+  private configProbing = false;
   private configRetryAttempt = 0;
   private configUnavailableCode: string | null = null;
+  /** P0-7：仅跳过由 HTTP 创建入口刚刷新配置后触发的那一次调度刷新，避免双次远端读取。 */
+  private skipNextPumpRefresh = false;
   /** R5：恢复阶段（扫描完成 / Session 对账中 / 全部完成），不得提前报告恢复完成。 */
   private recoveryPhase: RecoveryPhase = RECOVERY_PHASE.PENDING;
   private onRecoveryHealthChange?: () => void;
@@ -176,9 +176,17 @@ export class InstitutionIntegration {
   /** 由 task-runner.ts 通过 TaskRunnerHost 读取，避免重复传递依赖。 */
   readonly deps: InstitutionIntegrationDeps;
   readonly tasks: InstitutionTaskStore;
-  constructor(cfg:InstitutionIntegrationConfig,deps:InstitutionIntegrationDeps,tasks:InstitutionTaskStore){
-    this.cfg=cfg;this.deps=deps;this.tasks=tasks;
-    if(!deps.execution.singleService())throw new Error('INSTITUTION_API_REQUIRES_SINGLE_SERVICE_RUNTIME');
+  constructor(
+    cfg: InstitutionIntegrationConfig,
+    deps: InstitutionIntegrationDeps,
+    tasks: InstitutionTaskStore,
+  ) {
+    this.cfg = cfg;
+    this.deps = deps;
+    this.tasks = tasks;
+    if (!deps.execution.singleService()) {
+      throw new Error('INSTITUTION_API_REQUIRES_SINGLE_SERVICE_RUNTIME');
+    }
     this.configResolver = new ExecutionConfigResolver({
       clientId: cfg.clientId,
       workspace: deps.workspace,
@@ -187,6 +195,15 @@ export class InstitutionIntegration {
       execution: deps.execution,
       note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
     });
+  }
+
+  /** P0-7：服务级诊断写入独立设置表，不再伪造 task_id='startup' 触发外键失败被静默吞掉。 */
+  private noteStartup(eventType: string, level: 'INFO' | 'WARN' | 'ERROR', detail?: string): void {
+    try {
+      this.tasks.setStartupHealth(eventType, level, detail ?? '');
+    } catch {
+      // 启动诊断写入失败不得阻断服务运行。
+    }
   }
 
   /** 实时解析当前有效执行配置（Skill/模型/Provider/目录/权限），并更新服务级当前配置。 */
@@ -206,6 +223,7 @@ export class InstitutionIntegration {
         this.note(taskId, DIAGNOSTIC_EVENT.CONFIG_RECOVERY_RECOVERED, 'INFO',
           'EXECUTION_CONFIG_RECOVERED', 'config-recovery-recovered');
       }
+      this.noteStartup(DIAGNOSTIC_EVENT.CONFIG_RECOVERY_RECOVERED, 'INFO', 'EXECUTION_CONFIG_RECOVERED');
       this.onRecoveryHealthChange?.();
     }
     return config;
@@ -254,11 +272,13 @@ export class InstitutionIntegration {
     for (const taskId of this.tasks.queuedTaskIds(50)) {
       this.note(taskId, eventType, persistent ? 'ERROR' : 'WARN', detail, dedupeKey);
     }
+    this.noteStartup(eventType, persistent ? 'ERROR' : 'WARN', detail);
     this.onRecoveryHealthChange?.();
-    if (this.configRecoveryTimer) {
+    if (this.configRecoveryTimer || this.configProbing) {
       return;
     }
     this.configRecoveryTimer = setTimeout(() => {
+      // P0-7：探测期间保持 configProbing=true，禁止并发 pump() 绕过指纹领取任务。
       this.configRecoveryTimer = undefined;
       void this.probeConfigRecovery();
     }, delayMs);
@@ -267,13 +287,16 @@ export class InstitutionIntegration {
 
   /** R11：退避到期后主动重读配置；成功即恢复调度，失败继续有界退避。 */
   private async probeConfigRecovery(): Promise<void> {
-    if (this.closed || this.startupDegraded) {
+    if (this.closed || this.startupDegraded || this.configProbing) {
       return;
     }
+    this.configProbing = true;
     try {
       await this.refreshExecutionConfig();
+      this.configProbing = false;
       void this.pump();
     } catch (error) {
+      this.configProbing = false;
       this.scheduleConfigRecovery(error);
     }
   }
@@ -300,7 +323,7 @@ export class InstitutionIntegration {
       this.currentConfig = await this.refreshExecutionConfig();
     } catch (error) {
       this.startupDegraded = true;
-      this.note('startup', DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'ERROR',
+      this.noteStartup(DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'ERROR',
         error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
       throw error;
     }
@@ -368,65 +391,129 @@ export class InstitutionIntegration {
     // User IDs are asserted by the caller, NOT verified by C. Only use the API
     // behind network-level access control and a B backend enforcing identity.
     const subject=req.headers['x-workbench-user-id'];
-    if(typeof subject!=='string'||!validId(subject))throw new AuthProblem(400,'INTEGRATION_USER_REQUIRED');
+    if (typeof subject !== 'string' || !validId(subject)) {
+      throw new AuthProblem(400, 'INTEGRATION_USER_REQUIRED');
+    }
     return DIGEST(JSON.stringify([this.cfg.clientId,subject]));
   }
   /**
    * API 创建任务：Repository.create() 先落库，再通知 pump() 消费。
    * 幂等重放不会重复创建 Session；调用方拿到 taskId 后即可异步轮询。
+   * P0-7：允许直接传入本次已解析的 fingerprint，避免并发 pump 清空 currentConfig 后入库空指纹。
    */
-  create(userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string){
-    if(this.closed||this.startupDegraded)throw new AuthProblem(503,'INSTITUTION_MODULE_UNAVAILABLE');
+  create(
+    userHash: string,
+    requestId: string,
+    day: string,
+    msgSn: string,
+    gatewayServiceName: string,
+    externalUserId: string,
+    fingerprint?: string | null,
+  ) {
+    if (this.closed || this.startupDegraded) {
+      throw new AuthProblem(503, 'INSTITUTION_MODULE_UNAVAILABLE');
+    }
     // R4：入队即持久化当前有效配置指纹，保证从未领取即重启的 QUEUED 任务可安全恢复。
-    const created=this.tasks.create(this.cfg.clientId,userHash,requestId,day,msgSn,
-      gatewayServiceName,externalUserId,this.currentConfig?.fingerprint ?? null);
-    if(created.created)void this.pump();
-    return {data:status(created.row),created:created.created};
+    const effectiveFingerprint = fingerprint !== undefined
+      ? fingerprint
+      : this.currentConfig?.fingerprint ?? null;
+    const created = this.tasks.create(this.cfg.clientId, userHash, requestId, day, msgSn,
+      gatewayServiceName, externalUserId, effectiveFingerprint);
+    if (created.created) {
+      void this.pump();
+    }
+    return {data: status(created.row), created: created.created};
   }
+
   /**
-   * HTTP 入口（R12）：身份与参数校验通过后先做数据库幂等预检，再刷新有效配置。
+   * HTTP 入口（R12 / P0-7）：身份与参数校验通过后先做数据库幂等预检，再刷新有效配置。
    * 历史请求重试不依赖 OpenCode 可用性：相同 requestId 同参数返回原任务，异参返回 409；
    * 只有新任务才需要有效执行配置与指纹，create() 内的事务并发幂等校验保持不变。
+   * 直接使用本次刷新返回的 fingerprint，且不以 await pump() 阻塞 HTTP 202 响应。
    */
   async createWithConfig(
-    userHash:string,requestId:string,day:string,msgSn:string,gatewayServiceName:string,externalUserId:string,
-  ){
-    if(this.closed||this.startupDegraded)throw new AuthProblem(503,'INSTITUTION_MODULE_UNAVAILABLE');
-    const existing=this.tasks.existingByRequest(
-      this.cfg.clientId,userHash,requestId,day,msgSn,gatewayServiceName);
-    if(existing)return {data:status(existing),created:false};
-    try{
-      await this.refreshExecutionConfig();
-    }catch(error){
-      this.note('startup', DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN',
+    userHash: string,
+    requestId: string,
+    day: string,
+    msgSn: string,
+    gatewayServiceName: string,
+    externalUserId: string,
+  ) {
+    if (this.closed || this.startupDegraded) {
+      throw new AuthProblem(503, 'INSTITUTION_MODULE_UNAVAILABLE');
+    }
+    const existing = this.tasks.existingByRequest(
+      this.cfg.clientId, userHash, requestId, day, msgSn, gatewayServiceName);
+    if (existing) {
+      return {data: status(existing), created: false};
+    }
+    let config: ResolvedExecutionConfig;
+    try {
+      config = await this.refreshExecutionConfig();
+    } catch (error) {
+      this.noteStartup(DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN',
         error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
       throw new AuthProblem(503, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
     }
-    const result=this.create(userHash,requestId,day,msgSn,gatewayServiceName,externalUserId);
-    await this.pump();
-    return result;
+    // P0-7：本次已强制重读远端，仅让紧随其后的首次 pump 复用该结果；不以 await pump 阻塞响应。
+    this.skipNextPumpRefresh = true;
+    try {
+      return this.create(userHash, requestId, day, msgSn, gatewayServiceName, externalUserId,
+        config.fingerprint);
+    } finally {
+      // create() 内的 pump() 会同步消费标记；若因并发守卫未消费则在此复位，避免影响后续调度。
+      this.skipNextPumpRefresh = false;
+    }
   }
+
   /** B 平台按 taskId 查询本人任务（仅返回状态与最终结论）。 */
-  get(userHash:string,id:string){
-    const row=this.tasks.get(this.cfg.clientId,userHash,id);
-    if(!row)throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
+  get(userHash: string, id: string) {
+    const row = this.tasks.get(this.cfg.clientId, userHash, id);
+    if (!row) {
+      throw new AuthProblem(404, 'INVESTIGATION_NOT_FOUND');
+    }
     return status(row);
   }
-  listAdmin(statusFilter:TaskStatus|undefined,query:string|undefined,offset:number,userHash?:string,limit=50){
-    return this.tasks.listAdmin(statusFilter,query,offset,userHash,limit);
+
+  listAdmin(statusFilter: TaskStatus | undefined, query: string | undefined, offset: number,
+    userHash?: string, limit = 50) {
+    return this.tasks.listAdmin(statusFilter, query, offset, userHash, limit);
   }
-  groupsAdmin(query:string|undefined,offset:number,limit=50){return this.tasks.groupsAdmin(query,offset,limit);}
-  concurrencyStatus(){return {maxConcurrency:this.tasks.concurrency(),...this.tasks.queueCounts()};}
+
+  groupsAdmin(query: string | undefined, offset: number, limit = 50) {
+    return this.tasks.groupsAdmin(query, offset, limit);
+  }
+
+  concurrencyStatus() {
+    return {maxConcurrency: this.tasks.concurrency(), ...this.tasks.queueCounts()};
+  }
+
   /** 管理员修改并发档位；升容立即补位，缩容不取消已运行任务。 */
-  setConcurrency(n:InstitutionConcurrency){
+  setConcurrency(n: InstitutionConcurrency) {
     this.tasks.setConcurrency(n);
     // Increase capacity immediately; reductions do not terminate running sessions.
-    this.pump();
+    void this.pump();
     return this.concurrencyStatus();
   }
-  detailAdmin(id:string){return this.tasks.detailAdmin(id);}
-  usageAdmin(){return {...this.tasks.usageAdmin(),currentPlatformLabel:this.cfg.clientId};}
-  eventsAdmin(id:string,offset:number,limit=20){return this.tasks.eventsAdmin(id,offset,limit);}
+
+  detailAdmin(id: string) {
+    return this.tasks.detailAdmin(id);
+  }
+
+  /** P1-3：接入概览反映实际生效的 OM02 认证与来源白名单，而非硬编码 NONE。 */
+  usageAdmin(access?: InstitutionAccessConfig) {
+    return {
+      ...this.tasks.usageAdmin(),
+      authMode: access?.authMode === 'service-token' ? 'SERVICE_TOKEN' : 'NONE',
+      platformIdentityVerified: access?.authMode === 'service-token',
+      platformAllowlistEnabled: Boolean(access?.allowedSources.length),
+      currentPlatformLabel: this.cfg.clientId,
+    };
+  }
+
+  eventsAdmin(id: string, offset: number, limit = 20) {
+    return this.tasks.eventsAdmin(id, offset, limit);
+  }
   /** 任务执行宿主接口：供 task-runner.ts 读取运行时状态，避免在 runner 中复制调度状态。 */
   isClosed(): boolean {
     return this.closed;
@@ -482,7 +569,12 @@ export class InstitutionIntegration {
           }
           this.eventCapability = NATIVE_EVENT_CAPABILITY.ONLINE;
           const data = event.data as unknown as Record<string, unknown>;
-          const sessionId = typeof data.sessionID === 'string' ? data.sessionID : undefined;
+          // P0-3：对齐 OpenCode 原生协议，form.created 的会话标识位于 event.data.form.sessionID；
+          // 兼容旧测试/旧版本在 data.sessionID 直接携带标识的载荷。
+          const nativeForm = data.form as Record<string, unknown> | undefined;
+          const sessionId = event.type === 'form.created' && typeof nativeForm?.sessionID === 'string'
+            ? nativeForm.sessionID
+            : typeof data.sessionID === 'string' ? data.sessionID : undefined;
           if (!sessionId) {
             continue;
           }
@@ -542,30 +634,36 @@ export class InstitutionIntegration {
     }
   }
 
-  async awaitNativeProgress(sessionId:string,usingEvents:boolean){
-    if(!usingEvents){
-      await delay(NO_EVENT_POLL_MS,undefined,{signal:this.stop.signal});return;
+  async awaitNativeProgress(sessionId: string, usingEvents: boolean): Promise<void> {
+    if (!usingEvents) {
+      await delay(NO_EVENT_POLL_MS, undefined, {signal: this.stop.signal});
+      return;
     }
     // R2：CONNECTING / UNAVAILABLE 也注册事件唤醒，使首条事件或整轮终态
     // 到达时立即进入快照核验，而不是等待固定长轮询。
-    const controller=new AbortController();
-    const wake=()=>controller.abort();
-    this.nativeWakeups.set(sessionId,wake);
-    try{
+    const controller = new AbortController();
+    const wake = () => controller.abort();
+    this.nativeWakeups.set(sessionId, wake);
+    try {
       // 原生终态事件可能略早于最终消息落盘；仅在该窗口内提高复核频率。
-      const terminal=this.recentNativeTerminal.get(sessionId);
-      const online=this.eventCapability===NATIVE_EVENT_CAPABILITY.ONLINE;
-      const waitMs=online
-        ? (terminal&&Date.now()-terminal<INSTITUTION_LIMITS.TERMINAL_EVENT_WINDOW_MS
-          ? INSTITUTION_LIMITS.TERMINAL_EVENT_POLL_MS : FALLBACK_POLL_MS)
+      const terminal = this.recentNativeTerminal.get(sessionId);
+      const online = this.eventCapability === NATIVE_EVENT_CAPABILITY.ONLINE;
+      const recentTerminal = Boolean(terminal &&
+        Date.now() - terminal < INSTITUTION_LIMITS.TERMINAL_EVENT_WINDOW_MS);
+      const waitMs = online
+        ? (recentTerminal ? INSTITUTION_LIMITS.TERMINAL_EVENT_POLL_MS : FALLBACK_POLL_MS)
         : NO_EVENT_POLL_MS;
-      await delay(waitMs,undefined,{
-        signal:AbortSignal.any([controller.signal,this.stop.signal]),
+      await delay(waitMs, undefined, {
+        signal: AbortSignal.any([controller.signal, this.stop.signal]),
       });
-    }catch(error){
-      if(!controller.signal.aborted&&!this.stop.signal.aborted)throw error;
-    }finally{
-      if(this.nativeWakeups.get(sessionId)===wake)this.nativeWakeups.delete(sessionId);
+    } catch (error) {
+      if (!controller.signal.aborted && !this.stop.signal.aborted) {
+        throw error;
+      }
+    } finally {
+      if (this.nativeWakeups.get(sessionId) === wake) {
+        this.nativeWakeups.delete(sessionId);
+      }
     }
   }
   /**
@@ -575,53 +673,70 @@ export class InstitutionIntegration {
    * .catch() 给异常兜底，.finally() 回收名额并调度下一个任务。
    * 注意 JS 的 Promise 不等于“新建线程”：模型/DBHub 调用属于异步 I/O。
    */
-  private pumping=false;
-  private async pump(){
-    if(this.closed||this.startupDegraded||this.pumping)return;
-    // R11：退避计时器正在等待探测时不要并发请求 OpenCode，避免高频重试。
-    if(this.configUnavailableCode&&this.configRecoveryTimer)return;
-    this.pumping=true;
-    try{
+  private pumping = false;
+
+  private async pump(): Promise<void> {
+    if (this.closed || this.startupDegraded || this.pumping) {
+      return;
+    }
+    // P0-7：配置退避计时器或远端探测在途时，禁止并发 pump() 绕过指纹领取任务。
+    if (this.configUnavailableCode !== null || this.configRecoveryTimer || this.configProbing) {
+      return;
+    }
+    this.pumping = true;
+    try {
       // R4/R11：生产态（已有当前配置）领取前实时刷新；瞬断时清空当前配置并启动有界退避恢复，
       // 绝不按旧指纹执行，也不静默停掉队列消费。
-      if(this.currentConfig){
-        try{
+      // P0-7：仅当本次 pump 由 HTTP 创建入口刚刷新的配置触发时复用，避免双次远端请求；
+      // 其余调度（任务结束补位、并发调整、恢复释放）仍实时重读配置。
+      const reuseJustRefreshed = this.skipNextPumpRefresh;
+      this.skipNextPumpRefresh = false;
+      if (this.currentConfig && this.configUnavailableCode === null && !reuseJustRefreshed) {
+        try {
           await this.refreshExecutionConfig();
-        }catch(error){
-          this.currentConfig=null;
+        } catch (error) {
+          this.currentConfig = null;
           this.scheduleConfigRecovery(error);
           return;
         }
       }
-      if(this.closed||this.startupDegraded)return;
+      if (this.closed || this.startupDegraded || this.configProbing) {
+        return;
+      }
       // 领取名额包含启动恢复对账与停止未确认的任务，确保原生占用不超额（R3/R5）。
-      const capacity=this.tasks.concurrency();
-      while(!this.closed&&!this.startupDegraded&&
-        this.active.size+this.recoveryReserved.size+this.unconfirmedStops.size<capacity){
-        const task=this.tasks.take(this.currentConfig?.fingerprint);
-        if(!task)break;
+      const capacity = this.tasks.concurrency();
+      while (!this.closed && !this.startupDegraded && this.configUnavailableCode === null &&
+        this.active.size + this.recoveryReserved.size + this.unconfirmedStops.size < capacity) {
+        const task = this.tasks.take(this.currentConfig?.fingerprint);
+        if (!task) {
+          break;
+        }
         // job 的 Promise 会一直跟踪此任务，直到数据库状态落为终态。
-        let job:Promise<void>;
-        job=this.runTask(task).catch(error=>{
-          if(!this.closed)this.tasks.finish(task.id,'UNKNOWN',null,
-            error instanceof AuthProblem?error.code:'INSTITUTION_WORKER_UNEXPECTED');
-        }).finally(()=>{
+        let job: Promise<void>;
+        job = this.runTask(task).catch(error => {
+          if (!this.closed) {
+            this.tasks.finish(task.id, 'UNKNOWN', null,
+              error instanceof AuthProblem ? error.code : 'INSTITUTION_WORKER_UNEXPECTED');
+          }
+        }).finally(() => {
           this.active.delete(job);
-          if(!this.closed)void this.pump();
+          if (!this.closed) {
+            void this.pump();
+          }
         });
         this.active.add(job);
       }
-    }catch(error){
+    } catch (error) {
       // R11：非配置类调度异常也须留痕，禁止异常静默吞掉后长期保留无解释的 QUEUED。
-      if(!this.closed){
-        const detail=error instanceof AuthProblem?error.code:'INSTITUTION_PUMP_UNEXPECTED';
-        for(const taskId of this.tasks.queuedTaskIds(50)){
+      if (!this.closed) {
+        const detail = error instanceof AuthProblem ? error.code : 'INSTITUTION_PUMP_UNEXPECTED';
+        for (const taskId of this.tasks.queuedTaskIds(50)) {
           this.note(taskId, DIAGNOSTIC_EVENT.PUMP_RECOVERY_FAILED, 'ERROR', detail,
-            'pump-recovery:'+detail);
+            'pump-recovery:' + detail);
         }
       }
-    }finally{
-      this.pumping=false;
+    } finally {
+      this.pumping = false;
     }
   }
   /**
@@ -794,6 +909,7 @@ export class InstitutionIntegration {
       clearTimeout(this.configRecoveryTimer);
       this.configRecoveryTimer = undefined;
     }
+    this.configProbing = false;
     this.unconfirmedStops.clear();
     this.tasks.markStoppedDiagnostic();
     this.tasks.close();
@@ -805,168 +921,119 @@ export class InstitutionIntegration {
  *
  * 注意这里有两组完全不同的路由：
  *  - B 平台：POST 创建 / GET 查单笔，不提供应用层密钥或 IP 白名单
- *  - C 本机管理员：只读统计、聚合、配置并发；需本机会话+editors 权限
+ *  - C 本机管理员：只读统计、聚合、配置并发；由 institution/admin-routes.ts 注册
  */
-export async function registerInstitutionIntegration(app:FastifyInstance,
-  deps:InstitutionIntegrationDeps,cfg:InstitutionIntegrationConfig,
-  startup:InstitutionStartupConfig=institutionStartupConfig(),
-  options:{access?:InstitutionAccessConfig;accessEnv?:NodeJS.ProcessEnv}={}){
-  const access=options.access??institutionAccessConfig(options.accessEnv);
-  let manager:InstitutionIntegration|undefined;
-  let store:InstitutionTaskStore|undefined;
-  const checks=checkInstitutionPrerequisites(cfg,deps);
+export async function registerInstitutionIntegration(
+  app: FastifyInstance,
+  deps: InstitutionIntegrationDeps,
+  cfg: InstitutionIntegrationConfig,
+  startup: InstitutionStartupConfig = institutionStartupConfig(),
+  options: {access?: InstitutionAccessConfig; accessEnv?: NodeJS.ProcessEnv} = {},
+): Promise<void> {
+  const access = options.access ?? institutionAccessConfig(options.accessEnv);
+  let manager: InstitutionIntegration | undefined;
+  let store: InstitutionTaskStore | undefined;
+  const checks = checkInstitutionPrerequisites(cfg, deps);
   // 共享端口兼容模式下网页与 B API 尚未隔离，必须在健康检查中明确报告。
-  if(!access.sharedPortIsolated){
-    checks.push({name:'api-port-isolation',status:'DEGRADED',detail:'SHARED_PORT_NOT_ISOLATED'});
-  }else{
-    checks.push({name:'api-port-isolation',status:'READY',detail:access.portMode});
+  if (!access.sharedPortIsolated) {
+    checks.push({name: 'api-port-isolation', status: 'DEGRADED', detail: 'SHARED_PORT_NOT_ISOLATED'});
+  } else {
+    checks.push({name: 'api-port-isolation', status: 'READY', detail: access.portMode});
   }
-  if(access.requireHttps){
-    checks.push({name:'https-transport',status:'READY',detail:'TLS_PROXY_REQUIRED'});
+  if (access.requireHttps) {
+    checks.push({name: 'https-transport', status: 'READY', detail: 'TLS_PROXY_REQUIRED'});
   }
-  let health:InstitutionStartupHealth;
-  if(!startup.enabled){
+  let health: InstitutionStartupHealth;
+  if (!startup.enabled) {
     // 纯页面实例不抢 SQLite 租约，也不执行机构任务恢复。
-    health={enabled:false,ok:true,mode:startup.mode,recoveryCompleted:false,
-      recoveryPhase:RECOVERY_PHASE.PENDING,
-      checks:[{name:'institution-api',status:'DEGRADED',detail:'DISABLED_BY_CONFIG'}],
-      errorCode:null,sharedPortIsolated:access.sharedPortIsolated};
-  }else{
-    try{
+    health = {
+      enabled: false,
+      ok: true,
+      mode: startup.mode,
+      recoveryCompleted: false,
+      recoveryPhase: RECOVERY_PHASE.PENDING,
+      checks: [{name: 'institution-api', status: 'DEGRADED', detail: 'DISABLED_BY_CONFIG'}],
+      errorCode: null,
+      sharedPortIsolated: access.sharedPortIsolated,
+    };
+  } else {
+    try {
       // API06/API07：启动期即取得唯一租约、完成迁移和分阶段恢复，
       // 然后才允许注册并开放新任务调度，不再等待首个 HTTP 请求。
-      store=new InstitutionTaskStore(cfg.databasePath,deps.workspace,{autoReconcile:false});
-      manager=new InstitutionIntegration(cfg,deps,store);
+      store = new InstitutionTaskStore(cfg.databasePath, deps.workspace, {autoReconcile: false});
+      manager = new InstitutionIntegration(cfg, deps, store);
       await manager.recover();
-      const apiEnabled=access.portMode!=='disabled';
-      health={enabled:apiEnabled,ok:checks.every(check=>check.status!=='FAILED'),
-        mode:startup.mode,recoveryCompleted:manager.getRecoveryPhase()===RECOVERY_PHASE.COMPLETE,
-        recoveryPhase:manager.getRecoveryPhase(),checks,errorCode:null,
-        sharedPortIsolated:access.sharedPortIsolated};
-      manager.setRecoveryHealthListener(()=>{
-        health=manager!.startupHealth(health);
-        recordStartupHealth(store,health);
+      const apiEnabled = access.portMode !== 'disabled';
+      health = {
+        enabled: apiEnabled,
+        ok: checks.every(check => check.status !== 'FAILED'),
+        mode: startup.mode,
+        recoveryCompleted: manager.getRecoveryPhase() === RECOVERY_PHASE.COMPLETE,
+        recoveryPhase: manager.getRecoveryPhase(),
+        checks,
+        errorCode: null,
+        sharedPortIsolated: access.sharedPortIsolated,
+      };
+      manager.setRecoveryHealthListener(() => {
+        health = manager!.startupHealth(health);
+        recordStartupHealth(store, health);
       });
-    }catch(error){
+    } catch (error) {
       // isolated（默认）仅隔离机构模块，普通工作台页面继续可用；strict 直接中断启动。
-      health=handleInstitutionStartupFailure(error,startup,checks,access.sharedPortIsolated);
+      health = handleInstitutionStartupFailure(error, startup, checks, access.sharedPortIsolated);
     }
   }
-  health=manager?manager.startupHealth(health):health;
-  recordStartupHealth(store,health);
-  app.addHook('onClose',()=>manager?.close());
-  const requireManager=()=>{
-    if(!manager||health.enabled===false&&access.portMode==='disabled')
-      throw new AuthProblem(503,health.errorCode??'INSTITUTION_MODULE_UNAVAILABLE');
+  health = manager ? manager.startupHealth(health) : health;
+  recordStartupHealth(store, health);
+  app.addHook('onClose', () => manager?.close());
+  const requireManager = (): InstitutionIntegration => {
+    if (!manager || (health.enabled === false && access.portMode === 'disabled')) {
+      throw new AuthProblem(503, health.errorCode ?? 'INSTITUTION_MODULE_UNAVAILABLE');
+    }
     return manager;
   };
-  // 管理接口共用 /config 编辑权限：真实回环地址 + 登录会话 + editors 名单。
-  // PATCH 还要求 CSRF（防止从其他网站伪造管理员的更改请求）。
-  // B 自报的 X-Workbench-User-Id 绝不能用于判定管理员身份。
-  const authorizeAdmin=(req:FastifyRequest,mutating=false)=>{
-    if(!deps.auth.isLocal(req)||!deps.auth.origin(req))
-      throw new AuthProblem(403,'CONFIG_LOCAL_ONLY');
-    const session=mutating?deps.auth.mutation(req):deps.auth.session(req);
-    // Admin rights depend on a valid local Cookie plus the editor ACL, not a
-    // shared user.json which another self-registered visitor can overwrite.
-    if(session.scope==='lan'||!session.profile||!session.ownerId.startsWith('local:'))
-      throw new AuthProblem(401,'PROFILE_LOGIN_REQUIRED');
-    if(!deps.sceneConfig.canEdit(session.profile.name))
-      throw new AuthProblem(403,'SCENE_CONFIG_EDIT_FORBIDDEN');
-  };
-  // 本机管理员可查看启动检查结果、租约异常与共享端口隔离状态，便于现场排障。
-  app.get('/api/v1/institution-startup-health',async(req,reply)=>{
-    authorizeAdmin(req);
-    const liveHealth=manager?manager.startupHealth(health):health;
-    return reply.header('Cache-Control','no-store').send({data:{
-      ...liveHealth,
-      lastStartupHealth:store?.getStartupHealth()??null,
-    },requestId:randomUUID()});
+
+  await registerInstitutionAdminRoutes(app, {
+    deps,
+    access,
+    getManager: () => manager,
+    requireManager,
+    getStore: () => store,
+    getHealth: () => health,
   });
-  // -------- C 本机管理员接口（不可让 B 或普通 LAN 用户直接访问）--------
-  app.get('/api/v1/institution-access',async(req,reply)=>{
-    authorizeAdmin(req);
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().usageAdmin(),requestId:randomUUID()});
-  });
-  app.get('/api/v1/institution-concurrency',async(req,reply)=>{
-    authorizeAdmin(req);
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().concurrencyStatus(),requestId:randomUUID()});
-  });
-  // Fastify 的 <{Body:...}> 相当于声明 Request DTO，schema 是运行时 JSON 校验。
-  app.patch<{Body:{maxConcurrency:number}}>('/api/v1/institution-concurrency',{
-    schema:{body:{type:'object',required:['maxConcurrency'],additionalProperties:false,
-      properties:{maxConcurrency:{type:'integer',enum:[3,5,10,15]}}}},
-  },async(req,reply)=>{
-    authorizeAdmin(req,true);
-    if(!validConcurrency(req.body.maxConcurrency))
-      throw new AuthProblem(400,'INSTITUTION_CONCURRENCY_INVALID');
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().setConcurrency(req.body.maxConcurrency),requestId:randomUUID()});
-  });
-  const parseAdminOffset=(value:string)=>{
-    if(!/^[0-9]{1,7}$/.test(String(value))||Number(value)>1000000)
-      throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
-    return Number(value);
-  };
-  const parseAdminLimit=(value:string)=>{
-    if(!['20','50','100'].includes(value))throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
-    return Number(value);
-  };
-  app.get<{Querystring:{q?:string;offset?:string;limit?:string}}>(ADMIN_ROOT+'/users',async(req,reply)=>{
-    authorizeAdmin(req);
-    const {q='',offset='0',limit='50'}=req.query;
-    if(q&&!validId(q))throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().groupsAdmin(q||undefined,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
-  });
-  app.get<{Querystring:{status?:string;q?:string;offset?:string;limit?:string;userHash?:string}}>(ADMIN_ROOT,async(req,reply)=>{
-    authorizeAdmin(req);
-    const {status:state='ALL',q='',offset='0',limit='50',userHash}=req.query;
-    if(state!=='ALL'&&!ADMIN_STATUSES.includes(state as TaskStatus))
-      throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
-    if(q&&!validId(q)||userHash&&!/^[a-f0-9]{64}$/.test(userHash))
-      throw new AuthProblem(400,'INSTITUTION_TASK_FILTER_INVALID');
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().listAdmin(state==='ALL'?undefined:state as TaskStatus,q||undefined,
-        parseAdminOffset(offset),userHash,parseAdminLimit(limit)),requestId:randomUUID()});
-  });
-  // Logs are admin-only, paginated and never exposed by platform B's GET.
-  app.get<{Params:{id:string};Querystring:{offset?:string;limit?:string}}>(ADMIN_ROOT+'/:id/logs',async(req,reply)=>{
-    authorizeAdmin(req);
-    if(!taskIdPattern.test(req.params.id))throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
-    const {offset='0',limit='20'}=req.query;
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().eventsAdmin(req.params.id,parseAdminOffset(offset),parseAdminLimit(limit)),requestId:randomUUID()});
-  });
-  app.get<{Params:{id:string}}>(ADMIN_ROOT+'/:id',async(req,reply)=>{
-    authorizeAdmin(req);
-    if(!taskIdPattern.test(req.params.id))throw new AuthProblem(404,'INVESTIGATION_NOT_FOUND');
-    return reply.header('Cache-Control','no-store')
-      .send({data:requireManager().detailAdmin(req.params.id),requestId:randomUUID()});
-  });
+
   // -------- B 平台对外接口：兼容模式挂在共享端口，受限模式仅挂在独立端口 --------
-  if(access.portMode==='compatibility'){
+  if (access.portMode === 'compatibility') {
     // 兼容模式同样执行访问准入钩子：默认无额外限制，启用服务令牌或显式 HTTPS 要求时生效。
-    registerInstitutionPublicRoutes(app,requireManager,access);
-  }else if(access.portMode==='restricted'&&access.restrictedPort!==null){
+    registerInstitutionPublicRoutes(app, requireManager, access);
+  } else if (startup.enabled && access.portMode === 'restricted' && access.restrictedPort !== null) {
+    // P1-3：禁用模式（HARNESS_INSTITUTION_API_ENABLED=0）的纯页面实例不得监听受限端口。
     // 与主实例共享 requireManager()：同一任务管理器、幂等域与 SQLite 租约。
-    const restrictedApp=createRestrictedInstitutionApp(requireManager,access);
-    app.addHook('onReady',async()=>{
-      try{
-        await restrictedApp.listen({host:access.bindHost,port:access.restrictedPort!});
-      }catch(error){
+    const restrictedApp = createRestrictedInstitutionApp(requireManager, access);
+    app.addHook('onReady', async () => {
+      try {
+        await restrictedApp.listen({host: access.bindHost, port: access.restrictedPort!});
+      } catch (error) {
         // 端口占用或绑定失败显式报错；隔离模式不自动退回共享端口暴露 B 路由。
-        const code=(error as NodeJS.ErrnoException).code==='EADDRINUSE'
-          ? 'INSTITUTION_API_PORT_CONFLICT':'INSTITUTION_API_PORT_BIND_FAILED';
-        if(startup.mode===STARTUP_MODE.STRICT)throw new Error(code);
-        health={...health,ok:false,errorCode:code,
-          checks:[...health.checks.filter(check=>check.name!=='restricted-port'),
-            {name:'restricted-port',status:'FAILED',detail:code}]};
-        recordStartupHealth(store,health);
+        const code = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
+          ? 'INSTITUTION_API_PORT_CONFLICT' : 'INSTITUTION_API_PORT_BIND_FAILED';
+        if (startup.mode === STARTUP_MODE.STRICT) {
+          throw new Error(code);
+        }
+        health = {
+          ...health,
+          ok: false,
+          errorCode: code,
+          checks: [
+            ...health.checks.filter(check => check.name !== 'restricted-port'),
+            {name: 'restricted-port', status: 'FAILED', detail: code},
+          ],
+        };
+        recordStartupHealth(store, health);
       }
     });
-    app.addHook('onClose',async()=>{await restrictedApp.close();});
+    app.addHook('onClose', async () => {
+      await restrictedApp.close();
+    });
   }
 }

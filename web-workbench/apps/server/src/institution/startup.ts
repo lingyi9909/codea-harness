@@ -108,6 +108,20 @@ export function checkInstitutionPrerequisites(
   return checks;
 }
 
+/**
+ * P1-3：按异常来源选择健康检查项名称，避免把 OpenCode/Skill/模型不可用误标为 sqlite-lease。
+ * 只有 SQLite 租约或数据库路径异常才归入 sqlite-lease，其余归入 execution-config / startup。
+ */
+export function startupFailureCheckName(code: string): string {
+  if (/SQLITE|DATABASE|DB_PATH|LEASE/i.test(code)) {
+    return 'sqlite-lease';
+  }
+  if (/OPENCODE|SKILL|MODEL|RECOVERY|PERMISSION/i.test(code)) {
+    return 'execution-config';
+  }
+  return 'startup';
+}
+
 /** 处理启动异常：按启动模式决定隔离或中断启动，并生成可查询的健康报告。 */
 export function handleInstitutionStartupFailure(
   error: unknown,
@@ -116,7 +130,7 @@ export function handleInstitutionStartupFailure(
   sharedPortIsolated: boolean,
 ): InstitutionStartupHealth {
   const code = error instanceof Error ? error.message : 'INSTITUTION_STARTUP_FAILED';
-  checks.push({name: 'sqlite-lease', status: 'FAILED', detail: code});
+  checks.push({name: startupFailureCheckName(code), status: 'FAILED', detail: code});
   const health: InstitutionStartupHealth = {
     enabled: startup.enabled,
     ok: false,

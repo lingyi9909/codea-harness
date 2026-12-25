@@ -241,6 +241,7 @@ async function waitForOutcome(
   const end = Date.now() + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
   let consecutivePollErrors = 0;
   let evidenceRechecks = 0;
+  let samplingReported = false;
 
   while (!host.isClosed() && Date.now() < end) {
     let snapshot: Snapshot;
@@ -287,8 +288,17 @@ async function waitForOutcome(
       // R2：CONNECTING 与 ONLINE 均由状态机禁止旧版成功推断；
       // 只有 UNSUPPORTED / UNAVAILABLE 才允许快照等价终态兜底。
       eventCapability: capability,
+      // P0-1：表单接口瞬断时不得锁定 SUCCEEDED 终态，否则下次快照恢复后
+      // 状态机幂等返回的无答案结论会导致任务死等到十分钟超时。
+      formCheckUnavailable: snapshot.formCheckUnavailable,
     };
     const assessment = state.observeSnapshot(facts);
+    // P0-5：新旧判定并行采样只写一次诊断；差异以 WARN 标记，便于持续校准业务契约。
+    if (assessment.sampling && !samplingReported) {
+      samplingReported = true;
+      host.note(task.id, DIAGNOSTIC_EVENT.BUSINESS_OUTCOME_SAMPLING,
+        assessment.sampling.diverged ? 'WARN' : 'INFO', JSON.stringify(assessment.sampling));
+    }
 
     if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
       await failTask(host, task, client, sessionID, assessment.errorCode,
@@ -351,7 +361,8 @@ async function waitForOutcome(
       throw new UnconfirmedStopError();
     }
   }
-  definiteFailure.value = true;
+  // P0-4：超时后原生执行结果不可确认，必须落 UNKNOWN（与恢复路径和 V1 契约一致），
+  // 不得标记 definiteFailure 将任务误落 FAILED。
   host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
   throw new AuthProblem(504, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
 }

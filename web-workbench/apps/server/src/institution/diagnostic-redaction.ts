@@ -1,5 +1,5 @@
 /**
- * 诊断日志凭证脱敏（OM03 / R6，入库前统一处理）。
+ * 诊断日志凭证脱敏（OM03 / R6 / P0-2，入库前统一处理）。
  *
  * 业务背景：
  * - 维护人员需要原生错误分类、SQL 结构、表名、错误码与堆栈来排障；
@@ -7,20 +7,26 @@
  *   Authorization、Cookie、Secret 等凭证，绝不能以明文写入 SQLite 或展示给管理员页面。
  *
  * 设计原则（Java 阅读提示，可类比 Logback 的 MaskingConverter + 结构化脱敏）：
- * 1. 对可解析的 JSON 先做递归字段脱敏：命中敏感键时整值（含数组/嵌套对象）替换为 [REDACTED]，
- *    解决多 Cookie 数组、嵌套 headers 等正则难以覆盖的场景；
- * 2. 再对整段文本做正则兜底，覆盖 Error.stack、SQL、URL 查询串与单行头部；
- * 3. 只替换凭证值，保留字段名、SQL 关键字、表名、错误码与堆栈调用路径；
- * 4. 确定性、幂等，且不改变任务成功/失败判定。
+ * 1. 对可解析的 JSON 递归处理每个字段：命中敏感键时整值（含数组/嵌套对象）替换为
+ *    [REDACTED]，字符串叶子单独脱敏后重新序列化；绝不对整行序列化 JSON 再跑文本正则，
+ *    避免 Cookie:/Authorization: 等头部规则跨引号截断 JSON 结构（P0-2）；
+ * 2. 对非结构化文本（堆栈、SQL、头部行）做正则兜底，头部值在逗号后的下一个
+ *    key=value / key: value 之前停止，保留同行错误码与后续凭证assignment；
+ * 3. 敏感键匹配覆盖下划线、连字符与驼峰命名（dbPassword / apiSecret / authToken 等）；
+ * 4. 只替换凭证值，保留字段名、SQL 关键字、表名、错误码与堆栈调用路径；
+ * 5. 确定性、幂等，且不改变任务成功/失败判定。
  */
 const REDACTED = '[REDACTED]';
 
-/** 凭证字段名：覆盖单复数、常见大小写、下划线、连字符与驼峰命名。 */
-const SECRET_KEY =
-  '(?:[A-Za-z0-9_-]*[-_])?(?:password|passwd|pwd|tokens?|access[_-]?tokens?|' +
-  'refresh[_-]?tokens?|id[_-]?tokens?|api[_-]?keys?|secrets?|client[_-]?secrets?|' +
-  'authorizations?|proxy[_-]?authorization|(?:set[-_]?)?cookies?|credentials?|' +
-  'private[_-]?keys?|session[_-]?keys?|signatures?)';
+/**
+ * 凭证关键词：贯穿整段标识符即可命中，兼容驼峰与下划线命名。
+ * 例如 dbPassword、mysqlPassword、apiSecret、authToken、secretKey、sessionToken、
+ * set_cookie、client_secret、X-API-Key、Authorization。
+ */
+const SECRET_WORD =
+  '(?:passwords?|passwd|pwd|secrets?|tokens?|api[_-]?keys?|cookies?|credentials?|' +
+  'private[_-]?keys?|authorizations?|proxy[_-]?authorization|signatures?)';
+const SECRET_KEY = '[A-Za-z0-9_-]*' + SECRET_WORD + '[A-Za-z0-9_-]*';
 
 const KEY_BOUNDARY_LEFT = '(?<![A-Za-z0-9_])';
 const KEY_BOUNDARY_RIGHT = '(?![A-Za-z0-9_-])';
@@ -43,11 +49,18 @@ const UNQUOTED_ASSIGNMENT = new RegExp(
   'gi',
 );
 /**
- * Cookie / Authorization 头部整行：多 Cookie 以分号分隔，单个内层键名可能完全不含敏感词
- * （如 c1=aaa; c2=bbb），因此必须整值替换，不能逐个内层键判断。
+ * Cookie / Authorization 整值：多 Cookie 以分号分隔，单个内层键名可能完全不含敏感词
+ * （如 c1=aaa; c2=bbb），因此必须整值替换。值在换行、JSON 引号/闭合括号或
+ * 「逗号 + 下一组 key=value / key: value」之前停止，既不吞掉同行错误码，
+ * 也不会破坏单行 JSON 结构。
  */
-const HEADER_LINE =
-  /((?<![A-Za-z0-9_])(?:set[-_]?)?cookies?|authorization|proxy-authorization)(\s*[:=]\s*)([^\r\n]+)/gi;
+const HEADER_VALUE =
+  '(?:\\[REDACTED\\]|(?:(?!,\\s*[A-Za-z_][A-Za-z0-9_ -]*\\s*[:=])[^\\r\\n"\'}\\]])+)+';
+const HEADER_LINE = new RegExp(
+  '((?<![A-Za-z0-9_])(?:set[-_]?)?cookies?|authorization|proxy-authorization)(\\s*[:=]\\s*)(' +
+    HEADER_VALUE + ')',
+  'gi',
+);
 /** 独立出现的 Bearer 凭证。 */
 const BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 /** 数据库/服务连接串中的 user:password@host 片段。 */
@@ -101,7 +114,8 @@ export function redactDiagnosticText(text: string): string {
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (parsed && typeof parsed === 'object') {
-        return redactText(JSON.stringify(redactJsonValue(parsed)));
+        // P0-2：仅对叶子字符串脱敏后重新序列化，禁止对整行 JSON 再执行文本正则。
+        return JSON.stringify(redactJsonValue(parsed));
       }
     } catch {
       // 非完整 JSON（如截断堆栈）继续走正则兜底。
