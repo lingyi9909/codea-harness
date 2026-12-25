@@ -35,6 +35,8 @@ import {
   type SnapshotFacts,
 } from './execution-state.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
+import type {ChildSessionMessages} from './child-session-reader.ts';
+import {type QueryEvidencePolicy, serializeQueryEvidenceDiagnostics} from './query-evidence.ts';
 import {interruptAndVerifyStop} from './native-stop.ts';
 import type {UnconfirmedStopEntry} from './unconfirmed-stop-monitor.ts';
 import type {ResolvedExecutionConfig} from './execution-config.ts';
@@ -49,6 +51,8 @@ type Snapshot = {
   permissions: SnapshotFacts['permissions'];
   forms: SnapshotFacts['forms'];
   formCheckUnavailable: boolean;
+  /** R14-2：已按 parentID 链与目录核验的子会话快照，用于补偿主会话未直接执行的查询证据。 */
+  childSessions?: readonly ChildSessionMessages[];
 };
 
 /** 由 InstitutionIntegration 提供的运行时宿主能力，避免本模块持有全局状态。 */
@@ -154,6 +158,7 @@ function beginRound(
   host: TaskRunnerHost,
   sessionID: string,
   baselineMessageIds: ReadonlySet<string>,
+  queryPolicy?: QueryEvidencePolicy,
 ): InstitutionExecutionState {
   const state = new InstitutionExecutionState();
   const baseline: RoundBaseline = {
@@ -162,7 +167,7 @@ function beginRound(
     baselineMessageIds,
     baselineEventIds: new Set(host.recentNativeTerminal.keys()),
   };
-  state.beginRound(baseline);
+  state.beginRound(baseline, queryPolicy ? {queryPolicy} : {});
   host.roundStates.set(sessionID, state);
   return state;
 }
@@ -242,6 +247,18 @@ async function waitForOutcome(
   let consecutivePollErrors = 0;
   let evidenceRechecks = 0;
   let samplingReported = false;
+  let lastQueryEvidenceLogText = '';
+  const logQueryEvidenceDiagnostic = (
+    diagnostics: Parameters<typeof serializeQueryEvidenceDiagnostics>[0],
+  ) => {
+    const text = serializeQueryEvidenceDiagnostics(diagnostics);
+    if (text === lastQueryEvidenceLogText) {
+      return;
+    }
+    lastQueryEvidenceLogText = text;
+    host.note(task.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC,
+      diagnostics.rejectionReason === 'NONE' ? 'INFO' : 'WARN', text);
+  };
 
   while (!host.isClosed() && Date.now() < end) {
     let snapshot: Snapshot;
@@ -291,6 +308,7 @@ async function waitForOutcome(
       // P0-1：表单接口瞬断时不得锁定 SUCCEEDED 终态，否则下次快照恢复后
       // 状态机幂等返回的无答案结论会导致任务死等到十分钟超时。
       formCheckUnavailable: snapshot.formCheckUnavailable,
+      childSessions: snapshot.childSessions ?? [],
     };
     const assessment = state.observeSnapshot(facts);
     // P0-5：新旧判定并行采样只写一次诊断；差异以 WARN 标记，便于持续校准业务契约。
@@ -301,6 +319,7 @@ async function waitForOutcome(
     }
 
     if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
+      logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
       await failTask(host, task, client, sessionID, assessment.errorCode,
         assessment.interruptRequired, definiteFailure);
     }
@@ -312,11 +331,17 @@ async function waitForOutcome(
         Date.now() < end) {
         const recheckDelay = INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS[evidenceRechecks++];
         host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_RECHECK, 'WARN',
-          JSON.stringify({reason: assessment.reason, recheck: evidenceRechecks}));
+          JSON.stringify({
+            reason: assessment.reason,
+            recheck: evidenceRechecks,
+            rejectionReason: assessment.evidence?.queryEvidence?.rejectionReason ?? assessment.reason,
+          }));
         await delay(recheckDelay, undefined, {signal: host.stop.signal});
         continue;
       }
       // 整轮执行已结束但业务证据不足：对外落 UNKNOWN，绝不写 FAILED 或 SUCCEEDED。
+      // R14-3：在短复核全部结束后落最终七字段诊断，避免停留在首次 UNKNOWN 的旧快照。
+      logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
       host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN', assessment.reason);
       throw new AuthProblem(502, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
     }
@@ -338,6 +363,7 @@ async function waitForOutcome(
             confirmed.interruptRequired, definiteFailure);
         }
       }
+      logQueryEvidenceDiagnostic(state.queryDiagnostics());
       if (assessment.legacyFallback) {
         host.note(task.id, DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK, 'INFO',
           assessment.evidence?.queryToolNames.join(','));
@@ -363,6 +389,7 @@ async function waitForOutcome(
   }
   // P0-4：超时后原生执行结果不可确认，必须落 UNKNOWN（与恢复路径和 V1 契约一致），
   // 不得标记 definiteFailure 将任务误落 FAILED。
+  logQueryEvidenceDiagnostic(state.queryDiagnostics());
   host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
   throw new AuthProblem(504, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
 }
@@ -396,7 +423,7 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
       const baselineMessageIds = hadExistingSession
         ? await host.readMessageBaseline(client, sessionId)
         : new Set<string>();
-      const state = beginRound(host, sessionId, baselineMessageIds);
+      const state = beginRound(host, sessionId, baselineMessageIds, prepared.queryPolicy);
       accepted = true;
       try {
         await deliverPrompt(host, task, client, sessionId, prepared.skill);

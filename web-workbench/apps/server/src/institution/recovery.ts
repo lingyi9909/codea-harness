@@ -27,6 +27,8 @@ import {RECOVERY_PHASE, type RecoveryPhase} from './startup.ts';
 import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
 import {interruptAndVerifyStop} from './native-stop.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
+import {readVerifiedChildMessages} from './child-session-reader.ts';
+import {serializeQueryEvidenceDiagnostics} from './query-evidence.ts';
 import type {InstitutionTaskStore,TaskRow} from '../institution-task-store.ts';
 import type {chatConnection} from '../modules/chat/connection.ts';
 
@@ -172,14 +174,17 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
     // 沿用首次 Prompt 投递时持久化的截止时间，重启不重置十分钟（R5）；
     // 排队等待时间不计入执行超时，故以 prompt_sent_at 为基准。
     const end = submittedAt + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
+    let queryEvidenceDiagnosticLogged = false;
     while (!context.stopSignal.aborted && Date.now() < end) {
-      const [active, inbox, messages, permissionsPending, formResult] = await Promise.all([
-        client.session.active(),
-        client.session.inbox.list({sessionID}),
-        client.message.list({sessionID, order: 'desc', limit: 100}),
-        client.permission.list({sessionID}),
-        readOptionalForms(client, sessionID),
-      ]);
+      const [active, inbox, messages, permissionsPending, formResult, childSessions] =
+        await Promise.all([
+          client.session.active(),
+          client.session.inbox.list({sessionID}),
+          client.message.list({sessionID, order: 'desc', limit: 100}),
+          client.permission.list({sessionID}),
+          readOptionalForms(client, sessionID),
+          readVerifiedChildMessages(client, sessionID),
+        ]);
       if (formResult.unavailable) {
         context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
       }
@@ -195,7 +200,16 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         formCheckUnavailable: formResult.unavailable,
         // 恢复对账只读取快照，不订阅原生事件；保留旧版快照等价终态判定能力。
         eventCapability: NATIVE_EVENT_CAPABILITY.UNAVAILABLE,
+        childSessions,
       });
+      // R14-3：恢复路径同样输出结构化查询证据诊断，重启后现场可直接查看识别结果。
+      if (assessment.verdict !== EXECUTION_VERDICT.CONTINUE && !queryEvidenceDiagnosticLogged) {
+        queryEvidenceDiagnosticLogged = true;
+        context.note(row.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC,
+          assessment.evidence?.hasCompletedQueryTool ? 'INFO' : 'WARN',
+          serializeQueryEvidenceDiagnostics(
+            assessment.evidence?.queryEvidence ?? state.queryDiagnostics()));
+      }
       if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
         // R3：正常执行与恢复对账复用同一套停止确认逻辑。
         // 需要中断时（active 且存在权限/表单请求），必须调用 interrupt() 并确认已停止，

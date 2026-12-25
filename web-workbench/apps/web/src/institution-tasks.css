@@ -118,3 +118,21 @@
   line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;
   padding:12px;margin:0;max-height:420px;overflow:auto;
   background:#f5f6f8;border:1px solid #dfe4eb;border-radius:6px}
+
+/* R14-3 查询证据中文诊断面板：与管理页现有中性色板保持一致。 */
+.institution-evidence-card{margin:12px 0;padding:14px;border:1px solid #dfe5ee;border-radius:8px;background:#f8fafc}
+.institution-evidence-card h3{margin:0 0 10px;font-size:14px}
+.institution-evidence-detail{flex-basis:100%;width:100%;min-width:0;margin-top:4px}
+.institution-evidence-detail>summary{cursor:pointer;font-size:12px;color:#35567a;font-weight:600}
+.institution-evidence-fields{display:grid;grid-template-columns:minmax(110px,150px) minmax(0,1fr);gap:7px 12px;margin:10px 0 0;font-size:12px;line-height:1.6}
+.institution-evidence-fields dt{color:#5d6b7d}
+.institution-evidence-fields dd{margin:0;color:#2c394b;min-width:0;overflow-wrap:anywhere}
+.institution-evidence-tags{display:flex;flex-wrap:wrap;gap:4px}
+.institution-evidence-tags code{padding:1px 6px;border-radius:4px;background:#e8eef7;color:#23456b;font-size:11px}
+.institution-evidence-empty{color:#758195}
+.institution-evidence-ignored{list-style:none;padding:0;margin:0;display:grid;gap:5px}
+.institution-evidence-ignored li{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px}
+.institution-evidence-ignored code{color:#3a4c63;background:#eef2f7;padding:1px 5px;border-radius:4px}
+.institution-evidence-ignored small{color:#7b8794;font-size:10px}
+.institution-evidence-code{display:inline-block;margin-left:6px;color:#8a4b2a;font-size:11px}
+.institution-evidence-hint{margin:10px 0 0;font-size:11px;color:#677589;line-height:1.7}

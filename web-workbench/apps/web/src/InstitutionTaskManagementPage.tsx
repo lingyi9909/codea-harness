@@ -17,7 +17,7 @@
  */
 import {useEffect,useState} from 'react';
 import Markdown from 'react-markdown';
-import {api,ApiError,type InstitutionAccessOverview,type InstitutionAdminTaskDetail,type InstitutionTaskPage,type InstitutionTaskLogPage,type InstitutionTaskStatus} from './api/client.ts';
+import {api,ApiError,type InstitutionAccessOverview,type InstitutionAdminTaskDetail,type InstitutionTaskPage,type InstitutionTaskLogPage,type InstitutionTaskStatus,type QueryEvidenceDiagnostics} from './api/client.ts';
 import {ProfileLogin} from './ProfileLogin.tsx';
 import {InstitutionConcurrencyControl,InstitutionUserGroupsView} from './InstitutionTaskOperations.tsx';
 import './institution-tasks.css';
@@ -78,6 +78,9 @@ const diagnosticLabels:Record<string,string>={
   STATUS_READ_RETRY:'状态查询重试',STATUS_READ_RECOVERED:'状态查询恢复',
   NATIVE_EVENT_STREAM_RECONNECT:'原生事件流断开重连',PERMISSION_REQUIRED:'执行权限不足',
   FINAL_RESULT_RECEIVED:'收到最终结论',EXECUTION_TIMEOUT:'原生执行等待超时',
+  RESULT_EVIDENCE_MISSING:'业务查询证据缺失',RESULT_EVIDENCE_RECHECK:'业务查询证据复核',
+  QUERY_EVIDENCE_DIAGNOSTIC:'业务查询证据识别诊断',
+  BUSINESS_OUTCOME_SAMPLING:'业务结果判定并行采样',
   TASK_SUCCEEDED:'任务完成',TASK_FAILED:'任务失败',TASK_UNKNOWN:'执行结果待核验',
   TASK_RESTARTED:'服务重启时任务未完成',TASK_STOPPED:'服务关闭时任务未完成',
 };
@@ -95,6 +98,76 @@ const describeTaskFailure=(code:string)=>taskFailureReason[code]||
   (code.startsWith('OPENCODE_HTTP_')?'OpenCode 接口返回 HTTP '+code.slice('OPENCODE_HTTP_'.length):
   '请检查工作台后端异常日志和 OpenCode Session');
 // 通过 URL query 切换子视图：?view=users / ?view=access / 默认任务列表。
+const evidenceSourceLabels:Record<string,string>={
+  EVENT:'原生事件流（主会话）',SNAPSHOT:'主会话消息快照',SUBAGENT:'Subagent 子会话（已核验归属）',
+};
+const ignoredToolReasonLabels:Record<string,string>={
+  PREPARATION_ONLY:'准备类工具（Skill 加载、文件读取、目录列表等），不属于业务数据查询',
+  NON_QUERY_TOOL:'文件写入或修改类工具，不属于业务查询',
+  DIRECTORY_OR_FILE_READ:'普通目录查看或文件读取命令，不属于业务数据查询',
+  QUERY_SCRIPT_NOT_RECOGNIZED:'Shell 命令未命中已识别的 Python 查询脚本或已配置查询命令',
+  SCRIPT_HELP_ONLY:'仅查看脚本帮助信息，未实际执行查询',
+  QUERY_SCRIPT_EXECUTION_FAILED:'脚本输出报告执行失败（Traceback 或 success:false / status:error 信封），即使进程退出码为 0 也不采纳',
+  TOOL_FAILED:'工具或命令执行失败（工具状态为失败，或进程返回非零退出码）',
+  TOOL_NOT_COMPLETED:'工具已调用但尚未完成执行',
+  TOOL_NOT_EXECUTED:'工具未实际执行（可能被执行权限规则拦截）',
+  MCP_TOOL_NOT_QUERY:'MCP 工具名称未体现查询语义且未在有效查询工具配置中声明',
+  METADATA_LOOKUP_ONLY:'仅检索数据库表结构或元数据，未查询业务数据',
+  ORCHESTRATION_WRAPPER_ONLY:'子 Agent / 编排工具本身不计入证据，需核验其归属子会话内的实际查询工具',
+  TOOL_NAME_UNKNOWN:'工具名称缺失或格式异常，无法识别',
+};
+const rejectionReasonLabels:Record<string,string>={
+  NONE:'已通过业务查询证据校验',
+  QUERY_EVIDENCE_MISSING:'缺少已识别且执行成功的业务查询工具记录',
+};
+function describeIgnoredReason(reason:string):string{
+  return ignoredToolReasonLabels[reason]??'其他原因未采纳（请结合工具名称核对执行记录）';
+}
+function ToolNameTags({names,emptyText}:{names:string[];emptyText:string}){
+  if(!names.length)return <span className="institution-evidence-empty">{emptyText}</span>;
+  return <span className="institution-evidence-tags">{names.map(name=><code key={name}>{name}</code>)}</span>;
+}
+/**
+ * R14-3 查询证据诊断面板：把七个诊断字段与未采纳原因翻译成中文，
+ * 让现场人员直接区分「没有调用工具」「工具失败」「脚本未被识别」与「子会话未归属」。
+ */
+function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiagnostics;compact?:boolean}){
+  const body=<dl className="institution-evidence-fields">
+    <dt>实际观测到的工具</dt>
+    <dd><ToolNameTags names={evidence.observedTools} emptyText="未观测到任何工具调用"/></dd>
+    <dt>成功执行的工具</dt>
+    <dd><ToolNameTags names={evidence.successfulTools} emptyText="无成功执行的工具"/></dd>
+    <dt>识别为业务查询的工具</dt>
+    <dd><ToolNameTags names={evidence.recognizedQueryTools} emptyText="未识别出业务查询工具"/></dd>
+    <dt>未采纳的工具及原因</dt>
+    <dd>{evidence.ignoredTools.length
+      ?<ul className="institution-evidence-ignored">{evidence.ignoredTools.map((item,index)=>
+          <li key={`${item.name}:${item.reason}:${index}`}><code>{item.name}</code><span>{describeIgnoredReason(item.reason)}</span><small>{item.reason}</small></li>)}
+        </ul>
+      :<span className="institution-evidence-empty">无被忽略的工具</span>}</dd>
+    <dt>有效证据来源</dt>
+    <dd>{evidence.evidenceSource.length
+      ?evidence.evidenceSource.map(src=>evidenceSourceLabels[src]??src).join('、')
+      :'无有效查询证据来源'}</dd>
+    <dt>有效查询证据数量</dt>
+    <dd><strong>{evidence.evidenceCount}</strong> 条（按工具调用 ID 去重，事件与快照同源只计一次）</dd>
+    <dt>证据校验未通过原因</dt>
+    <dd>{rejectionReasonLabels[evidence.rejectionReason]??evidence.rejectionReason}
+      {evidence.rejectionReason!=='NONE'&&<code className="institution-evidence-code">{evidence.rejectionReason}</code>}</dd>
+  </dl>;
+  if(compact){
+    return <section className="institution-evidence-card" aria-label="最新查询证据诊断">
+      <h3>业务查询证据识别结果</h3>
+      {body}
+      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（脚本名或路径，逗号分隔），自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
+    </section>;
+  }
+  return <details className="institution-evidence-detail" open>
+    <summary>查看查询证据识别明细（共 {evidence.observedTools.length} 种工具，有效证据 {evidence.evidenceCount} 条）</summary>
+    {body}
+  </details>;
+}
+
 const pageView=new URLSearchParams(window.location.search).get('view');
 const accessView=pageView==='access';
 const usersView=pageView==='users';
@@ -393,6 +466,7 @@ export function InstitutionTaskManagementPage(){
             {detail.errorCode&&<p className="institution-tasks-error" role="alert">
               异常代码：{detail.errorCode}。{describeTaskFailure(detail.errorCode)}
             </p>}
+            {detail.queryEvidence&&<QueryEvidencePanel evidence={detail.queryEvidence} compact/>}
             <div className="institution-tasks-answer"><h3>最终返回结果</h3>
               {detail.result?.summary?<div className="institution-tasks-markdown"><Markdown>{detail.result.summary}</Markdown></div>:
                 <p className="institution-tasks-empty">{active(detail.status)?'任务尚未完成，完成后会自动显示最终结论。':
@@ -406,7 +480,9 @@ export function InstitutionTaskManagementPage(){
                 {logPage?.items.map(item=><li key={item.seq} className={'institution-task-event '+item.level.toLowerCase()}>
                   <time dateTime={item.at}>{formatTime(item.at)}</time>
                   <strong>{diagnosticLabels[item.eventType]??item.eventType}</strong>
-                  {item.detail&&<code>{item.detail}</code>}
+                  {item.eventType==='QUERY_EVIDENCE_DIAGNOSTIC'&&item.queryEvidence
+                    ?<QueryEvidencePanel evidence={item.queryEvidence}/>
+                    :item.detail&&<code>{item.detail}</code>}
                   {item.failure&&<details className="institution-task-failure-detail">
                     <summary>查看失败原因与排查建议</summary>
                     <dl>

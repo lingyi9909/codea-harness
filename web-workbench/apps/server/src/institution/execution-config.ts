@@ -26,6 +26,7 @@ import {INSTITUTION_ERROR_CODE} from './constants.ts';
 import {computeRecoveryFingerprint} from './recovery.ts';
 import {effectiveSceneBinding, resolveSceneSkill, type BindingSource} from './skill-discovery.ts';
 import {selectInstitutionModel} from './model-selection.ts';
+import {buildQueryEvidencePolicy, type QueryEvidencePolicy} from './query-evidence.ts';
 
 type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
 
@@ -37,6 +38,8 @@ export type ResolvedExecutionConfig = {
   skill: {id: string};
   model: {id: string; providerID: string};
   permissions: ReturnType<typeof applyToolPolicy>;
+  /** R14-1：当前场景与部署环境配置的查询证据识别策略（不改变投递权限与指纹）。 */
+  queryPolicy: QueryEvidencePolicy;
 };
 
 export type ExecutionConfigDeps = {
@@ -78,6 +81,9 @@ export class ExecutionConfigResolver {
       process.env.HARNESS_INSTITUTION_API_MODEL_ID?.trim() ?? '',
       permissions,
       allowInstitutionShell,
+      process.env.HARNESS_INSTITUTION_QUERY_SCRIPTS?.trim() ?? '',
+      process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS?.trim() ?? '',
+      process.env.HARNESS_INSTITUTION_QUERY_COMMANDS?.trim() ?? '',
     ]);
   }
 
@@ -122,6 +128,7 @@ export class ExecutionConfigResolver {
       skill: {id: resolvedSkill.id},
       model: {id: model.id, providerID: model.providerID},
       permissions,
+      queryPolicy: buildQueryEvidencePolicy(),
     };
     // 解析期间本地配置若已变化，不写入缓存，避免旧解析结果被后续 verify 复用。
     if (this.localCacheKey() === key) {

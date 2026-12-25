@@ -19,11 +19,23 @@ import {
   investigationNarrative,
   parseBusinessContract,
 } from './business-contract.ts';
+import {
+  type QueryEvidenceDiagnostics,
+  type QueryEvidencePolicy,
+  ToolEvidenceAccumulator,
+  classifyToolObservation,
+  defaultQueryEvidencePolicy,
+} from './query-evidence.ts';
 
 export {BUSINESS_OUTCOME, detectBusinessOutcome, hasStructuredBusinessResult,
   isStageOnlyReply, type BusinessOutcome} from './business-contract.ts';
+export {type QueryEvidenceDiagnostics, type QueryEvidencePolicy} from './query-evidence.ts';
 
-/** 只读快照中的消息结构（只声明本模块实际使用的字段，兼容不同 OpenCode 版本）。 */
+/**
+ * 只读快照中的消息结构（只声明本模块实际使用的字段，兼容不同 OpenCode 版本）。
+ * OpenCode 2.4.x 工具 part 的真实字段是 name + id + state.status(completed)，
+ * 同时保留 tool / callID / success 兼容历史测试夹具与旧版本。
+ */
 export type SnapshotMessage = {
   id?: string;
   type: string;
@@ -34,28 +46,22 @@ export type SnapshotMessage = {
   content?: Array<{
     type: string;
     text?: string;
+    name?: string;
     tool?: string;
     callID?: string;
     id?: string;
-    state?: {status?: string; error?: unknown};
+    executed?: boolean;
+    state?: {
+      status?: string;
+      error?: unknown;
+      input?: unknown;
+      content?: unknown;
+      metadata?: Record<string, unknown>;
+      output?: unknown;
+      executed?: boolean;
+    };
   }>;
 };
-
-/**
- * 可用于证明“确实发起并完成业务数据查询”的固定工具名前缀（R1）。
- * 刻意排除 skill/read/glob/grep/list：加载 Skill 说明或读取本地文档只属于准备阶段，
- * 不能作为“已查询业务数据”的证据，否则仅加载 Skill 后输出结论会被误判为成功。
- */
-const QUERY_TOOL_PREFIXES = [
-  'dbhub_',
-  'dbhub',
-  'mcp__dbhub',
-  'mcp__',
-  'shell',
-] as const;
-
-/** 只保留固定标识，拒绝把工具返回的业务文本写入诊断。 */
-const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:/-]{1,80}$/;
 
 export type BusinessEvidence = {
   /** 本轮存在已完成的业务查询工具调用。 */
@@ -66,6 +72,8 @@ export type BusinessEvidence = {
   hasStructuredResult: boolean;
   /** 有查询记录，且结论明确表示无匹配报文（合法的无数据成功场景）。 */
   noMatchConfirmed: boolean;
+  /** R14-3：观测工具、采纳/忽略原因与证据来源诊断（仅固定标识与原因码）。 */
+  queryEvidence?: QueryEvidenceDiagnostics;
 };
 
 /** 明确表示无匹配报文的结论；必须同时有查询证据才允许判定为无数据成功。 */
@@ -77,45 +85,33 @@ export function parseStructuredResult(answer: string): Record<string, unknown> |
   return parseBusinessContract(answer)?.structured ?? null;
 }
 
-export function isQueryTool(toolName: unknown): toolName is string {
-  return typeof toolName === 'string' && SAFE_TOOL_NAME.test(toolName) &&
-    QUERY_TOOL_PREFIXES.some(prefix => toolName === prefix || toolName.startsWith(prefix));
+/**
+ * 仅按工具名称判断其是否属于业务查询名称（不含 Shell 命令上下文）。
+ * Shell 脚本是否属于查询需要结合 input.command 由 classifyToolObservation 判定。
+ */
+export function isQueryTool(toolName: unknown): boolean {
+  return classifyToolObservation({name: toolName, status: 'completed', source: 'EVENT'},
+    defaultQueryEvidencePolicy()).isQuery;
 }
 
 /**
- * 从本轮消息中提取已完成的业务查询证据。
- *
- * @param messages 快照中的消息（desc 或 asc 均可）
- * @param baselineMessageIds 投递 Prompt 之前已存在的消息 ID；旧消息不得作为本轮证据
+ * 从本轮消息中提取已完成的业务查询证据（统一走 query-evidence 识别器）。
+ * 兼容真实 OpenCode 的 part.name / part.id / completed 以及历史夹具的 tool / callID / success。
  */
 export function collectQueryEvidence(
   messages: readonly SnapshotMessage[],
   baselineMessageIds: ReadonlySet<string>,
+  policy: QueryEvidencePolicy = defaultQueryEvidencePolicy(),
 ): BusinessEvidence {
-  const queryToolNames = new Set<string>();
-  for (const message of messages) {
-    if (message.type !== 'assistant' || (message.id && baselineMessageIds.has(message.id))) {
-      continue;
-    }
-    for (const part of message.content ?? []) {
-      if (part.type !== 'tool') {
-        continue;
-      }
-      const stateStatus = part.state?.status;
-      if (stateStatus !== 'success' && stateStatus !== 'completed') {
-        continue;
-      }
-      if (isQueryTool(part.tool)) {
-        queryToolNames.add(part.tool);
-      }
-    }
-  }
-  const names = [...queryToolNames].sort();
+  const accumulator = new ToolEvidenceAccumulator(policy);
+  accumulator.recordSnapshot(messages, baselineMessageIds);
+  const summary = accumulator.summarize();
   return {
-    hasCompletedQueryTool: names.length > 0,
-    queryToolNames: names,
+    hasCompletedQueryTool: summary.hasCompletedQueryTool,
+    queryToolNames: summary.queryToolNames,
     hasStructuredResult: false,
     noMatchConfirmed: false,
+    queryEvidence: summary.diagnostics,
   };
 }
 

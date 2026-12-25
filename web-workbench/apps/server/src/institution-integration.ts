@@ -53,6 +53,8 @@ import type {
   PendingPermission,
 } from './institution/execution-state.ts';
 import type {SnapshotMessage} from './institution/result-evidence.ts';
+import {readVerifiedChildMessages} from './institution/child-session-reader.ts';
+import {textFromEventContent} from './institution/query-evidence.ts';
 import {recoverInstitutionTasks} from './institution/recovery.ts';
 import type {RecoverySummary} from './institution/recovery.ts';
 import {ExecutionConfigResolver, type ResolvedExecutionConfig} from './institution/execution-config.ts';
@@ -135,6 +137,8 @@ const status = institutionTaskStatus;
  * - 只在 SQLite take() 成功后执行；任务结束才释放名额
  * - 只有确认可安全失败时记 FAILED；调用是否已送达不确定时记 UNKNOWN
  */
+type NativeToolCallMetaMap = Map<string, {name?: string; input?: Record<string, unknown>}>;
+
 export class InstitutionIntegration {
   /** 活跃任务的 Promise 集合，相当于 Java 线程池里正在执行的 Future。 */
   private readonly active=new Set<Promise<void>>();
@@ -149,6 +153,8 @@ export class InstitutionIntegration {
   readonly recentNativeTerminal = new Map<string, number>();
   /** 每个原生 Session 对应一个本轮状态机，用于事件归属、去重与终态不可回退。 */
   readonly roundStates = new Map<string, InstitutionExecutionState>();
+  /** R14-2：原生 session.tool.success 不带 name，按 Session+callId 缓存 input.started/called 的工具名与输入。 */
+  private readonly nativeToolIndex = new Map<string, NativeToolCallMetaMap>();
   private closed=false;
   /** 启动恢复期间仍在对账的任务 ID：对账名额先于新任务计入 maxConcurrency。 */
   private readonly recoveryReserved = new Set<string>();
@@ -578,23 +584,89 @@ export class InstitutionIntegration {
           if (!sessionId) {
             continue;
           }
-          const taskId = this.nativeTasks.get(sessionId);
+          let taskId = this.nativeTasks.get(sessionId);
+          let stateOwnerSessionId = sessionId;
+          let isChildToolEvent = false;
+          if (!taskId && event.type.startsWith('session.tool.')) {
+            // 子会话不在 nativeTasks（该表只登记根会话）。仅当某主会话本轮状态机
+            // 已通过 parentID 链与时间窗核验该子会话时，才把其子会话工具事件归属到主任务。
+            for (const [rootSessionID, roundState] of this.roundStates) {
+              if (roundState.acceptsChildSession(sessionId)) {
+                const ownerTaskId = this.nativeTasks.get(rootSessionID);
+                if (ownerTaskId) {
+                  taskId = ownerTaskId;
+                  stateOwnerSessionId = rootSessionID;
+                  isChildToolEvent = true;
+                  break;
+                }
+              }
+            }
+          }
           if (!taskId) {
             continue;
           }
           // 先向本轮状态机记录原生事件，再写诊断和唤醒快照核验；
           // 乱序、重复或旧轮事件由状态机统一过滤，不得回退已确定终态。
-          const toolName = event.type.startsWith('session.tool.') && typeof data.name === 'string' &&
-            /^[A-Za-z0-9_.:/-]{1,80}$/.test(data.name) ? data.name : undefined;
+          // R14-2：OpenCode 2.4.x 的 called/success/failed 只带 data.id 不带 name，
+          // 工具名在 session.tool.input.started.data.name，输入在 called.data.input / input.started。
+          const toolCallId = event.type.startsWith('session.tool.') &&
+            typeof data.id === 'string' && data.id ? data.id : undefined;
+          let callIndex = this.nativeToolIndex.get(sessionId);
+          if (!callIndex) {
+            callIndex = new Map();
+            this.nativeToolIndex.set(sessionId, callIndex);
+          }
+          if ((event.type === 'session.tool.input.started' || event.type === 'session.tool.called') &&
+            toolCallId) {
+            const previous = callIndex.get(toolCallId) ?? {};
+            const name = typeof data.name === 'string' ? data.name : previous.name;
+            const input = data.input && typeof data.input === 'object' && !Array.isArray(data.input)
+              ? data.input as Record<string, unknown> : previous.input;
+            callIndex.set(toolCallId, {
+              ...(name ? {name} : {}),
+              ...(input ? {input} : {}),
+            });
+            if (callIndex.size > 500) {
+              const oldest = callIndex.keys().next().value;
+              if (oldest !== undefined) {
+                callIndex.delete(oldest);
+              }
+            }
+          }
+          const indexed = toolCallId ? callIndex.get(toolCallId) : undefined;
+          const toolName = event.type.startsWith('session.tool.')
+            ? (typeof data.name === 'string' && /^[A-Za-z0-9_.:/-]{1,80}$/.test(data.name)
+              ? data.name : indexed?.name)
+            : undefined;
+          const toolInput = data.input && typeof data.input === 'object'
+            ? data.input : indexed?.input;
+          const resultState = data.resultState && typeof data.resultState === 'object'
+            ? data.resultState as Record<string, unknown> : undefined;
+          const metadata = data.metadata && typeof data.metadata === 'object'
+            ? data.metadata as Record<string, unknown> : undefined;
+          const exitCodeRaw = resultState?.exitCode ?? resultState?.exit ??
+            metadata?.exitCode ?? metadata?.exit;
+          // toolInput / toolOutputText 只传给状态机在内存中判定脚本查询语义与成败，
+          // 下方写入诊断的 detail 依然只包含固定 toolName 或脱敏后的失败摘要。
           const nativeEvent: NativeEventInput = {
             id: event.id,
             type: event.type,
             created: 'created' in event && typeof event.created === 'number' ? event.created : undefined,
             sessionID: sessionId,
-            toolName,
+            ...(toolName ? {toolName} : {}),
+            ...(toolCallId ? {toolCallId} : {}),
+            ...(toolInput !== undefined ? {toolInput} : {}),
+            ...(typeof data.executed === 'boolean' ? {executed: data.executed} : {}),
+            ...(typeof exitCodeRaw === 'number' ? {exitCode: exitCodeRaw} : {}),
+            ...(textFromEventContent(data.content) !== undefined
+              ? {toolOutputText: textFromEventContent(data.content)} : {}),
             error: data.error,
           };
-          this.roundStates.get(sessionId)?.observeNativeEvent(nativeEvent);
+          if (toolCallId && (event.type === 'session.tool.success' ||
+            event.type === 'session.tool.failed')) {
+            callIndex.delete(toolCallId);
+          }
+          this.roundStates.get(stateOwnerSessionId)?.observeNativeEvent(nativeEvent);
 
           const kind = DIAGNOSTIC_NATIVE_EVENTS[event.type];
           if (!kind) {
@@ -606,13 +678,16 @@ export class InstitutionIntegration {
             ? encodeSafeFailure(data.error, toolName, data.id, 'native-event')
             : toolName;
           this.note(taskId, kind.label, kind.level, detail ?? undefined, event.id);
-          if (event.type === 'session.execution.succeeded' ||
-            event.type === 'session.execution.failed' ||
-            event.type === 'session.execution.interrupted') {
+          if (!isChildToolEvent &&
+            (event.type === 'session.execution.succeeded' ||
+              event.type === 'session.execution.failed' ||
+              event.type === 'session.execution.interrupted')) {
             this.recentNativeTerminal.set(sessionId, Date.now());
+            this.nativeToolIndex.delete(sessionId);
           }
           if (kind.wake) {
-            this.nativeWakeups.get(sessionId)?.();
+            // 子会话工具事件唤醒其归属的主会话快照轮询；主会话自身终态事件才写 recentNativeTerminal。
+            this.nativeWakeups.get(stateOwnerSessionId)?.();
           }
         }
       } catch {
@@ -823,7 +898,10 @@ export class InstitutionIntegration {
     }
   }
 
-  /** 一次只读快照：并行读取活跃状态、收件箱、消息、权限与表单。 */
+  /**
+   * 一次只读快照：并行读取活跃状态、收件箱、消息、权限、表单与已归属的子会话消息。
+   * 子会话读取器内部自行容错，旧版 OpenCode 无 session.list 或无子会话时返回空列表。
+   */
   async readStatusSnapshot(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     sessionID: string,
@@ -834,14 +912,17 @@ export class InstitutionIntegration {
     permissions: readonly PendingPermission[];
     forms: readonly PendingForm[];
     formCheckUnavailable: boolean;
+    childSessions: Awaited<ReturnType<typeof readVerifiedChildMessages>>;
   }> {
-    const [active, inbox, messages, permissionsPending, formResult] = await Promise.all([
-      client.session.active(),
-      client.session.inbox.list({sessionID}),
-      client.message.list({sessionID, order: 'desc', limit: 100}),
-      client.permission.list({sessionID}),
-      this.readNativeForms(client, sessionID),
-    ]);
+    const [active, inbox, messages, permissionsPending, formResult, childSessions] =
+      await Promise.all([
+        client.session.active(),
+        client.session.inbox.list({sessionID}),
+        client.message.list({sessionID, order: 'desc', limit: 100}),
+        client.permission.list({sessionID}),
+        this.readNativeForms(client, sessionID),
+        readVerifiedChildMessages(client, sessionID, {expectedDirectory: this.deps.workspace}),
+      ]);
     return {
       active,
       inboxCount: inbox.length,
@@ -849,6 +930,7 @@ export class InstitutionIntegration {
       permissions: permissionsPending,
       forms: formResult.forms,
       formCheckUnavailable: formResult.unavailable,
+      childSessions,
     };
   }
 
@@ -872,7 +954,8 @@ export class InstitutionIntegration {
           continue;
         }
         observedFailures.add(toolCallId);
-        const toolName = typeof data.tool === 'string' ? data.tool : undefined;
+        const toolName = typeof data.name === 'string' ? data.name :
+          typeof data.tool === 'string' ? data.tool : undefined;
         this.note(taskId, DIAGNOSTIC_EVENT.NATIVE_TOOL_FAILED, 'ERROR',
           encodeSafeFailure(state.error, toolName, toolCallId, 'session-snapshot'),
           'snapshot-tool:' + toolCallId);
@@ -898,6 +981,7 @@ export class InstitutionIntegration {
     this.eventCapability = NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
     this.nativeTasks.clear();
     this.roundStates.clear();
+    this.nativeToolIndex.clear();
     this.nativeWakeups.clear();
     this.recentNativeTerminal.clear();
     this.recoveryReserved.clear();

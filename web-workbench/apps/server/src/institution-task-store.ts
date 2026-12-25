@@ -20,6 +20,7 @@ import {dirname,isAbsolute,relative,sep} from 'node:path';
 import {AuthProblem} from './auth.ts';
 import {decodeSafeFailure} from './institution-failure-diagnostics.ts';
 import {redactDiagnosticText} from './institution/diagnostic-redaction.ts';
+import {parseQueryEvidenceDiagnostics} from './institution/query-evidence.ts';
 import {
   DIAGNOSTIC_EVENT,
   INSTITUTION_ERROR_CODE,
@@ -557,7 +558,18 @@ export class InstitutionTaskStore {
       createdAt: new Date(row.created_at).toISOString(),
       updatedAt: new Date(row.updated_at).toISOString(),
       result: row.status === 'SUCCEEDED' && row.result_text ? {summary: row.result_text} : null,
+      // R14-3：附加最近一次查询证据诊断，供管理页在任务详情顶部直接展示识别阶段与原因。
+      queryEvidence: this.latestQueryEvidenceAdmin(id),
     };
+  }
+
+  /** 读取本任务最近一次 QUERY_EVIDENCE_DIAGNOSTIC 结构化内容；没有则返回 null。 */
+  private latestQueryEvidenceAdmin(taskId: string) {
+    const row = this.db.prepare(
+      'SELECT detail FROM institution_api_task_events ' +
+      'WHERE task_id=? AND event_type=? ORDER BY seq DESC LIMIT 1',
+    ).get(taskId, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC) as {detail?: string | null} | undefined;
+    return parseQueryEvidenceDiagnostics(row?.detail);
   }
 
   /** 接口接入情况是使用观测统计，不是授权表；只读。 */
@@ -719,13 +731,16 @@ export class InstitutionTaskStore {
       limit,
       items: rows.map(row => {
         const failure = decodeSafeFailure(row.detail);
+        const eventType = String(row.event_type);
         return {
           seq: Number(row.seq),
           at: new Date(Number(row.at)).toISOString(),
           level: String(row.level),
-          eventType: String(row.event_type),
+          eventType,
           detail: failure ? (failure.toolName ?? null) : row.detail == null ? null : String(row.detail),
           failure,
+          queryEvidence: eventType === DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC
+            ? parseQueryEvidenceDiagnostics(row.detail) : null,
         };
       }),
     };

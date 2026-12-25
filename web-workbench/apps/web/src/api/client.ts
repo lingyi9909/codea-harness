@@ -26,7 +26,20 @@ export type InstitutionAdminTask={
   hasResult?:boolean;createdAt:string;updatedAt:string;
 };
 // 交叉类型 A & B：在列表 DTO 的基础上增加 detail 独有字段，类似 Java DTO 继承/组合。
-export type InstitutionAdminTaskDetail=InstitutionAdminTask&{result:{summary:string}|null};
+/** R14-3：查询证据识别诊断（后端只写入工具标识与原因码，不含脚本参数或报文）。 */
+export type QueryEvidenceDiagnostics={
+  observedTools:string[];
+  successfulTools:string[];
+  recognizedQueryTools:string[];
+  ignoredTools:{name:string;reason:string}[];
+  evidenceSource:string[];
+  evidenceCount:number;
+  rejectionReason:string;
+};
+export type InstitutionAdminTaskDetail=InstitutionAdminTask&{
+  result:{summary:string}|null;
+  queryEvidence?:QueryEvidenceDiagnostics|null;
+};
 export type InstitutionTaskPage={total:number;limit:number;offset:number;items:InstitutionAdminTask[]};
 export type InstitutionFailureDetail={
   version:1;
@@ -39,6 +52,7 @@ export type InstitutionFailureDetail={
 export type InstitutionTaskLog={
   seq:number;at:string;level:'INFO'|'WARN'|'ERROR';eventType:string;detail:string|null;
   failure?:InstitutionFailureDetail|null;
+  queryEvidence?:QueryEvidenceDiagnostics|null;
 };
 export type InstitutionTaskLogPage={
   taskId:string;total:number;limit:number;offset:number;items:InstitutionTaskLog[];

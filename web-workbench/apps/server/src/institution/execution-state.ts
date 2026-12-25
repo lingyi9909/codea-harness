@@ -24,16 +24,21 @@ import {
 } from './constants.ts';
 import {
   BUSINESS_OUTCOME,
-  collectQueryEvidence,
   detectBusinessOutcome,
   finalizeEvidence,
   findRoundFinalAnswer,
   findRoundIdleOutcome,
-  isQueryTool,
   isStageOnlyReply,
   type BusinessEvidence,
   type SnapshotMessage,
 } from './result-evidence.ts';
+import {
+  type QueryEvidenceDiagnostics,
+  type QueryEvidencePolicy,
+  ToolEvidenceAccumulator,
+  defaultQueryEvidencePolicy,
+  observationFromNativeEvent,
+} from './query-evidence.ts';
 import {
   type BusinessContract,
   legacyBusinessOutcome,
@@ -46,6 +51,13 @@ export type NativeEventInput = {
   created?: number;
   sessionID?: string;
   toolName?: string;
+  /** R14-2：原生工具调用 ID（OpenCode data.id），用于把 input.started/called 与 success/failed 对齐。 */
+  toolCallId?: string;
+  toolInput?: unknown;
+  /** 仅在内存中供脚本成败判断使用，绝不写入诊断事件。 */
+  toolOutputText?: string;
+  exitCode?: number | null;
+  executed?: boolean;
   error?: unknown;
 };
 
@@ -81,6 +93,16 @@ export type SnapshotFacts = {
   eventCapability?: NativeEventCapability;
   /** 表单读取接口失败时不得凭快照认定成功（恢复阶段交互状态读取失败的安全兜底）。 */
   formCheckUnavailable?: boolean;
+  /**
+   * R14-2：由宿主按 parentID 链与目录归属预先核验的子会话消息快照。
+   * 状态机还会按本轮 submittedAt 做二次时间过滤，防止跨轮或跨会话复用查询证据。
+   */
+  childSessions?: ReadonlyArray<{
+    sessionID: string;
+    createdAt?: number;
+    directory?: string;
+    messages: readonly SnapshotMessage[];
+  }>;
 };
 
 /** 每轮开始时由 Service 捕获的投递前基线；原 Session ID 不改变。 */
@@ -134,7 +156,11 @@ type TerminalDecision = {
 export class InstitutionExecutionState {
   private baseline: RoundBaseline | undefined;
   private readonly seenNativeEventIds = new Set<string>();
-  private readonly queryToolNames = new Set<string>();
+  private accumulator = new ToolEvidenceAccumulator();
+  /** 原生 session.tool.success 不携带 name，这里按 callId 暂存 input.started/called 的工具名与输入。 */
+  private readonly pendingToolInputs = new Map<string, {name?: string; input?: unknown}>();
+  /** 经宿主归属核验且在本轮时间窗内的子会话 ID，允许其原生工具事件参与判定。 */
+  private readonly childSessionIDs = new Set<string>();
   private terminal: TerminalDecision | undefined;
   private roundFailedCode: string | undefined;
   private roundSucceeded = false;
@@ -145,13 +171,16 @@ export class InstitutionExecutionState {
   private samplingRecorded = false;
 
   /** 在投递 Prompt 之前绑定基线；旧事件与旧消息不会影响本轮。 */
-  beginRound(baseline: RoundBaseline): void {
+  beginRound(baseline: RoundBaseline, options: {queryPolicy?: QueryEvidencePolicy} = {}): void {
     this.baseline = baseline;
     this.seenNativeEventIds.clear();
     for (const eventId of baseline.baselineEventIds) {
       this.seenNativeEventIds.add(eventId);
     }
-    this.queryToolNames.clear();
+    this.accumulator = new ToolEvidenceAccumulator(
+      options.queryPolicy ?? defaultQueryEvidencePolicy());
+    this.pendingToolInputs.clear();
+    this.childSessionIDs.clear();
     this.terminal = undefined;
     this.roundFailedCode = undefined;
     this.roundSucceeded = false;
@@ -170,7 +199,14 @@ export class InstitutionExecutionState {
     if (!this.baseline || this.terminal?.verdict === 'FAILED') {
       return;
     }
-    if (event.sessionID && event.sessionID !== this.baseline.sessionID) {
+    // 除主会话外，仅接受已通过宿主 parentID/时间窗核验的子会话事件；其他 Session 一律拒绝。
+    const isChildSession = Boolean(event.sessionID && event.sessionID !== this.baseline.sessionID);
+    if (isChildSession && !this.childSessionIDs.has(event.sessionID!)) {
+      return;
+    }
+    // 子会话的整轮终态/权限/表单事件只代表子会话自身，不得直接结束主会话或改变主会话终态；
+    // 子会话仅通过工具调用事件和经快照核验的消息为主会话提供业务查询证据。
+    if (isChildSession && !event.type.startsWith('session.tool.')) {
       return;
     }
     if (event.id && this.seenNativeEventIds.has(event.id)) {
@@ -201,10 +237,31 @@ export class InstitutionExecutionState {
           this.roundSucceeded = true;
         }
         break;
-      case 'session.tool.success':
-        if (!this.terminal && isQueryTool(event.toolName)) {
-          this.queryToolNames.add(event.toolName);
+      case 'session.tool.input.started':
+        // 原生 success/called 事件不带 name，工具名只在 input.started 事件中出现。
+        if (event.toolCallId) {
+          const key = this.pendingToolKey(event.sessionID, event.toolCallId);
+          const previous = this.pendingToolInputs.get(key) ?? {};
+          this.pendingToolInputs.set(key, {
+            ...(event.toolName ? {name: event.toolName} : previous.name ? {name: previous.name} : {}),
+            ...(event.toolInput !== undefined
+              ? {input: event.toolInput}
+              : previous.input !== undefined ? {input: previous.input} : {}),
+          });
         }
+        break;
+      case 'session.tool.called':
+        // 工具已调用但尚未确认完成：先登记为未完成，成功后由同一 callId 覆盖。
+        this.recordToolEvent(event, 'running', isChildSession ? 'SUBAGENT' : 'EVENT');
+        break;
+      case 'session.tool.success':
+        if (!this.terminal) {
+          this.recordToolEvent(event, 'completed', isChildSession ? 'SUBAGENT' : 'EVENT');
+        }
+        break;
+      case 'session.tool.failed':
+        // 单个工具失败不升级为整轮失败，但进入诊断的 ignoredTools 便于区分「执行失败」。
+        this.recordToolEvent(event, 'failed', isChildSession ? 'SUBAGENT' : 'EVENT');
         break;
       case 'permission.asked':
         this.permissionRequired = true;
@@ -215,7 +272,7 @@ export class InstitutionExecutionState {
         this.interruptRequired = true;
         break;
       default:
-        // 单个 session.tool.failed / session.step.failed 仅用于诊断，不升级为整轮失败。
+        // session.step.failed 等其他事件仅用于诊断，不升级为整轮失败。
         break;
     }
 
@@ -223,6 +280,55 @@ export class InstitutionExecutionState {
       (this.roundFailedCode || this.permissionRequired || this.formBlockCode)) {
       this.decide(this.failureAssessment());
     }
+  }
+
+  private pendingToolKey(sessionID: string | undefined, callId: string): string {
+    return `${sessionID ?? this.baseline?.sessionID ?? ''}:${callId}`;
+  }
+
+  /** 子会话原生工具事件归属判断（供事件订阅器把已核验子会话事件路由到主会话状态机）。 */
+  acceptsChildSession(sessionID: string): boolean {
+    return this.childSessionIDs.has(sessionID);
+  }
+
+  /** 将原生工具事件按 callId 关联 input.started/called 的上下文后交给统一证据聚合器。 */
+  private recordToolEvent(
+    event: NativeEventInput,
+    status: 'running' | 'completed' | 'failed',
+    source: 'EVENT' | 'SUBAGENT',
+  ): void {
+    const isChild = source === 'SUBAGENT' && Boolean(event.sessionID);
+    const pendingKey = event.toolCallId ? this.pendingToolKey(event.sessionID, event.toolCallId) : '';
+    const pending = pendingKey ? this.pendingToolInputs.get(pendingKey) : undefined;
+    const toolName = event.toolName ?? pending?.name;
+    const toolInput = event.toolInput ?? pending?.input;
+    // input.started 与 called 可能分两次携带 name 与 input，这里把本次携带的字段并回缓存，
+    // 确保随后不带 name/input 的 session.tool.success 仍能还原脚本命令。
+    if (pendingKey && status === 'running') {
+      this.pendingToolInputs.set(pendingKey, {
+        ...(toolName ? {name: toolName} : {}),
+        ...(toolInput !== undefined ? {input: toolInput} : {}),
+      });
+    }
+    // 主会话事件作用域为空，与子会话事件隔离；子会话事件与对应子会话快照使用同一 scope 与 callId 去重。
+    const scope = isChild ? `sub:${event.sessionID}` : '';
+    this.accumulator.recordEvent(observationFromNativeEvent({
+      toolName,
+      toolCallId: event.toolCallId,
+      toolInput,
+      toolOutputText: event.toolOutputText,
+      exitCode: event.exitCode,
+      executed: event.executed,
+      status,
+    }, source), scope);
+    if (status !== 'running' && pendingKey) {
+      this.pendingToolInputs.delete(pendingKey);
+    }
+  }
+
+  /** 供任务执行器读取当前最新查询证据诊断（七个标准字段）。 */
+  queryDiagnostics(): QueryEvidenceDiagnostics {
+    return this.accumulator.summarize().diagnostics;
   }
 
   /** 根据一次只读快照重新评估本轮状态；重复或乱序调用不会回退终态。 */
@@ -235,10 +341,27 @@ export class InstitutionExecutionState {
     }
 
     const baselineIds = this.baseline.baselineMessageIds;
-    const snapshotEvidence = collectQueryEvidence(facts.messages, baselineIds);
-    for (const toolName of snapshotEvidence.queryToolNames) {
-      this.queryToolNames.add(toolName);
+    // 与恢复对账、原生事件保持同一轮次时间边界：即使消息 ID 不在基线集合中，
+    // 明确早于本轮投递时间（扣除时钟容差）的消息也不作为本轮结论或证据。
+    const roundMessages = facts.messages.filter(message =>
+      !message.time?.created ||
+      message.time.created >= this.baseline!.submittedAt - EVENT_TIME_SKEW_MS);
+    // 事件与快照统一走 ToolEvidenceAccumulator：原生事件缺失时由快照补偿，
+    // 原生事件先到时提供 input/name，快照到达后按同一 callId 合并去重。
+    this.accumulator.recordSnapshot(roundMessages, baselineIds);
+    this.accumulator.beginSubagentRefresh();
+    this.childSessionIDs.clear();
+    for (const child of facts.childSessions ?? []) {
+      if (!child?.sessionID || child.sessionID === this.baseline.sessionID ||
+        (typeof child.createdAt === 'number' &&
+          child.createdAt < this.baseline.submittedAt - EVENT_TIME_SKEW_MS)) {
+        continue;
+      }
+      this.childSessionIDs.add(child.sessionID);
+      this.accumulator.recordSubagentSnapshot(
+        child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS);
     }
+    const toolSummary = this.accumulator.summarize();
 
     const formCode = this.detectFormBlock(facts.forms);
     if (formCode) {
@@ -250,7 +373,7 @@ export class InstitutionExecutionState {
       this.interruptRequired = true;
     }
 
-    const idleOutcome = findRoundIdleOutcome(facts.messages, baselineIds);
+    const idleOutcome = findRoundIdleOutcome(roundMessages, baselineIds);
     if (idleOutcome === 'failed') {
       this.roundFailedCode = INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED;
     } else if (idleOutcome === 'interrupted') {
@@ -260,15 +383,16 @@ export class InstitutionExecutionState {
       this.roundSucceeded = true;
     }
 
-    const final = findRoundFinalAnswer(facts.messages, baselineIds);
+    const final = findRoundFinalAnswer(roundMessages, baselineIds);
     // R1 第六轮：同一快照只解析一次结构化契约，证据核验、业务仲裁、部分取证与阶段性回复
     // 统一复用 business-contract 的业务叙述文本；final.answer 原文始终保留用于最终展示。
     const parsedContract = final ? parseBusinessContract(final.answer) : null;
     const evidence = finalizeEvidence({
-      hasCompletedQueryTool: this.queryToolNames.size > 0,
-      queryToolNames: [...this.queryToolNames].sort(),
+      hasCompletedQueryTool: toolSummary.hasCompletedQueryTool,
+      queryToolNames: toolSummary.queryToolNames,
       hasStructuredResult: false,
       noMatchConfirmed: false,
+      queryEvidence: toolSummary.diagnostics,
     }, final?.answer ?? '', parsedContract);
     // R1：业务结果仲裁以「已完成的业务查询工具证据」为前提，
     // 结构化 status 仅声明业务结论，不能代替真实查询记录。
@@ -537,7 +661,9 @@ export class InstitutionExecutionState {
   reset(): void {
     this.baseline = undefined;
     this.seenNativeEventIds.clear();
-    this.queryToolNames.clear();
+    this.accumulator.reset();
+    this.pendingToolInputs.clear();
+    this.childSessionIDs.clear();
     this.terminal = undefined;
     this.roundFailedCode = undefined;
     this.roundSucceeded = false;
