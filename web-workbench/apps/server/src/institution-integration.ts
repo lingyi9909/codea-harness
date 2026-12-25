@@ -339,6 +339,7 @@ export class InstitutionIntegration {
       nativeConnection: this.deps.nativeConnection,
       note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
       stopSignal: this.stop.signal,
+      workspace: this.deps.workspace,
       fingerprint: this.currentConfig?.fingerprint ?? '',
       maxConcurrency: this.tasks.concurrency(),
       onDispatchStart: taskId => this.recoveryReserved.add(taskId),
@@ -841,6 +842,7 @@ export class InstitutionIntegration {
       nativeConnection: this.deps.nativeConnection,
       note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
       stopSignal: this.stop.signal,
+      workspace: this.deps.workspace,
       onUnconfirmedStop: (taskId, sessionID, reason) =>
         this.registerUnconfirmedStop(taskId, sessionID, reason),
       onRelease: () => this.pump(),

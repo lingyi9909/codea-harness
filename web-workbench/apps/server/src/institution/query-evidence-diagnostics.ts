@@ -1,0 +1,124 @@
+/**
+ * 查询证据诊断定义与生成（R14-3 / R14-8 拆分：诊断信息生成模块）。
+ *
+ * 职责：
+ * - 定义七字段结构化诊断的数据结构、证据来源枚举与工具未采纳原因码目录；
+ * - 提供诊断 JSON 的安全序列化与解析（供 SQLite 落库、管理页查询与恢复复核复用）。
+ *
+ * 安全约束：
+ * - 只序列化工具标识与原因码，绝不接收命令行参数、脚本输出、SQL 或业务报文；
+ * - 序列化结果控制在长度预算内且始终为完整可解析的 JSON，避免被存储层 1024 字截断破坏结构。
+ */
+
+/** 证据来源：原生事件、主会话快照或经归属验证的子会话。 */
+export type EvidenceSource = 'EVENT' | 'SNAPSHOT' | 'SUBAGENT';
+
+/** 未采纳工具的诊断条目（只含固定工具名与原因码，不含参数）。 */
+export type IgnoredToolDiagnostic = {
+  name: string;
+  reason: string;
+};
+
+/** R14-3 要求的结构化证据诊断。 */
+export type QueryEvidenceDiagnostics = {
+  observedTools: string[];
+  successfulTools: string[];
+  recognizedQueryTools: string[];
+  ignoredTools: IgnoredToolDiagnostic[];
+  evidenceSource: EvidenceSource[];
+  evidenceCount: number;
+  rejectionReason: string;
+};
+
+/** 未采纳原因码目录：前端中文标签与本常量一一对应。 */
+export const TOOL_IGNORE_REASON = {
+  PREPARATION_ONLY: 'PREPARATION_ONLY',
+  NON_QUERY_TOOL: 'NON_QUERY_TOOL',
+  DIRECTORY_OR_FILE_READ: 'DIRECTORY_OR_FILE_READ',
+  QUERY_SCRIPT_NOT_RECOGNIZED: 'QUERY_SCRIPT_NOT_RECOGNIZED',
+  SCRIPT_HELP_ONLY: 'SCRIPT_HELP_ONLY',
+  QUERY_SCRIPT_EXECUTION_FAILED: 'QUERY_SCRIPT_EXECUTION_FAILED',
+  /** 进程退出码为 0，但脚本未输出任何可供核验的内容，不能仅凭脚本名认定查询成功。 */
+  QUERY_SCRIPT_OUTPUT_UNVERIFIED: 'QUERY_SCRIPT_OUTPUT_UNVERIFIED',
+  /** 复合命令含条件分支（如 || 或非目录切换后的 &&），无法确认查询分支实际执行。 */
+  QUERY_COMMAND_BRANCH_UNCERTAIN: 'QUERY_COMMAND_BRANCH_UNCERTAIN',
+  TOOL_FAILED: 'TOOL_FAILED',
+  TOOL_NOT_COMPLETED: 'TOOL_NOT_COMPLETED',
+  TOOL_NOT_EXECUTED: 'TOOL_NOT_EXECUTED',
+  MCP_TOOL_NOT_QUERY: 'MCP_TOOL_NOT_QUERY',
+  /** 文档/知识库/网页检索类 MCP 工具，不属于机构业务数据查询。 */
+  MCP_KNOWLEDGE_RETRIEVAL: 'MCP_KNOWLEDGE_RETRIEVAL',
+  METADATA_LOOKUP_ONLY: 'METADATA_LOOKUP_ONLY',
+  ORCHESTRATION_WRAPPER_ONLY: 'ORCHESTRATION_WRAPPER_ONLY',
+  TOOL_NAME_UNKNOWN: 'TOOL_NAME_UNKNOWN',
+} as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 从已落库的事件 detail 文本还原查询证据诊断；非合法结构返回 null，绝不抛错。 */
+export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDiagnostics | null {
+  if (typeof detail !== 'string' || !detail.startsWith('{')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(detail) as unknown;
+    if (!isRecord(parsed) || !Array.isArray(parsed.observedTools) ||
+      !Array.isArray(parsed.successfulTools) || !Array.isArray(parsed.recognizedQueryTools) ||
+      !Array.isArray(parsed.ignoredTools) || !Array.isArray(parsed.evidenceSource) ||
+      typeof parsed.evidenceCount !== 'number' || typeof parsed.rejectionReason !== 'string') {
+      return null;
+    }
+    const strings = (list: unknown[]): string[] => list.filter((item): item is string => typeof item === 'string');
+    return {
+      observedTools: strings(parsed.observedTools),
+      successfulTools: strings(parsed.successfulTools),
+      recognizedQueryTools: strings(parsed.recognizedQueryTools),
+      ignoredTools: parsed.ignoredTools.flatMap(item =>
+        isRecord(item) && typeof item.name === 'string' && typeof item.reason === 'string'
+          ? [{name: item.name, reason: item.reason}] : []),
+      evidenceSource: strings(parsed.evidenceSource).filter(
+        (src): src is EvidenceSource => src === 'EVENT' || src === 'SNAPSHOT' || src === 'SUBAGENT'),
+      evidenceCount: parsed.evidenceCount,
+      rejectionReason: parsed.rejectionReason,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 序列化 R14-3 诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
+ * 避免 appendEvent 的 1024 字符截断把诊断 JSON 切成半截。
+ */
+export function serializeQueryEvidenceDiagnostics(
+  diagnostics: QueryEvidenceDiagnostics,
+  limit = 960,
+): string {
+  const compact: QueryEvidenceDiagnostics = {
+    ...diagnostics,
+    observedTools: diagnostics.observedTools.slice(0, 20).map(name => name.slice(0, 48)),
+    successfulTools: diagnostics.successfulTools.slice(0, 20).map(name => name.slice(0, 48)),
+    recognizedQueryTools: diagnostics.recognizedQueryTools.slice(0, 20).map(name => name.slice(0, 48)),
+    ignoredTools: diagnostics.ignoredTools.slice(0, 16).map(item => ({
+      name: item.name.slice(0, 32),
+      reason: item.reason.slice(0, 36),
+    })),
+  };
+  let text = JSON.stringify(compact);
+  while (text.length > limit) {
+    if (compact.ignoredTools.length > 4) {
+      compact.ignoredTools = compact.ignoredTools.slice(0, Math.ceil(compact.ignoredTools.length / 2));
+    } else if (compact.observedTools.length > 8 || compact.successfulTools.length > 8) {
+      compact.observedTools = compact.observedTools.slice(0, Math.ceil(compact.observedTools.length / 2));
+      compact.successfulTools = compact.successfulTools.slice(0, Math.ceil(compact.successfulTools.length / 2));
+    } else if (compact.recognizedQueryTools.length > 6) {
+      compact.recognizedQueryTools = compact.recognizedQueryTools.slice(0, Math.ceil(compact.recognizedQueryTools.length / 2));
+    } else {
+      break;
+    }
+    text = JSON.stringify(compact);
+  }
+  return text;
+}

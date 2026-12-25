@@ -84,6 +84,8 @@ export type RecoveryContext = {
   nativeConnection: () => Promise<NativeClient>;
   note: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
   stopSignal: AbortSignal;
+  /** R14-7：场景工作目录；恢复与停止复核必须传入，与正常执行 readStatusSnapshot 保持一致。 */
+  workspace?: string;
   /** 停止无法确认时保留安全并发占位，交由运行期低频复核或下次启动继续对账（R3/R5）。 */
   onUnconfirmedStop?: (taskId: string, sessionID: string, reason: string) => void;
 };
@@ -164,6 +166,10 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
     context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_DISPATCHED, 'INFO');
 
     const submittedAt = row.prompt_sent_at ?? row.created_at;
+    // R14-7：优先使用服务场景工作目录；缺省时回退原根 Session 的 location.directory，绝不省略目录校验。
+    const nativeDirectory = (native as {location?: {directory?: unknown}}).location?.directory;
+    const expectedDirectory = context.workspace ??
+      (typeof nativeDirectory === 'string' ? nativeDirectory : '');
     const state = new InstitutionExecutionState();
     state.beginRound({
       sessionID,
@@ -183,7 +189,7 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
           client.message.list({sessionID, order: 'desc', limit: 100}),
           client.permission.list({sessionID}),
           readOptionalForms(client, sessionID),
-          readVerifiedChildMessages(client, sessionID),
+          readVerifiedChildMessages(client, sessionID, {expectedDirectory, submittedAt}),
         ]);
       if (formResult.unavailable) {
         context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');

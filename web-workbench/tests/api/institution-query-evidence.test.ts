@@ -83,14 +83,20 @@ test('R14-1 分类器：DBHub/Python/bash/shell/PowerShell/自定义 MCP 识别�
     {name: 'powershell', input: {command: 'python.exe scripts/inspect_message.py'}},
     {name: 'bash', input: {command: 'cd /app/scripts && python query_message.py --msgSn M1'}},
     {name: 'powershell', input: {command: 'python scripts/query_msg.py | Select-Object -First 20'}},
-    {name: 'mcp__institution__query_packets'},
-    {name: 'institution_search_message'},
-    {name: 'mcp__biz__fetch_report'},
   ];
   for (const item of queryCases) {
-    const result = classifyToolObservation(
-      {name: item.name, status: 'completed', input: item.input, source: 'SNAPSHOT'}, policy);
+    const result = classifyToolObservation({
+      name: item.name, status: 'completed', input: item.input,
+      outputText: '{"records":[{"id":1}]}', source: 'SNAPSHOT',
+    }, policy);
     assert.equal(result.isQuery, true, `${item.name} 应识别为业务查询: ${result.reason}`);
+  }
+
+  // R14-5：自定义 MCP 默认不因通用动词放行（含 docs/search/query 组合），必须显式配置。
+  for (const unconfigured of ['mcp__institution__query_packets', 'mcp__biz__fetch_report', 'institution_search_message']) {
+    const result = classifyToolObservation(
+      {name: unconfigured, status: 'completed', source: 'SNAPSHOT'}, policy);
+    assert.equal(result.isQuery, false, `${unconfigured} 未配置时不应仅凭动词识别为查询`);
   }
 
   const ignoredCases: Array<{name: string; input?: Record<string, unknown>; status?: string;
@@ -131,14 +137,17 @@ test('R14-1 分类器：DBHub/Python/bash/shell/PowerShell/自定义 MCP 识别�
   // 配置扩展：显式声明非典型命名的业务脚本与自定义 MCP 工具后可识别。
   const customPolicy = buildQueryEvidencePolicy({
     scriptIdentifiers: ['collect_info.py'],
-    mcpToolNames: ['biz_rpc_01'],
+    mcpToolNames: ['biz_rpc_01', 'mcp__institution__query_packets'],
     env: {},
   });
   assert.equal(classifyToolObservation({
-    name: 'bash', status: 'completed', input: {command: 'python scripts/collect_info.py --msg 1'}, source: 'EVENT',
+    name: 'bash', status: 'completed', input: {command: 'python scripts/collect_info.py --msg 1'},
+    outputText: '{"records":[1]}', source: 'EVENT',
   }, customPolicy).isQuery, true);
   assert.equal(classifyToolObservation(
     {name: 'biz_rpc_01', status: 'completed', source: 'EVENT'}, customPolicy).isQuery, true);
+  assert.equal(classifyToolObservation(
+    {name: 'mcp__institution__query_packets', status: 'completed', source: 'EVENT'}, customPolicy).isQuery, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -424,6 +433,13 @@ const SCENARIO_SETUP: Record<E2EScenario, {
 
 async function runEvidenceScenario(scenario: E2EScenario) {
   const spec = SCENARIO_SETUP[scenario];
+  // R14-5：自定义 MCP 业务查询通过场景环境变量显式配置，E2E 结束后恢复原环境变量。
+  const savedMcpEnv = process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS;
+  if (scenario === 'custom-mcp') {
+    process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS = 'mcp__institution__query_packets';
+  } else {
+    delete process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS;
+  }
   const root = await realTempDir('inst-r14-');
   const workspace = join(root, 'project');
   await mkdir(workspace);
@@ -584,6 +600,11 @@ async function runEvidenceScenario(scenario: E2EScenario) {
     };
   } finally {
     service.close();
+    if (savedMcpEnv === undefined) {
+      delete process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS;
+    } else {
+      process.env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS = savedMcpEnv;
+    }
     await rm(root, {recursive: true, force: true});
   }
 }

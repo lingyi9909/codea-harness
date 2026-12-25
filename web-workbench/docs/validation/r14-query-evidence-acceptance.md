@@ -4,6 +4,7 @@
 - 研发分支：`feature/workbench-stability-phase1`
 - 整改基线：`7e5e50ffbc26ecf635479db39a7381ab8359fbec`
 - 范围边界：仅开展 R14 定向整改；B 平台接口路径、请求字段、状态枚举与响应契约不变；不取消证据校验，不扩大执行权限，不因证据不足自动重投 Prompt，不合并 `main`。
+- **最新规则提示**：R14 第一轮独立审核（基线 `eb9ba2d0`）后已完成 R14-4～R14-8 定向整改，脚本输出契约、自定义 MCP 与复合命令的最新判定规则以本文 **第 8 节** 为准。
 
 ## 1. 根因分析
 
@@ -195,3 +196,96 @@
 - `METADATA_LOOKUP_ONLY`：仅查数据库表结构（如 `dbhub_search_objects`），需补充实际业务 SQL 查询。
 - `ORCHESTRATION_WRAPPER_ONLY`：只调用了 `task`/`execute` 等包装器而无可核验的实际查询工具（若确由子 Agent 查询，确认子会话 `parentID` 链路与本轮时间窗）。
 - `MCP_TOOL_NOT_QUERY`：MCP 工具名无查询动词或含写动词；若确为内部查询 MCP，配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`。
+
+## 8. R14 第一轮独立审核定向整改（R14-4～R14-8）
+
+审核基线：`eb9ba2d0d664633a82b0a2c73822b516a6f8284a`（审核结论 NOT PASS，定向整改 4 项功能缺陷 + 1 项模块拆分）。
+
+### 8.1 R14-4：Python 脚本假成功修复（P0）
+
+**问题根因**：旧 `scriptOutputIndicatesFailure` 只解析「整段 stdout 恰好是一个 JSON 对象」且只认 `success:false`/`ok:false`/`status:'error'` 三种写法。以下两类常见输出都会漏判：
+- `{"status":"failed","error":"connection refused"}`（状态值是 `failed` 而非 `error`）；
+- `INFO start\n{"success":false}`（前面夹杂普通日志，整体不是合法 JSON，解析失败被跳过）。
+
+**整改后判定规则（`query-script-evidence.ts` → `assessScriptOutput`）**：
+1. **优先采用明确的脚本输出契约**：
+   - 从 stdout 中按花括号配对（跳过字符串与转义）提取顶层 JSON 对象，并按行补充解析纯 JSON 行，支持 `INFO` 日志与多行 JSON 混合输出；
+   - 只读取每个顶层 JSON 对象的**自身字段**（绝不下钻 `records`/`data`/`items`/`list`/`rows`/`result` 业务明细数组），取**最后一条带明确信封标记**的对象为最终契约；
+   - 明确失败信封（`success:false` / `ok:false` / `status` 为 `failed|failure|error`，或不含业务负载时的非空 `error` 字符串）以及 `Traceback (most recent call last)` 一律判 `EXPLICIT_FAILURE` → 未采纳原因 `QUERY_SCRIPT_EXECUTION_FAILED`，且不计入 `successfulTools`；
+   - 明确成功信封（`success:true` / `ok:true` / `status` 为 `success|succeeded|ok`）判 `EXPLICIT_SUCCESS`。
+2. **区分脚本执行失败与被查询业务交易失败**：业务明细中的 `status:"failed"`、`error:"交易失败"`、`code:"E02"` 属于业务数据，不做宽泛失败关键词扫描；无失败信封但有非空 stdout 时判 `OUTPUT_PRESENT`（仍需后续业务结果契约对最终回答仲裁）。
+3. **不得仅凭退出码 0 与脚本名认定成功**：进程非零退出或输出 `Exit code: N`（N>0）判 `TOOL_FAILED`；stdout 完全为空（且无显式契约）判 `QUERY_SCRIPT_OUTPUT_UNVERIFIED`，保持 `UNKNOWN`。
+
+### 8.2 R14-5：无关 MCP 工具不得作为业务查询（P0）
+
+**问题根因**：旧分类器对未配置的 MCP 工具只要裸名命中 `query|select|search|fetch|find|lookup|trace|inspect` 且无写动词即放行，导致 `mcp__docs__search` 文档检索产出 `evidenceCount=1` 并误判 SUCCEEDED。
+
+**整改后规则（`query-evidence-policy.ts`）**：
+- **自定义 MCP 只认明确的业务场景配置**：`HARNESS_INSTITUTION_QUERY_MCP_TOOLS`（支持完整 `mcp__server__tool` 或裸工具名）或显式 `policy.mcpToolNames`，配置优先于名称启发式；
+- **禁止仅凭通用动词放行**：移除未配置 MCP 的 `MCP_QUERY_VERB` 放行分支，未配置的自定义 MCP 一律判 `MCP_TOOL_NOT_QUERY`；
+- **知识/文档检索显式归类**：工具名或 server 段命中 `docs/doc/wiki/knowledge/kb/faq/websearch` 等命名空间时判 `MCP_KNOWLEDGE_RETRIEVAL`（如 `mcp__docs__search`），前端显示「文档或知识库检索类 MCP，不属于机构业务数据查询」；
+- **DBHub 保持兼容**：`dbhub_execute_sql`/`mcp__dbhub__execute_sql` 等仍识别，元数据检索 `dbhub_search_objects` 仍判 `METADATA_LOOKUP_ONLY`。
+
+### 8.3 R14-6：复合命令短路未执行修复（P1）
+
+**问题根因**：旧切分逻辑丢弃了 `&&`/`||` 连接符，把 `true || python query_message.py` 拆段后看到任意一段含查询脚本就判成功。
+
+**整改后规则（不实现 Shell 解释器，只按顶层分隔符的确定语义判断）**：
+- 命令含 `||` 时，后续查询脚本可能因短路未执行，或查询失败后被兜底命令覆盖退出码 → 一律判 `QUERY_COMMAND_BRANCH_UNCERTAIN`，不凭命令文本认定查询；
+- `A && B` 中 `A` 位于首位一定先执行；但后续通过 `&&` 连接的命令段，仅当其直接上游段是纯目录切换（`cd`/`Set-Location`/`pushd`/`chdir`）或纯环境变量赋值时才确认会执行（保留 `cd /app && python query.py` 兼容），否则判 `QUERY_COMMAND_BRANCH_UNCERTAIN`（拦截 `false && python ...`）；
+- 引号外的分隔符识别（单引号/双引号内 `||` 不误切分），PowerShell `& python` 运算符仍兼容。
+
+### 8.4 R14-7：统一 Subagent 归属校验（P1）
+
+**问题根因**：正常执行 `readStatusSnapshot` 传了 `expectedDirectory: this.deps.workspace`，而 `recovery.ts` 的 `reconcileDispatchedTask` 调用 `readVerifiedChildMessages(client, sessionID)` 未传目录，导致同一父 Session 下其他目录的子会话在正常路径被排除、恢复路径却被采纳。
+
+**整改后规则**：
+- `readVerifiedChildMessages` 的 `options.expectedDirectory` 改为**必传参数**：期望目录为空、子会话未提供 `location.directory` 或不在期望目录内时一律排除（fail-closed，Windows 路径忽略大小写）；
+- 三条生产路径统一传入 `this.deps.workspace`：
+  - 正常执行：`readStatusSnapshot`（原有）；
+  - 重启恢复：`InstitutionIntegration` 调 `recoverInstitutionTasks` 传入 `workspace: this.deps.workspace`（`RecoveryContext` 新增 `workspace`），`reconcileDispatchedTask` 传给读取器（同时传 `submittedAt` 剔除早于本轮投递的旧子会话；未配置 `workspace` 时回退根 Session 的 `location.directory`）；
+  - 停止复核：`recheckUnconfirmedStops` 传给监控器的 host 对象同样补充 `workspace: this.deps.workspace`，其确认停止后复用的 `reconcileDispatchedTask` 自动继承。
+- 归属四要素统一覆盖：`parentID` 父子链逐级复核、场景工作目录、任务归属（根 Session 与 `harnessOwner` 元数据绑定）及投递时间范围（子会话创建时间与消息时间双重过滤）。
+
+### 8.5 R14-8：代码可读性拆分
+
+原 `query-evidence.ts`（898 行）按职责拆分为四个纯内存模块，`query-evidence.ts` 仅保留 48 行兼容导出桶，既有调用方导入路径不变、无循环依赖：
+
+| 模块 | 行数规模 | 职责 |
+| --- | --- | --- |
+| `query-evidence-policy.ts` | ~353 行 | 策略组装、工具状态与类型分类、快照 part / 原生事件观测转换 |
+| `query-script-evidence.ts` | ~506 行 | Shell/Python 脚本识别、复合命令执行分支语义、脚本 stdout 输出契约解析 |
+| `query-evidence-accumulator.ts` | ~226 行 | EVENT / SNAPSHOT / SUBAGENT 三来源证据合并、callId 去重与汇总 |
+| `query-evidence-diagnostics.ts` | ~124 行 | 七字段诊断类型、未采纳原因码目录（`TOOL_IGNORE_REASON`）、安全序列化与解析 |
+
+前端 `InstitutionTaskManagementPage.tsx` 已同步补充 `QUERY_SCRIPT_OUTPUT_UNVERIFIED`、`QUERY_COMMAND_BRANCH_UNCERTAIN`、`MCP_KNOWLEDGE_RETRIEVAL` 的新中文说明并更新 `MCP_TOOL_NOT_QUERY`、`QUERY_SCRIPT_EXECUTION_FAILED` 文案；CI `$required` 已加入全部新增模块文件。
+
+### 8.6 专项测试与回归结果
+
+- 原 **120 项**稳定性专项全部保留并通过（其中原有 R14 用例夹具同步适配新契约：MCP 正向用例改为显式配置，Shell 单测补齐 stdout），新增 `tests/api/institution-query-evidence-audit.test.ts`（命名匹配 `test:stability` glob）11 项专项测试，合计 **131/131 通过**。
+- 审核指定 10 个场景逐项对应结果（均在本机真实 `InstitutionIntegration` / `reconcileDispatchedTask` + SQLite 环境验证）：
+
+| 场景 | 实测结果 |
+| --- | --- |
+| Python 正常执行查询 | SUCCEEDED，`recognizedQueryTools` 含脚本工具（显式成功契约与普通业务 JSON 均通过） |
+| Python 返回 `status=failed` | UNKNOWN，`evidenceCount=0`，`ignoredTools` 为 `QUERY_SCRIPT_EXECUTION_FAILED`；原生事件流无快照 part 时同样拦截 |
+| 普通日志后输出 `success=false` | UNKNOWN，`INFO start\n{"success":false}` 及多行 JSON / 日志前后混合均判 `EXPLICIT_FAILURE` |
+| Python 查询到交易失败记录 | SUCCEEDED，`records` 内 `status:failed`/`error:交易失败` 不误判脚本失败 |
+| 无关文档 MCP 检索 | `mcp__docs__search` 落 UNKNOWN，`evidenceCount=0`，原因 `MCP_KNOWLEDGE_RETRIEVAL` |
+| 已配置的业务 MCP 查询 | 配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS` 后 SUCCEEDED，`evidenceCount=1` |
+| Shell 短路导致脚本未执行 | `true \|\| python query_message.py` 等落 UNKNOWN，原因 `QUERY_COMMAND_BRANCH_UNCERTAIN` |
+| 其他目录子 Session | 读取器、正常执行与 `reconcileDispatchedTask` 恢复/停止复核路径均排除，任务保持 UNKNOWN |
+| 已验证归属子 Agent 完成查询 | SUCCEEDED，`evidenceSource` 为 `['SUBAGENT']` 且 `evidenceCount=1` |
+| 诊断日志包含敏感脚本参数 | 直接读取 SQLite `institution_api_task_events` 原始 `detail` 列，无 Token、密码、msgSn、参数名或脚本路径明文 |
+
+- 完整本地回归：
+  - 16 个非浏览器 API 套件合计：**293 通过 / 0 失败 / 1 跳过**（其中 `test:stability` 131 项，其余 15 套件 162 通过 / 1 项历史跳过）。
+  - R2 延迟失败事件连续 20 次：`pass=20 fail=0`。
+  - `typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+
+### 8.7 内网复测补充说明（基于第一轮审核后新规则）
+
+1. **自定义 MCP 必须显式配置**：若机构排查使用自定义 MCP 工具而非 DBHub，启动 C 服务前必须配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`（多个以英文逗号分隔），否则即使返回数据也会在 `ignoredTools` 中显示 `MCP_TOOL_NOT_QUERY`。文档检索工具 `mcp__docs__search` 请预期看到 `MCP_KNOWLEDGE_RETRIEVAL`，不再视为证据。
+2. **脚本 stdout 输出契约建议**：内部 Python 查询脚本建议退出时输出明确的 JSON 信封（成功 `{"success":true,"records":[...]}` 或失败 `{"status":"failed","error":"..."}`），或至少保证非空业务结果输出。若脚本出错但进程返回 0 且打印了 `status:failed`/`success:false`/`ok:false` 信封或 Traceback，平台会稳定识别为 `QUERY_SCRIPT_EXECUTION_FAILED` 并保持 `UNKNOWN`；若业务明细数组中记录本身交易失败（如 E02），不影响排查任务正常 SUCCEEDED。
+3. **避免依赖 Shell 条件回退写法**：模型若生成 `... || python query.py` 或 `非目录切换命令 && python query.py`，平台无法确认查询分支执行，会标记 `QUERY_COMMAND_BRANCH_UNCERTAIN` 并落 UNKNOWN；推荐直接使用 `python <脚本路径>` 或 `cd <目录> && python <脚本路径>`。
+4. **子会话目录一致性**：若 Subagent 通过 `task` 指定了与当前机构场景工作目录不同的 `location.directory`，其内部查询将不再计入本任务证据（正常与重启恢复一致），排查时请确保子 Agent 在场景工作目录下运行。
