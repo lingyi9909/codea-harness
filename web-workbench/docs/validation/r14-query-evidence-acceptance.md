@@ -197,7 +197,7 @@
 - `ORCHESTRATION_WRAPPER_ONLY`：只调用了 `task`/`execute` 等包装器而无可核验的实际查询工具（若确由子 Agent 查询，确认子会话 `parentID` 链路与本轮时间窗）。
 - `MCP_TOOL_NOT_QUERY`：MCP 工具名无查询动词或含写动词；若确为内部查询 MCP，配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`。
 
-## 8. R14 第一轮独立审核定向整改（R14-4～R14-8）
+## 8. R14 第一轮独立审核定向整改（R14-4～R14-8，历史记录；R14-4/6/7 最新规则以第 9 节为准）
 
 审核基线：`eb9ba2d0d664633a82b0a2c73822b516a6f8284a`（审核结论 NOT PASS，定向整改 4 项功能缺陷 + 1 项模块拆分）。
 
@@ -289,3 +289,159 @@
 2. **脚本 stdout 输出契约建议**：内部 Python 查询脚本建议退出时输出明确的 JSON 信封（成功 `{"success":true,"records":[...]}` 或失败 `{"status":"failed","error":"..."}`），或至少保证非空业务结果输出。若脚本出错但进程返回 0 且打印了 `status:failed`/`success:false`/`ok:false` 信封或 Traceback，平台会稳定识别为 `QUERY_SCRIPT_EXECUTION_FAILED` 并保持 `UNKNOWN`；若业务明细数组中记录本身交易失败（如 E02），不影响排查任务正常 SUCCEEDED。
 3. **避免依赖 Shell 条件回退写法**：模型若生成 `... || python query.py` 或 `非目录切换命令 && python query.py`，平台无法确认查询分支执行，会标记 `QUERY_COMMAND_BRANCH_UNCERTAIN` 并落 UNKNOWN；推荐直接使用 `python <脚本路径>` 或 `cd <目录> && python <脚本路径>`。
 4. **子会话目录一致性**：若 Subagent 通过 `task` 指定了与当前机构场景工作目录不同的 `location.directory`，其内部查询将不再计入本任务证据（正常与重启恢复一致），排查时请确保子 Agent 在场景工作目录下运行。
+
+---
+
+## 9. R14 第二轮专项整改（审核基线 `9c19ebbb`，CONDITIONAL PASS）
+
+> 本轮审核正式关闭 R14-5（无关 MCP 误识别）与 R14-8（模块拆分），R1～R13 验收结论继续有效。本轮仅定向整改 **R14-4、R14-6、R14-7**，不扩大已关闭问题范围，不修改 `main`，保持 B 平台 HTTP 契约、Skill、权限与启动方式不变。
+
+### 9.1 四层分离模型（L1 → L2 → L3 → L4）
+
+| 层次 | 含义 | 判定位置与依据 | 典型拒绝原因码 |
+| --- | --- | --- | --- |
+| L1 工具调用完成 | OpenCode 工具调用本身已完成且未报错 | `query-evidence-policy.ts` 检查 part/事件 `state.status` 为 `completed/success`、`executed !== false` | `TOOL_FAILED`、`TOOL_NOT_COMPLETED`、`TOOL_NOT_EXECUTED` |
+| L2 查询脚本实际执行成功 | 查询分支确实被执行、进程未非零退出、脚本自身未声明执行失败 | `query-script-evidence.ts` 的 `guaranteedExec` 条件链递推、`exitCode` / `Exit code: N` 检查、`envelopeVerdict` 失败信封/Traceback 判定 | `TOOL_FAILED`（进程非零退出）、`QUERY_SCRIPT_EXECUTION_FAILED`（输出 `success:false` / `status:failed` / Traceback 等）、`QUERY_COMMAND_BRANCH_UNCERTAIN` |
+| L3 业务查询取得有效证据 | 输出具有可正向验证的查询结果、明确无数据结果或明确成功契约 | `assessScriptOutput` 九类 `ScriptOutputKind` 中仅 `EXPLICIT_SUCCESS`、`VERIFIED_BUSINESS_DATA`、`VERIFIED_EMPTY_RESULT` 三类返回 `isQuery=true`；自定义 MCP 仅认 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`（R14-5 不变） | `QUERY_SCRIPT_NO_OUTPUT`、`QUERY_SCRIPT_PROGRESS_ONLY`、`QUERY_SCRIPT_OUTPUT_UNVERIFIED`、`QUERY_OUTPUT_TRUNCATED` |
+| L4 排查任务完整结束 | Agent 形成完整结论且存在当前任务归属的 L3 证据 | `execution-state.ts` 仲裁：无有效查询证据时即使模型自述「已完成排查」也落 `UNKNOWN` + `INSTITUTION_RESULT_UNVERIFIED`，绝不自动重投 Prompt | 顶层 `rejectionReason` 保持 `NONE` 或 `QUERY_EVIDENCE_MISSING` |
+
+严格禁止 `exitCode === 0 && output.length > 0`、禁止仅凭命令文本含脚本名或模型自述判成功；正向证据分类全部由输出结构/明确结果语义给出，不以关键词黑名单代替。
+
+### 9.2 R14-4（P0）脚本输出判断根因与最终方案
+
+**审核基线 `9c19ebbb` 遗留根因**：
+1. 旧 `ScriptOutputKind` 含 `OUTPUT_PRESENT` 并直接返回 `isQuery: true`，导致 `INFO start`、`INFO connecting...` 等纯日志被判为查询证据；
+2. `extractRootJsonObjects` 用 `seenText`（文本字符串集合）去重，使 `false → true → false` 第三条与第一条文本相同被滤掉，错误采用第二条 `true`；
+3. `query-script-evidence.ts` 只取前 32768 字符，且 `query-evidence-policy.ts` 的 `extractContentText` 又做 `.slice(0, 8000)` 截断，长日志末尾的 `{"success":false}` 完全不可见；
+4. 旧花括号扫描遇到大量未闭合 `{` 时逐个尝试内层匹配，存在 O(n²) 卡顿风险。
+
+**最终方案（`query-script-evidence.ts` + `query-evidence-policy.ts`）**：
+- **九类输出语义**：`EXPLICIT_SUCCESS`、`EXPLICIT_FAILURE`、`VERIFIED_BUSINESS_DATA`、`VERIFIED_EMPTY_RESULT`、`PROGRESS_ONLY`、`QUERY_NOT_EXECUTED`、`UNVERIFIED_OUTPUT`、`NO_OUTPUT`、`TRUNCATED_UNVERIFIED`（完整覆盖任务书七类语义）。
+- **有界头尾窗口**：`buildHeadTailWindow` 取前 16KB + 后 48KB（拼接处补换行防粘连），单次线性栈扫描（O(n) 时间）只记录根级 `{`/`[` 闭合区间，嵌套业务对象不作为独立信封候选；行级兜底只解析未被已闭合区间覆盖的纯 JSON 行。合并候选存入以 `start` 偏移为键的 `Map` 并升序排序——**只按原始位置去重，绝不按文本内容去重**，同一脚本输出在一次 `assessScriptOutput` 内只解析一次。
+- **顶层信封优先级**：失败（`success:false`/`ok:false`/`status∈{failed,failure,error}`，或不含业务负载时非空 `error`）> 显式未执行（`queryExecuted:false`/`skipped:true`/`querySkipped:true` → `QUERY_NOT_EXECUTED`）> 过程态（`status∈{running,pending,initializing,...}` 且无业务数组 → `PROGRESS_ONLY`）> 明确成功（`success:true`/`ok:true`/`status∈{success,succeeded,ok,completed}`）。绝不向 `records`/`data` 内部下钻，业务交易自身 `tradeStatus:FAILED`/`E02` 不误判脚本失败。
+- **末位有效结果与内部重试**：比较 `lastEnvelope.start` 与 `lastBusiness.start`（非空/空业务数组或 `recordCount:0`/`total:0`），取位置靠后者；Traceback 之后存在更晚的成功信封时允许内部重试成功，否则判 `EXPLICIT_FAILURE`。
+- **纯文本与截断**：非日志行正向命中明确查询计数（如「共查询到 3 条」）或明确无数据语义才给 `VERIFIED_*`；全部非空行均为 `INFO/DEBUG/...` 或连接/初始化进度短语时归 `PROGRESS_ONLY`；其余普通非空文本归 `UNVERIFIED_OUTPUT`。存在 OpenCode `metadata.truncated` 标记、截断提示或未闭合根容器且无有效契约时返回 `TRUNCATED_UNVERIFIED`（诊断码 `QUERY_OUTPUT_TRUNCATED`）。
+- **额外修复的分词 bug**：`splitShellSegments` 原实现在段切分第一遍保留了开引号却丢弃闭引号，导致带引号路径后接其他参数时引号配对错位、路径与参数粘连为一个 token（如 `python "D:\业务 查询 工具\query_packet.py" --msgSn "001 A"` 未识别）。已改为成对原样保留开闭引号，由 token 化阶段统一剥离引号，中文/空格/引号 Windows 路径正确识别。
+
+### 9.3 R14-6（P1）复合 Shell 完整条件链根因与方案
+
+**根因**：旧实现只检查查询脚本段的「直接上游」是否为 `cd`，忽略 `cd` 前面是否受条件短路约束（如 `false && cd scripts && python query_message.py; echo done` 中 `cd` 与 `python` 均未执行，末尾 `echo done` 却以退出码 0 输出 `done`）。
+
+**方案**：
+- 保留顶层 `&&`、`||`、`;`、`|` 连接符语义（引号外切分，单 `&` 保留给 PowerShell 调用运算符与 `2>&1`）；
+- 递推 `guaranteedExec[i]`：首段恒 `true`；`&&` 后继段只有在「前段本身 `guaranteedExec` 为 `true` 且前段为纯目录切换或纯环境赋值」时才为 `true`；`;`、`|` 后继段为 `true`（必然启动，但管道下游 `head`/`tail` 等只读过滤器不作为业务查询）；
+- 含 `||` 的复合命令除 stdout 已明确给出 `EXPLICIT_FAILURE`（优先报 `QUERY_SCRIPT_EXECUTION_FAILED`）外，统一保守返回 `QUERY_COMMAND_BRANCH_UNCERTAIN`；
+- 若存在 `guaranteedExec=false` 的已识别查询脚本段且没有必然执行段产出有效 L3 证据，返回 `QUERY_COMMAND_BRANCH_UNCERTAIN`；脚本确定执行但输出无法归属为查询结果（如 `python query.py; echo done` 仅输出 `done`）返回 `QUERY_SCRIPT_OUTPUT_UNVERIFIED`；
+- `HARNESS_INSTITUTION_QUERY_COMMANDS`（`shellCommandPrefixes`）仅放宽「是否查询命令」识别，同样经过 `guaranteedExec` 分支检查与 `mapOutputToClassification` 输出契约判断，**不能绕过 L2/L3**。不实现完整 Shell 解释器。
+
+### 9.4 R14-7（P0）实际场景目录归属根因与方案
+
+**根因**：工作台启动目录（如 `D:\teamai`）下并存机构（`D:\teamai\institution`）、公管（`D:\teamai\public`）、数据分析（`D:\teamai\analysis`）等多个场景。上一轮把子会话目录边界统一写成了 `this.deps.workspace`（启动根目录）并在恢复路径回退 `context.workspace ?? nativeDirectory`，导致机构任务可采纳公管目录子 Agent 的证据。
+
+**方案（三条路径共用 `child-session-reader.ts` 同一套纯函数与 `execution-state.ts` 二次防线，不各写一套逻辑）**：
+- **正常执行**：`task-runner.ts` 以 `prepared.binding.directory` 作为 `sceneDirectory` 写入 `RoundBaseline.expectedDirectory` 与 `state.beginRound`；`institution-integration.ts` 的 `readStatusSnapshot` 优先用传入的实际场景目录（回退 `currentConfig?.binding.directory`，不再用启动根目录代替场景目录）。`child-session-reader.ts` 的 `readVerifiedChildMessages` 与 `verifyChildSessionCandidate` 联合校验：
+  1. `parentID` 严格等于父会话 ID（即便客户端 `session.list` 忽略过滤参数返回了其他任务的子会话也拒绝，报 `CHILD_SESSION_OWNER_MISMATCH`）；
+  2. `location.directory` 必须非空且等于实际场景目录或位于其合法下级目录，否则报 `CHILD_SESSION_DIRECTORY_MISMATCH`（含目录缺失）；
+  3. 创建时间不早于本轮投递时间（扣除时钟容差），否则报 `CHILD_SESSION_ROUND_MISMATCH`。
+  被拒绝的子会话**不读取消息、不加入向下扩展队列**（防止跨场景父会话充当桥接跳板）；只有通过核验的子会话 ID 才进入 `childSessionIDs`，从而子会话原生工具事件也经 `acceptsChildSession` 闸门受同一目录边界约束。`execution-state.ts` 的 `observeSnapshot` 内部再按 `expectedSceneDirectory` 和时间窗复核一遍快照中的 `childSessions` 作为二次防线。
+- **路径规范化比较（不用字符串 `startsWith`）**：`normalizeDirectorySegments` 对真实存在的绝对路径用 `realpathSync.native` 解开 Junction/软链（失败退回词法规范化），统一 `\`→`/`、消除重复斜杠与 `.`/`..` 段（`..` 到达盘符根或文件系统根后不再向上逃逸）；盘符路径或 Windows 平台忽略大小写。逐级比对路径段数组（段数与前缀每段严格相等），因此 `institution-evil`（前缀陷阱）与 `..\public`（穿越）均被拒绝，而指向场景内部的软链/Junction 合法、指向场景外的链接被 realpath 识别后拒绝。
+- **重启恢复与停止复核统一入口**：`unconfirmed-stop-monitor.ts` 确认停止后调用与 `recover()` 完全相同的 `reconcileDispatchedTask`。`RecoveryContext` 新增 `sceneDirectory`（当前有效 `binding.directory`）与 `fingerprint`（当前有效配置指纹），`workspace` 仅作上下文保留、**绝不作为证据边界**。
+  在 `reconcileDispatchedTask` 中依次联合校验：
+  - 配置指纹：两者均存在且 `row.fingerprint !== context.fingerprint` → `UNKNOWN(RECOVERY_DRIFT)`，不采证据；
+  - 原 Session 归属元数据：`harnessOwner === row.id`、`harnessIntegration === 'platform-b'`、`harnessScenario`（若存在）为 `'institution-message-inspection'`，任一不符 → `UNKNOWN(RECOVERY_UNVERIFIABLE)` + 诊断 `CHILD_SESSION_OWNER_MISMATCH`；
+  - 根 Session 实际目录 `verifiedRootDirectory = native.location.directory`：必须非空，且当 `context.sceneDirectory` 非空时两者 `isSameSceneDirectory` 成立，否则落 `UNKNOWN(RECOVERY_DRIFT/RECOVERY_UNVERIFIABLE)` 并写七字段诊断 `CHILD_SESSION_DIRECTORY_MISMATCH`，绝不回退到启动根目录扩大范围；
+  - 通过后以 `verifiedRootDirectory` 为 `expectedDirectory` 读取子会话并收集拒绝原因。
+  全程禁止 `session.prompt()` / `session.create()`，保持原 `prompt_sent_at` 计算的截止时间不变。
+  同时修复了 `recoverInstitutionTasks` 组装 `recoveryContext` 时漏传 `workspace` 等上下文字段的隐患。
+- **场景配置在启动根目录本身的支持**：因边界取自实际生效的场景目录（根目录配置场景时 `binding.directory` 就是该根目录），故场景本身配置在启动根目录时正常支持，无需强制用户改目录结构。
+
+### 9.5 统一诊断与前端中文说明
+
+- 七字段结构完全不变：`observedTools`、`successfulTools`、`recognizedQueryTools`、`ignoredTools`（`{name, reason}`）、`evidenceSource`、`evidenceCount`、`rejectionReason`（仍为 `NONE` 或 `QUERY_EVIDENCE_MISSING`）。
+- 子会话等非单工具拒绝原因在 `ToolEvidenceAccumulator` 中以固定工具标识 `child_session`（`CHILD_SESSION_DIAGNOSTIC_NAME`）写入 `ignoredTools`，不污染 `observedTools` / `recognizedQueryTools`。同一任务多个工具时，首次失败原因与后续成功工具分别记录（交叉场景 C 已验证）。
+- 新增/细化原因码与中文说明（`query-evidence-diagnostics.ts` + `InstitutionTaskManagementPage.tsx`）：
+
+| 原因码 | 管理页中文说明要点 |
+| --- | --- |
+| `QUERY_SCRIPT_EXECUTION_FAILED` | 查询脚本明确执行失败（非零退出码之外的脚本自身失败信封/异常栈） |
+| `QUERY_SCRIPT_NO_OUTPUT` | 查询脚本未返回内容 |
+| `QUERY_SCRIPT_PROGRESS_ONLY` | 仅返回脚本运行过程信息（启动/连接/初始化/未执行查询），未取得查询结果 |
+| `QUERY_SCRIPT_OUTPUT_UNVERIFIED` | 无法确认有效查询结果（非空输出无明确业务契约或归属） |
+| `QUERY_COMMAND_BRANCH_UNCERTAIN` | 无法确认查询脚本实际执行（条件短路/多段条件分支） |
+| `QUERY_OUTPUT_TRUNCATED` | 查询结果被截断，无法完整核验 |
+| `CHILD_SESSION_DIRECTORY_MISMATCH` | 子会话不属于当前场景目录（或目录缺失/根会话目录与当前场景不一致） |
+| `CHILD_SESSION_OWNER_MISMATCH` | 子会话归属不一致（parentID 链或任务归属元数据不符） |
+| `CHILD_SESSION_ROUND_MISMATCH` | 子会话不属于当前执行轮次（早于本轮投递时间） |
+
+- 安全边界：诊断只经 `safeToolName`（固定字符集）与固定原因码枚举生成，序列化上限 960 字符（始终完整 JSON），绝不写入 SQL、命令参数、完整 stdout、密码或 Token；已通过直接读取 SQLite `institution_api_task_events.detail` 原始列的测试验证。
+
+### 9.6 本轮变更文件清单
+
+1. `web-workbench/apps/server/src/institution/query-script-evidence.ts`（R14-4/6：九类输出契约、位置去重、头尾窗口 O(n) 扫描、条件链递推、引号切分修复）
+2. `web-workbench/apps/server/src/institution/query-evidence-policy.ts`（头 16KB+尾 48KB 有界文本、去除 8000 字符前缀截断、`outputTruncated` 透传）
+3. `web-workbench/apps/server/src/institution/query-evidence-accumulator.ts`（上下文级归属拒绝原因聚合进 `ignoredTools`）
+4. `web-workbench/apps/server/src/institution/query-evidence-diagnostics.ts`（新增原因码与 `child_session` 固定标识）
+5. `web-workbench/apps/server/src/institution/child-session-reader.ts`（路径段规范化比较、`verifyChildSessionCandidate` 统一归属核验与拒绝原因回调）
+6. `web-workbench/apps/server/src/institution/execution-state.ts`（`expectedDirectory` 基线与快照二次防线复核）
+7. `web-workbench/apps/server/src/institution/task-runner.ts`（传递 `prepared.binding.directory` 与投递时间）
+8. `web-workbench/apps/server/src/institution/recovery.ts`（统一根会话目录/指纹/元数据核验，`recoverInstitutionTasks` 补全上下文）
+9. `web-workbench/apps/server/src/institution-integration.ts`（快照与恢复/停止复核 host 传递 `sceneDirectory`、`fingerprint` 与原生截断标记）
+10. `web-workbench/apps/web/src/InstitutionTaskManagementPage.tsx`（新原因码中文说明）
+11. `web-workbench/tests/api/institution-query-evidence.test.ts`（仅将 4 处不真实占位输出 `'查询成功'` 替换为真实 JSON 业务数据，断言未放宽、用例未删除）
+12. `web-workbench/tests/api/institution-query-evidence-phase2.test.ts`（新增第二轮专项测试文件，命名匹配 `test:stability` glob 与 CI 稳定性步骤）
+13. `web-workbench/docs/validation/r14-query-evidence-acceptance.md`（本文档第 9 节）
+
+CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` 文件清单已包含所有上述服务端模块文件，无需新增清单项。
+
+### 9.7 测试执行报告（本机 macOS + Node v22.23.4）
+
+| 项目 | 结果 |
+| --- | --- |
+| 稳定性专项 `npm run test:stability` | **152 / 152 通过，0 失败，0 跳过**（原 131 项全保留通过 + 新增 21 项全通过） |
+| 完整非浏览器 API 回归（16 个 npm 套件） | **304 通过 / 0 失败 / 1 历史跳过**（`test:stability` 152 项；其余 15 套件 `test:anonymous` 62、`test:sqlite` 9、`test:chat` 27 过 1 跳过、`test:interactions` 4、`test:continuations` 4、`test:reports` 2、`test:dispatch-continue` 2、`test:multi-user` 17、`test:embed` 7、`test:git` 1、`test:snapshot` 4、`test:tasks` 2、`test:events` 3、`test:lease` 7、`test:schema-static` 1，共 152 过 1 跳过） |
+| R2 延迟失败事件连续 20 次 | `R2_CONSECUTIVE pass=20 fail=0` |
+| 服务端 `typecheck` / 前端 `web:typecheck` | 均通过（含新增测试 TS 类型） |
+| `web:build` / `smoke:local` | 均通过（本机 Node 无 MySQL/OpenCode 冒烟通过） |
+| 15 路并发大输出解析耗时 | 60KB 未闭合花括号/多根对象/混合日志 15 路同时分类实测总耗时 <50ms（阈值 2000ms），无 `isQuery` 误判 |
+| 真实 Python 子进程验证 | 本机真实执行 5 个临时 Python 脚本（正向业务失败明细、纯日志、重复 false/true/false、>32KB 长日志末尾失败、非零退出码 3），stdout/exitCode 送入完整 `InstitutionIntegration` 链路得到预期 SUCCEEDED/UNKNOWN，全部实跑通过、0 跳过 |
+| 真实 bash 短路验证 | 通过临时标记文件实测 `false && cd ... && python ...; echo done` 与 `true || python ...` 标记文件未生成（脚本确实未执行）且分类器判 `isQuery:false`；直接执行标记文件生成且 `isQuery:true` |
+| T01–T35 覆盖 | 分类器单测 + 状态机二次防线测试 + 完整 `InstitutionIntegration` + `InstitutionTaskStore` + SQLite 集成测试全覆盖：T01–T15、T16–T24 另有逐编号完整链路矩阵断言任务终态、错误码与精确原因码；T25–T35 由集成用例覆盖（含 T33 真实 `service.recover`、T34 真实 `service.recheckUnconfirmedStops`、T35 正常/恢复/停止复核一致性） |
+| 交叉场景 A–D | A：`INFO start` + 模型称未查到 → `UNKNOWN` + `INSTITUTION_RESULT_UNVERIFIED` + `evidenceCount=0` + `QUERY_SCRIPT_PROGRESS_ONLY`；B：`success:true` 内嵌 `tradeStatus:FAILED/E02` → `SUCCEEDED`；C：第一次 `status:failed` 第二次成功 → `SUCCEEDED`，`ignoredTools` 保留首次 `QUERY_SCRIPT_EXECUTION_FAILED`，`promptCount=1`；D：公管目录子会话含成功 DBHub → `UNKNOWN` + `CHILD_SESSION_DIRECTORY_MISMATCH`，且跨场景子会话消息未被读取 |
+| 审核 3.3 四个反例端到端 | 仅 `INFO start`、仅 `INFO connecting...`、重复 `false/true/false`、>32KB 长日志末尾 `success:false` 全部 `UNKNOWN` + `INSTITUTION_RESULT_UNVERIFIED` |
+| 未在本机执行/通过的项及原因 | ① `test:embed:ui` 及 Chromium 浏览器用例：本机 `~/Library/Caches/ms-playwright` 缺少 Chromium 二进制（已实测确认），由 Windows CI `Verify standalone configuration in Windows Chromium` 步骤覆盖；② 真实 Windows PowerShell（`pwsh`）调用 Python：本机无 `pwsh` 二进制（已实测确认），PowerShell 命令文本已按 `powershell` 工具分类与端到端验证，真实 `pwsh` 语法下 Python 脚本输出行为需在 Windows 内网或目标机复核，未将文本测试伪称为 PowerShell 实机执行；Windows CI 的 `pwsh` 打包与 CMD 启动冒烟步骤会在 Windows 实机运行；③ Windows 专属路径跳过项：macOS 下 `test:chat` 中 1 项既有 Windows 专项跳过，Windows CI 实机运行。 |
+| Windows 离线包构建 / CMD 启动冒烟 | 本机为 macOS 无法构建 Windows 原生离线 ZIP；已提交后由 GitHub Actions Windows 工作流构建，包含解压后逐文件 SHA256 校验、精简依赖后 `test:sqlite`/`smoke:local`、真实 `cmd.exe` 启动 `启动工作台.cmd` 并校验 `/`、`/config`、`/institution-tasks`、`/embed/institution-message` 四个页面与静态资源（对应步骤结果见最终交付说明） |
+
+### 9.8 内网部署与验收说明
+
+1. **离线包与 Commit 对应关系**：Windows 离线包来自分支 `feature/workbench-stability-phase1` 本轮最新 Commit 触发的 GitHub Actions 工作流 `Workbench Windows Offline Download`（Artifact 名称 `codea-workbench-windows-offline`，`OFFLINE-MANIFEST.json` 内含精确 `commit` 字段；具体下载链接、Run ID、Artifact ID 与 ZIP/包 SHA256 见提交审核回复）。
+2. **是否需要配置/改动变更（明确逐项回答）**：
+   - **是否新增环境变量**：**否**。仅沿用既有三个可选变量（`HARNESS_INSTITUTION_QUERY_SCRIPTS`、`HARNESS_INSTITUTION_QUERY_MCP_TOOLS`、`HARNESS_INSTITUTION_QUERY_COMMANDS`）。
+   - **是否修改现有启动方式**：**否**。仍解压 ZIP 后运行 `启动工作台.cmd "D:\teamai"`。
+   - **是否修改现有 Skill**：**否**。Skill 的排查流程与 Prompt 模板不要求修改。
+   - **是否必须修改现有 Python 脚本**：**不强制修改所有脚本**。平台内置旧契约兼容（见下），仅当某脚本目前只打印 `INFO start`/`INFO connecting...` 等纯日志或无任何结果特征的普通文本就退出时，需要让该脚本输出真实查询结果（或按下条配置脚本名），否则平台按证据真实性要求不再把「有日志」当作「查询成功」。
+3. **原有内网 Python 脚本兼容策略**：
+   - 明确成功旧信封直接兼容：`{"success":true,...}`、`{"ok":true,...}`、`{"status":"success"}`（含 `completed/succeeded/ok`）；
+   - 无信封但含业务结果负载的顶层 JSON 兼容：`{"records":[...]}`、`{"data":[...]}`、`{"rows":[...]}`、`{"items":[...]}` 等业务字段（数组非空或为空均可，空数组及 `recordCount:0` 判为 `VERIFIED_EMPTY_RESULT`，同样支持「查询成功但无数据」）；顶层数组 `[{...}]` 或 `[]` 也支持；
+   - 纯文本明确结果语义兼容：非日志行中出现明确计数（如 `查询到 N 条`/`共查询到 N 条`）或明确无数据表述（如 `未查询到匹配报文`）可识别；
+   - 明确不支持为证据的情况：`queryExecuted:false`/`skipped:true` 优先排除；只有启动/连接/进度日志；只有无业务特征的普通文本（如末尾 `done`）；被截断且末尾契约不完整；`false → true → false` 的最后一次结果以失败为准（内部重试最终成功为 `...false` 后接最后一次 `{"success":true}` 则采纳）。
+4. **如何配置现有 Python 查询脚本名称**：
+   - 若脚本文件名本身含 `query`/`search`/`fetch`/`inspect`/`trace`/`lookup`（如 `query_message.py`、`queryPacket.py`），无需配置即可识别；
+   - 若脚本名为内部自定义名称（如 `msg_detail.py`、`report_check.py`），在启动服务前设置环境变量 `HARNESS_INSTITUTION_QUERY_SCRIPTS`，多个名称或路径后缀用英文逗号分隔，例如：
+     `set HARNESS_INSTITUTION_QUERY_SCRIPTS=msg_detail.py,scripts/report_check`（支持省略 `.py` 或配置相对路径后缀；CMD 永久生效可用系统环境变量配置后重启 C 服务）；
+   - 非 Python 的内部只读查询命令可用 `HARNESS_INSTITUTION_QUERY_COMMANDS` 配置命令前缀（如 `query-cli --mode packet`），但它同样必须通过上述 L2 分支与 L3 输出契约校验，只配置前缀不会让 `INFO` 日志变成查询证据；
+   - 自定义 MCP 工具必须用 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS` 显式配置工具名（R14-5 规则不变）。
+5. **如何在任务管理页面核查查询证据**：
+   - 打开 `http://<主机>:<端口>/institution-tasks`（默认 4176），找到目标任务查看「查询证据诊断」区域；
+   - 核对 `observedTools`（观测到的工具）与 `successfulTools`：若 Bash 在 `successfulTools` 中说明 L1/L2 进程退出码为 0；若 `recognizedQueryTools` 为空则看 `ignoredTools` 中的 `{name, reason}` 定位具体环节；`child_session` 条目表示子会话归属被拦截；`rejectionReason` 为 `QUERY_EVIDENCE_MISSING` 说明最终因缺有效查询证据落 UNKNOWN。
+6. **再次出现 `QUERY_EVIDENCE_MISSING` 时的具体诊断步骤**：
+
+| 步骤 | 页面 `ignoredTools.reason` 现象 | 现场含义与处置建议 |
+| --- | --- | --- |
+| 1 | `TOOL_FAILED` 或 `QUERY_SCRIPT_EXECUTION_FAILED` | L1/L2 脚本确实执行失败。到该 Session 工作目录手动复跑脚本（不带敏感凭据落库），检查数据库/HTTP 连通性、超时与脚本异常栈 |
+| 2 | `QUERY_COMMAND_BRANCH_UNCERTAIN` | 模型生成了含 `||` 或前置非目录切换命令的 `&&` 条件链，脚本可能被短路跳过。优化 Skill 提示引导模型使用 `python <脚本>` 或 `cd <目录> && python <脚本>`，避免 `... \|\| python ...` |
+| 3 | `QUERY_SCRIPT_PROGRESS_ONLY` | 脚本退出码 0 但只输出 `INFO start`/`connecting`/`queryExecuted:false`。检查脚本是否在初始化后提前 `return`、是否未进入查询分支、连接数据库失败被吞异常后未打印失败信封 |
+| 4 | `QUERY_SCRIPT_NO_OUTPUT` | 脚本退出码 0 但无任何输出。检查脚本 main 入口是否被调用、是否将结果写到了文件而非 stdout |
+| 5 | `QUERY_SCRIPT_OUTPUT_UNVERIFIED` | 脚本有非空输出但无明确契约（或 `python q.py; echo done` 输出 `done`）。在脚本末尾输出标准 JSON 信封 `{"success":true,"queryExecuted":true,"recordCount":N,"data":[...]}`（无数据时 `data:[]`），或显式配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS` |
+| 6 | `QUERY_OUTPUT_TRUNCATED` | OpenCode 工具输出被截断且末尾契约不完整，或 stdout 尾部存在未闭合 JSON。建议脚本最后单独一行输出紧凑结果摘要 JSON（避免巨型报文占满尾部窗口） |
+| 7 | `CHILD_SESSION_*_MISMATCH` | 子会话目录不在当前机构场景目录下（如委派到了公管目录）、`parentID` 不符或属于历史轮次。确认 Subagent 在机构场景目录内运行，不要跨业务场景委派查询 |
+| 8 | `MCP_TOOL_NOT_QUERY` / `METADATA_LOOKUP_ONLY` | 使用了未配置的自定义 MCP 或只做了表结构检索。配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`；仅 `search_objects` 不算业务数据查询 |

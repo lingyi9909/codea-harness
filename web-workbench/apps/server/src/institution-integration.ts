@@ -340,6 +340,7 @@ export class InstitutionIntegration {
       note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
       stopSignal: this.stop.signal,
       workspace: this.deps.workspace,
+      sceneDirectory: this.currentConfig?.binding.directory,
       fingerprint: this.currentConfig?.fingerprint ?? '',
       maxConcurrency: this.tasks.concurrency(),
       onDispatchStart: taskId => this.recoveryReserved.add(taskId),
@@ -659,6 +660,8 @@ export class InstitutionIntegration {
             ...(toolInput !== undefined ? {toolInput} : {}),
             ...(typeof data.executed === 'boolean' ? {executed: data.executed} : {}),
             ...(typeof exitCodeRaw === 'number' ? {exitCode: exitCodeRaw} : {}),
+            ...((metadata?.truncated === true || metadata?.outputTruncated === true ||
+              data.truncated === true) ? {outputTruncated: true} : {}),
             ...(textFromEventContent(data.content) !== undefined
               ? {toolOutputText: textFromEventContent(data.content)} : {}),
             error: data.error,
@@ -843,6 +846,8 @@ export class InstitutionIntegration {
       note: (taskId, eventType, level, detail) => this.note(taskId, eventType, level, detail),
       stopSignal: this.stop.signal,
       workspace: this.deps.workspace,
+      sceneDirectory: this.currentConfig?.binding.directory,
+      fingerprint: this.currentConfig?.fingerprint,
       onUnconfirmedStop: (taskId, sessionID, reason) =>
         this.registerUnconfirmedStop(taskId, sessionID, reason),
       onRelease: () => this.pump(),
@@ -907,6 +912,7 @@ export class InstitutionIntegration {
   async readStatusSnapshot(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     sessionID: string,
+    options?: {expectedDirectory?: string; submittedAt?: number},
   ): Promise<{
     active: Record<string, unknown>;
     inboxCount: number;
@@ -915,7 +921,13 @@ export class InstitutionIntegration {
     forms: readonly PendingForm[];
     formCheckUnavailable: boolean;
     childSessions: Awaited<ReturnType<typeof readVerifiedChildMessages>>;
+    childRejections: string[];
   }> {
+    // R14-7：子会话边界优先使用任务实际场景目录（prepared.binding.directory），
+    // 仅在直接单元测试未传参时回退当前有效场景绑定目录，绝不优先退回工作台启动根目录。
+    const expectedDirectory = options?.expectedDirectory?.trim() ||
+      this.currentConfig?.binding.directory || this.deps.workspace;
+    const childRejections: string[] = [];
     const [active, inbox, messages, permissionsPending, formResult, childSessions] =
       await Promise.all([
         client.session.active(),
@@ -923,7 +935,11 @@ export class InstitutionIntegration {
         client.message.list({sessionID, order: 'desc', limit: 100}),
         client.permission.list({sessionID}),
         this.readNativeForms(client, sessionID),
-        readVerifiedChildMessages(client, sessionID, {expectedDirectory: this.deps.workspace}),
+        readVerifiedChildMessages(client, sessionID, {
+          expectedDirectory,
+          ...(options?.submittedAt !== undefined ? {submittedAt: options.submittedAt} : {}),
+          onReject: reason => childRejections.push(reason),
+        }),
       ]);
     return {
       active,
@@ -933,6 +949,7 @@ export class InstitutionIntegration {
       forms: formResult.forms,
       formCheckUnavailable: formResult.unavailable,
       childSessions,
+      childRejections,
     };
   }
 

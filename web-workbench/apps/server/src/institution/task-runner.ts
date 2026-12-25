@@ -53,6 +53,8 @@ type Snapshot = {
   formCheckUnavailable: boolean;
   /** R14-2：已按 parentID 链与目录核验的子会话快照，用于补偿主会话未直接执行的查询证据。 */
   childSessions?: readonly ChildSessionMessages[];
+  /** R14-7：子会话归属核验被拒绝的具体原因码（目录/归属/轮次），用于可追踪诊断。 */
+  childRejections?: readonly string[];
 };
 
 /** 由 InstitutionIntegration 提供的运行时宿主能力，避免本模块持有全局状态。 */
@@ -78,7 +80,11 @@ export type TaskRunnerHost = {
     observedFailures: Set<string>,
   ): void;
   readMessageBaseline(client: NativeClient, sessionID: string): Promise<Set<string>>;
-  readStatusSnapshot(client: NativeClient, sessionID: string): Promise<Snapshot>;
+  readStatusSnapshot(
+    client: NativeClient,
+    sessionID: string,
+    options?: {expectedDirectory?: string; submittedAt?: number},
+  ): Promise<Snapshot>;
   verifyExecutionConfig(
     client: NativeClient,
     expectedFingerprint: string | null | undefined,
@@ -159,17 +165,19 @@ function beginRound(
   sessionID: string,
   baselineMessageIds: ReadonlySet<string>,
   queryPolicy?: QueryEvidencePolicy,
-): InstitutionExecutionState {
+  sceneDirectory?: string,
+): {state: InstitutionExecutionState; submittedAt: number} {
   const state = new InstitutionExecutionState();
   const baseline: RoundBaseline = {
     sessionID,
     submittedAt: Date.now(),
     baselineMessageIds,
     baselineEventIds: new Set(host.recentNativeTerminal.keys()),
+    ...(sceneDirectory ? {expectedDirectory: sceneDirectory} : {}),
   };
   state.beginRound(baseline, queryPolicy ? {queryPolicy} : {});
   host.roundStates.set(sessionID, state);
-  return state;
+  return {state, submittedAt: baseline.submittedAt};
 }
 
 /** 第 4 步：投递 Prompt；原生 HTTP 4xx 由调用方按确定拒绝分类。 */
@@ -242,6 +250,8 @@ async function waitForOutcome(
   usingEvents: boolean,
   reportedToolFailures: Set<string>,
   definiteFailure: {value: boolean},
+  sceneDirectory: string,
+  submittedAt: number,
 ): Promise<string> {
   const end = Date.now() + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
   let consecutivePollErrors = 0;
@@ -263,7 +273,7 @@ async function waitForOutcome(
   while (!host.isClosed() && Date.now() < end) {
     let snapshot: Snapshot;
     try {
-      snapshot = await host.readStatusSnapshot(client, sessionID);
+      snapshot = await host.readStatusSnapshot(client, sessionID, {expectedDirectory: sceneDirectory, submittedAt});
       if (consecutivePollErrors > 0) {
         host.note(task.id, DIAGNOSTIC_EVENT.STATUS_READ_RECOVERED);
       }
@@ -309,6 +319,7 @@ async function waitForOutcome(
       // 状态机幂等返回的无答案结论会导致任务死等到十分钟超时。
       formCheckUnavailable: snapshot.formCheckUnavailable,
       childSessions: snapshot.childSessions ?? [],
+      childRejections: snapshot.childRejections ?? [],
     };
     const assessment = state.observeSnapshot(facts);
     // P0-5：新旧判定并行采样只写一次诊断；差异以 WARN 标记，便于持续校准业务契约。
@@ -423,7 +434,8 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
       const baselineMessageIds = hadExistingSession
         ? await host.readMessageBaseline(client, sessionId)
         : new Set<string>();
-      const state = beginRound(host, sessionId, baselineMessageIds, prepared.queryPolicy);
+      const {state, submittedAt} = beginRound(
+        host, sessionId, baselineMessageIds, prepared.queryPolicy, prepared.binding.directory);
       accepted = true;
       try {
         await deliverPrompt(host, task, client, sessionId, prepared.skill);
@@ -437,7 +449,7 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
         throw error;
       }
       return waitForOutcome(host, task, client, sessionId, state, usingEvents,
-        reportedToolFailures, definiteFailure);
+        reportedToolFailures, definiteFailure, prepared.binding.directory, submittedAt);
     });
     if (!host.isClosed()) {
       host.tasks.finish(task.id, 'SUCCEEDED', answer, null);

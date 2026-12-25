@@ -10,7 +10,7 @@
  */
 import type {SnapshotMessage} from './result-evidence.ts';
 import {
-  TOOL_IGNORE_REASON,
+  CHILD_SESSION_DIAGNOSTIC_NAME,
   type EvidenceSource,
   type IgnoredToolDiagnostic,
   type QueryEvidenceDiagnostics,
@@ -56,6 +56,8 @@ export class ToolEvidenceAccumulator {
   private eventRecords = new Map<string, RecordEntry>();
   private snapshotRecords = new Map<string, RecordEntry>();
   private subagentRecords = new Map<string, RecordEntry>();
+  /** 非单个工具维度的拒绝原因（如子会话目录/归属/轮次不符），统一在 ignoredTools 中可追踪。 */
+  private contextRejections = new Set<string>();
 
   constructor(policy: QueryEvidencePolicy = defaultQueryEvidencePolicy()) {
     this.policy = policy;
@@ -65,6 +67,12 @@ export class ToolEvidenceAccumulator {
     this.eventRecords.clear();
     this.snapshotRecords.clear();
     this.subagentRecords.clear();
+    this.contextRejections.clear();
+  }
+
+  /** 设置本轮上下文级拒绝原因（由状态机基于统一归属核验结果写入，每次快照重建覆盖）。 */
+  setContextRejections(reasons: Iterable<string>): void {
+    this.contextRejections = new Set(reasons);
   }
 
   private static keyOf(observation: ToolObservation, scope = ''): string {
@@ -86,7 +94,7 @@ export class ToolEvidenceAccumulator {
       // 事件先记录工具名（input.started/called）后收到 success 时，保留已知的工具输入；
       // 但明确的脚本失败/分支不确定结论不允许被无参数事件覆盖回成功。
       ...(previous?.classification.isQuery && !classification.isQuery &&
-        classification.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED &&
+        classification.reason === 'QUERY_SCRIPT_NOT_RECOGNIZED' &&
         !observation.input
         ? {classification: previous.classification}
         : {}),
@@ -205,6 +213,13 @@ export class ToolEvidenceAccumulator {
         if (!ignoredMap.has(ignoredKey)) {
           ignoredMap.set(ignoredKey, {name: classification.toolName, reason: classification.reason});
         }
+      }
+    }
+
+    for (const reason of this.contextRejections) {
+      const ignoredKey = CHILD_SESSION_DIAGNOSTIC_NAME + ':' + reason;
+      if (!ignoredMap.has(ignoredKey)) {
+        ignoredMap.set(ignoredKey, {name: CHILD_SESSION_DIAGNOSTIC_NAME, reason});
       }
     }
 

@@ -44,6 +44,8 @@ import {
   legacyBusinessOutcome,
   parseBusinessContract,
 } from './business-contract.ts';
+import {isWithinSceneDirectory} from './child-session-reader.ts';
+import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
 
 export type NativeEventInput = {
   id?: string;
@@ -56,6 +58,8 @@ export type NativeEventInput = {
   toolInput?: unknown;
   /** 仅在内存中供脚本成败判断使用，绝不写入诊断事件。 */
   toolOutputText?: string;
+  /** 原生 metadata 携带的截断标记（供脚本输出契约区分截断不可核验）。 */
+  outputTruncated?: boolean;
   exitCode?: number | null;
   executed?: boolean;
   error?: unknown;
@@ -99,10 +103,13 @@ export type SnapshotFacts = {
    */
   childSessions?: ReadonlyArray<{
     sessionID: string;
+    parentSessionID?: string;
     createdAt?: number;
     directory?: string;
     messages: readonly SnapshotMessage[];
   }>;
+  /** 宿主读取器已核验并拒绝的子会话原因码（如目录不符、跨轮次），并入诊断可追踪。 */
+  childRejections?: readonly string[];
 };
 
 /** 每轮开始时由 Service 捕获的投递前基线；原 Session ID 不改变。 */
@@ -111,6 +118,8 @@ export type RoundBaseline = {
   submittedAt: number;
   baselineMessageIds: ReadonlySet<string>;
   baselineEventIds: ReadonlySet<string>;
+  /** R14-7：本任务实际生效的场景目录（非工作台启动根目录），用于子会话边界复核。 */
+  expectedDirectory?: string;
 };
 
 export type OutcomeAssessment = {
@@ -161,6 +170,9 @@ export class InstitutionExecutionState {
   private readonly pendingToolInputs = new Map<string, {name?: string; input?: unknown}>();
   /** 经宿主归属核验且在本轮时间窗内的子会话 ID，允许其原生工具事件参与判定。 */
   private readonly childSessionIDs = new Set<string>();
+  /** 本轮实际生效的场景目录边界与子会话拒绝原因（供 queryDiagnostics 输出一致）。 */
+  private expectedSceneDirectory: string | undefined;
+  private lastChildRejections: string[] = [];
   private terminal: TerminalDecision | undefined;
   private roundFailedCode: string | undefined;
   private roundSucceeded = false;
@@ -181,6 +193,8 @@ export class InstitutionExecutionState {
       options.queryPolicy ?? defaultQueryEvidencePolicy());
     this.pendingToolInputs.clear();
     this.childSessionIDs.clear();
+    this.expectedSceneDirectory = baseline.expectedDirectory?.trim() || undefined;
+    this.lastChildRejections = [];
     this.terminal = undefined;
     this.roundFailedCode = undefined;
     this.roundSucceeded = false;
@@ -317,6 +331,7 @@ export class InstitutionExecutionState {
       toolCallId: event.toolCallId,
       toolInput,
       toolOutputText: event.toolOutputText,
+      outputTruncated: event.outputTruncated,
       exitCode: event.exitCode,
       executed: event.executed,
       status,
@@ -328,6 +343,7 @@ export class InstitutionExecutionState {
 
   /** 供任务执行器读取当前最新查询证据诊断（七个标准字段）。 */
   queryDiagnostics(): QueryEvidenceDiagnostics {
+    this.accumulator.setContextRejections(this.lastChildRejections);
     return this.accumulator.summarize().diagnostics;
   }
 
@@ -351,16 +367,28 @@ export class InstitutionExecutionState {
     this.accumulator.recordSnapshot(roundMessages, baselineIds);
     this.accumulator.beginSubagentRefresh();
     this.childSessionIDs.clear();
+    // 状态机对子会话再做一次与读取器相同的场景目录、归属字段与投递时间窗复核（纵深防御）。
+    const childRejections = new Set<string>(facts.childRejections ?? []);
     for (const child of facts.childSessions ?? []) {
-      if (!child?.sessionID || child.sessionID === this.baseline.sessionID ||
-        (typeof child.createdAt === 'number' &&
-          child.createdAt < this.baseline.submittedAt - EVENT_TIME_SKEW_MS)) {
+      if (!child?.sessionID || child.sessionID === this.baseline.sessionID) {
+        continue;
+      }
+      if (typeof child.createdAt === 'number' &&
+        child.createdAt < this.baseline.submittedAt - EVENT_TIME_SKEW_MS) {
+        childRejections.add(TOOL_IGNORE_REASON.CHILD_SESSION_ROUND_MISMATCH);
+        continue;
+      }
+      if (this.expectedSceneDirectory &&
+        !isWithinSceneDirectory(this.expectedSceneDirectory, child.directory)) {
+        childRejections.add(TOOL_IGNORE_REASON.CHILD_SESSION_DIRECTORY_MISMATCH);
         continue;
       }
       this.childSessionIDs.add(child.sessionID);
       this.accumulator.recordSubagentSnapshot(
         child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS);
     }
+    this.lastChildRejections = [...childRejections];
+    this.accumulator.setContextRejections(this.lastChildRejections);
     const toolSummary = this.accumulator.summarize();
 
     const formCode = this.detectFormBlock(facts.forms);
@@ -664,6 +692,8 @@ export class InstitutionExecutionState {
     this.accumulator.reset();
     this.pendingToolInputs.clear();
     this.childSessionIDs.clear();
+    this.expectedSceneDirectory = undefined;
+    this.lastChildRejections = [];
     this.terminal = undefined;
     this.roundFailedCode = undefined;
     this.roundSucceeded = false;

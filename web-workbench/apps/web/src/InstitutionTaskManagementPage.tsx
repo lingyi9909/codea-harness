@@ -108,8 +108,11 @@ const ignoredToolReasonLabels:Record<string,string>={
   QUERY_SCRIPT_NOT_RECOGNIZED:'Shell 命令未命中已识别的 Python 查询脚本或已配置查询命令',
   SCRIPT_HELP_ONLY:'仅查看脚本帮助信息，未实际执行查询',
   QUERY_SCRIPT_EXECUTION_FAILED:'脚本输出契约报告失败（Traceback 或 status:failed/error、success:false、ok:false 信封），即使进程退出码为 0 也不采纳；业务明细里的交易失败记录不受影响',
-  QUERY_SCRIPT_OUTPUT_UNVERIFIED:'脚本进程退出码为 0，但 stdout 为空，未获取到可核验的输出契约或查询结果，不能仅凭脚本名认定查询成功',
-  QUERY_COMMAND_BRANCH_UNCERTAIN:'复合命令存在条件分支（如 || 短路或非目录切换后的 &&），无法确认查询脚本已实际执行，不凭命令文本认定成功',
+  QUERY_SCRIPT_NO_OUTPUT:'查询脚本未返回任何内容（进程退出码为 0 也不能仅凭脚本名认定查询成功）',
+  QUERY_SCRIPT_PROGRESS_ONLY:'仅返回脚本启动、连接、初始化等运行过程信息，或声明 queryExecuted:false，未取得业务查询结果',
+  QUERY_SCRIPT_OUTPUT_UNVERIFIED:'脚本有非空输出但无法正向确认属于有效查询结果（非明确成功契约或业务数据），不采纳',
+  QUERY_OUTPUT_TRUNCATED:'查询脚本输出被截断且末尾未能确认完整结果契约，无法完整核验',
+  QUERY_COMMAND_BRANCH_UNCERTAIN:'复合命令存在条件分支（如 || 短路、多段 && 条件链或兜底命令），无法确认查询脚本已实际执行，不凭命令文本认定成功',
   TOOL_FAILED:'工具或命令执行失败（工具状态为失败，或进程返回非零退出码）',
   TOOL_NOT_COMPLETED:'工具已调用但尚未完成执行',
   TOOL_NOT_EXECUTED:'工具未实际执行（可能被执行权限规则拦截）',
@@ -118,6 +121,9 @@ const ignoredToolReasonLabels:Record<string,string>={
   METADATA_LOOKUP_ONLY:'仅检索数据库表结构或元数据，未查询业务数据',
   ORCHESTRATION_WRAPPER_ONLY:'子 Agent / 编排工具本身不计入证据，需核验其归属子会话内的实际查询工具',
   TOOL_NAME_UNKNOWN:'工具名称缺失或格式异常，无法识别',
+  CHILD_SESSION_DIRECTORY_MISMATCH:'子会话不属于当前实际场景目录（含跨公管/机构场景目录、目录缺失或超出下级目录边界），已拒绝采纳',
+  CHILD_SESSION_OWNER_MISMATCH:'子会话归属元数据或 parentID 父子链与当前任务不一致，已拒绝采纳',
+  CHILD_SESSION_ROUND_MISMATCH:'子会话创建时间早于本轮任务投递时间，不属于当前执行轮次，已拒绝采纳',
 };
 const rejectionReasonLabels:Record<string,string>={
   NONE:'已通过业务查询证据校验',

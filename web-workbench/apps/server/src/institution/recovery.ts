@@ -27,8 +27,13 @@ import {RECOVERY_PHASE, type RecoveryPhase} from './startup.ts';
 import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
 import {interruptAndVerifyStop} from './native-stop.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
-import {readVerifiedChildMessages} from './child-session-reader.ts';
+import {isSameSceneDirectory, readVerifiedChildMessages} from './child-session-reader.ts';
 import {serializeQueryEvidenceDiagnostics} from './query-evidence.ts';
+import {
+  CHILD_SESSION_DIAGNOSTIC_NAME,
+  TOOL_IGNORE_REASON,
+  type QueryEvidenceDiagnostics,
+} from './query-evidence-diagnostics.ts';
 import type {InstitutionTaskStore,TaskRow} from '../institution-task-store.ts';
 import type {chatConnection} from '../modules/chat/connection.ts';
 
@@ -84,8 +89,12 @@ export type RecoveryContext = {
   nativeConnection: () => Promise<NativeClient>;
   note: (taskId: string, eventType: string, level?: 'INFO' | 'WARN' | 'ERROR', detail?: string) => void;
   stopSignal: AbortSignal;
-  /** R14-7：场景工作目录；恢复与停止复核必须传入，与正常执行 readStatusSnapshot 保持一致。 */
+  /** 工作台启动根目录（仅作诊断上下文，绝不作为子会话证据边界）。 */
   workspace?: string;
+  /** R14-7：当前有效场景绑定目录（prepared/currentConfig.binding.directory），恢复与停止复核共用。 */
+  sceneDirectory?: string;
+  /** 当前有效执行配置指纹：传入时校验 row.fingerprint 一致性，配置漂移不落任何跨配置证据。 */
+  fingerprint?: string;
   /** 停止无法确认时保留安全并发占位，交由运行期低频复核或下次启动继续对账（R3/R5）。 */
   onUnconfirmedStop?: (taskId: string, sessionID: string, reason: string) => void;
 };
@@ -141,8 +150,22 @@ async function readOptionalForms(
   }
 }
 
+/** 生成仅含固定工具标识与归属原因码的诊断 JSON（用于恢复前归属拒绝诊断）。 */
+function childMismatchDiagnostic(reason: string): string {
+  const diagnostics: QueryEvidenceDiagnostics = {
+    observedTools: [],
+    successfulTools: [],
+    recognizedQueryTools: [],
+    ignoredTools: [{name: CHILD_SESSION_DIAGNOSTIC_NAME, reason}],
+    evidenceSource: [],
+    evidenceCount: 0,
+    rejectionReason: 'QUERY_EVIDENCE_MISSING',
+  };
+  return serializeQueryEvidenceDiagnostics(diagnostics);
+}
+
 /**
- * 对可能已投递的任务执行原 Session 只读对账。
+ * 对可能已投递的任务执行原 Session 只读对账（重启恢复与停止复核 recheckUnconfirmedStops 共用本入口）。
  * 禁止在此方法内调用 session.prompt() 或 session.create()。
  */
 export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryContext): Promise<boolean> {
@@ -154,34 +177,57 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
   }
   let unconfirmed = false;
   await context.execution.run(row.id, async () => {
+    if (row.fingerprint && context.fingerprint && row.fingerprint !== context.fingerprint) {
+      // 配置漂移（含场景目录/Skill/模型/权限变更）：已投递任务只读落 UNKNOWN，绝不扩大范围采证据。
+      context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      return;
+    }
     const client = await context.nativeConnection();
     const native = await client.session.get({sessionID}).catch(() => undefined);
+    const scenarioTag = native?.metadata?.harnessScenario;
     if (!native || native.metadata?.harnessOwner !== row.id ||
-      native.metadata?.harnessIntegration !== 'platform-b') {
-      // 404、身份不符或连接不可核实：保持 UNKNOWN，禁止重发 Prompt。
+      native.metadata?.harnessIntegration !== 'platform-b' ||
+      (scenarioTag !== undefined && scenarioTag !== 'institution-message-inspection')) {
+      // 404、身份不符、场景归属不符或连接不可核实：保持 UNKNOWN，禁止重发 Prompt。
       context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
       context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'ORIGINAL_SESSION_UNVERIFIABLE');
+      context.note(row.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC, 'WARN',
+        childMismatchDiagnostic(TOOL_IGNORE_REASON.CHILD_SESSION_OWNER_MISMATCH));
       return;
     }
     context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_DISPATCHED, 'INFO');
 
     const submittedAt = row.prompt_sent_at ?? row.created_at;
-    // R14-7：优先使用服务场景工作目录；缺省时回退原根 Session 的 location.directory，绝不省略目录校验。
+    // R14-7 第二轮：优先以「已核验归属的原根 Session 实际 location.directory」作为本任务场景边界；
+    // 若当前有效场景目录已知，必须与之一致（防配置漂移）；绝不使用启动根目录 context.workspace 扩大边界。
     const nativeDirectory = (native as {location?: {directory?: unknown}}).location?.directory;
-    const expectedDirectory = context.workspace ??
-      (typeof nativeDirectory === 'string' ? nativeDirectory : '');
+    const verifiedRootDirectory = typeof nativeDirectory === 'string' ? nativeDirectory.trim() : '';
+    const sceneDrifted = !verifiedRootDirectory || Boolean(context.sceneDirectory?.trim()) &&
+      !isSameSceneDirectory(verifiedRootDirectory, context.sceneDirectory);
+    if (sceneDrifted) {
+      context.tasks.markUnknownRecovery(row.id,
+        verifiedRootDirectory ? INSTITUTION_ERROR_CODE.RECOVERY_DRIFT : INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+      context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', 'SCENE_DIRECTORY_MISMATCH');
+      context.note(row.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC, 'WARN',
+        childMismatchDiagnostic(TOOL_IGNORE_REASON.CHILD_SESSION_DIRECTORY_MISMATCH));
+      return;
+    }
+    const expectedDirectory = verifiedRootDirectory;
     const state = new InstitutionExecutionState();
     state.beginRound({
       sessionID,
       submittedAt,
       baselineMessageIds: new Set<string>(),
       baselineEventIds: new Set<string>(),
+      expectedDirectory,
     });
     // 沿用首次 Prompt 投递时持久化的截止时间，重启不重置十分钟（R5）；
     // 排队等待时间不计入执行超时，故以 prompt_sent_at 为基准。
     const end = submittedAt + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
     let queryEvidenceDiagnosticLogged = false;
     while (!context.stopSignal.aborted && Date.now() < end) {
+      const childRejections: string[] = [];
       const [active, inbox, messages, permissionsPending, formResult, childSessions] =
         await Promise.all([
           client.session.active(),
@@ -189,7 +235,11 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
           client.message.list({sessionID, order: 'desc', limit: 100}),
           client.permission.list({sessionID}),
           readOptionalForms(client, sessionID),
-          readVerifiedChildMessages(client, sessionID, {expectedDirectory, submittedAt}),
+          readVerifiedChildMessages(client, sessionID, {
+            expectedDirectory,
+            submittedAt,
+            onReject: reason => childRejections.push(reason),
+          }),
         ]);
       if (formResult.unavailable) {
         context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
@@ -207,6 +257,7 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         // 恢复对账只读取快照，不订阅原生事件；保留旧版快照等价终态判定能力。
         eventCapability: NATIVE_EVENT_CAPABILITY.UNAVAILABLE,
         childSessions,
+        childRejections,
       });
       // R14-3：恢复路径同样输出结构化查询证据诊断，重启后现场可直接查看识别结果。
       if (assessment.verdict !== EXECUTION_VERDICT.CONTINUE && !queryEvidenceDiagnosticLogged) {
@@ -369,6 +420,9 @@ export async function recoverInstitutionTasks(
     nativeConnection: input.nativeConnection,
     note,
     stopSignal: input.stopSignal,
+    workspace: input.workspace,
+    sceneDirectory: input.sceneDirectory,
+    fingerprint: input.fingerprint,
     onUnconfirmedStop: input.onUnconfirmedStop,
   };
   summary.completion = runBoundedReconciliation(dispatched, recoveryContext, {

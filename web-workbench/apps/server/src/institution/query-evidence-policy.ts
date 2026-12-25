@@ -50,6 +50,8 @@ export type ToolObservation = {
   status?: unknown;
   input?: unknown;
   outputText?: string;
+  /** 原生工具 metadata 或 OpenCode 截断标记：截断且无完整末尾契约时按 QUERY_OUTPUT_TRUNCATED 处理。 */
+  outputTruncated?: boolean;
   exitCode?: number | null;
   executed?: boolean;
   source: EvidenceSource;
@@ -245,7 +247,8 @@ export function classifyToolObservation(
       typeof input?.script === 'string' ? input.script :
       typeof input?.cmd === 'string' ? input.cmd : '';
     const result = classifyShellQueryCommand(
-      {command: rawCommand, outputText: observation.outputText}, policy);
+      {command: rawCommand, outputText: observation.outputText, outputTruncated: observation.outputTruncated},
+      policy);
     return {toolName, ...result};
   }
 
@@ -275,14 +278,32 @@ export function classifyToolObservation(
   return {toolName, succeeded, isQuery: false, reason: TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY};
 }
 
-/** 从消息 part 的 state.content 提取有限长度文本（仅内存判定脚本成败，不入库）。 */
+/**
+ * 从内容块提取有界文本供内存判定：保留头 16KB 与尾 48KB，绝不只截前 8000 字符。
+ * 原因：脚本最终结果契约通常在 stdout 末尾，只取前缀会漏掉末尾的 success:false / 错误信封。
+ */
+const CONTENT_HEAD_CHARS = 16 * 1024;
+const CONTENT_TAIL_CHARS = 48 * 1024;
+
+function boundOutputText(text: string): string {
+  if (text.length <= CONTENT_HEAD_CHARS + CONTENT_TAIL_CHARS) {
+    return text;
+  }
+  return text.slice(0, CONTENT_HEAD_CHARS) + '\n' + text.slice(-CONTENT_TAIL_CHARS);
+}
+
 function extractContentText(content: unknown): string | undefined {
   if (!Array.isArray(content)) {
     return undefined;
   }
   const texts = content.flatMap(item =>
     isRecord(item) && item.type === 'text' && typeof item.text === 'string' ? [item.text] : []);
-  return texts.length ? texts.join('\n').slice(0, 8000) : undefined;
+  return texts.length ? boundOutputText(texts.join('\n')) : undefined;
+}
+
+function readOutputTruncatedFlag(...sources: Array<Record<string, unknown> | undefined>): boolean {
+  return sources.some(source => Boolean(source) &&
+    (source!.truncated === true || source!.outputTruncated === true));
 }
 
 function extractExitCode(source: Record<string, unknown> | undefined): number | null | undefined {
@@ -302,8 +323,9 @@ export function observationFromToolPart(
   const state = isRecord(raw.state) ? raw.state : {};
   const metadata = isRecord(state.metadata) ? state.metadata : undefined;
   const input = state.input !== undefined ? state.input : raw.input;
+  const rawOutputText = typeof state.output === 'string' ? state.output : undefined;
   const outputText = extractContentText(state.content) ??
-    (typeof state.output === 'string' ? state.output : undefined);
+    (rawOutputText !== undefined ? boundOutputText(rawOutputText) : undefined);
   const exitCode = extractExitCode(metadata) ??
     (typeof raw.exitCode === 'number' ? raw.exitCode : undefined);
   const executed = typeof raw.executed === 'boolean' ? raw.executed :
@@ -316,6 +338,8 @@ export function observationFromToolPart(
     status: state.status ?? raw.status,
     input,
     outputText,
+    outputTruncated: readOutputTruncatedFlag(metadata, state, raw) ||
+      (rawOutputText !== undefined && rawOutputText.length > CONTENT_HEAD_CHARS + CONTENT_TAIL_CHARS),
     exitCode,
     executed,
     source,
@@ -331,6 +355,7 @@ export function observationFromNativeEvent(event: {
   toolCallId?: string;
   toolInput?: unknown;
   toolOutputText?: string;
+  outputTruncated?: boolean;
   exitCode?: number | null;
   executed?: boolean;
   status: string;
@@ -341,6 +366,7 @@ export function observationFromNativeEvent(event: {
     status: event.status,
     input: event.toolInput,
     outputText: event.toolOutputText,
+    outputTruncated: event.outputTruncated,
     exitCode: event.exitCode ?? undefined,
     executed: event.executed,
     source,

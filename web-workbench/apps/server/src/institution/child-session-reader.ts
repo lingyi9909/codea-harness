@@ -1,19 +1,22 @@
 /**
- * Subagent 子会话归属读取（R14-2 / R14-7 统一正常执行与恢复/停止复核归属校验）。
+ * Subagent 子会话归属读取（R14-2 / R14-7 第二轮：统一正常执行、重启恢复与停止复核归属规则）。
  *
  * 业务背景：
- * - 主 Agent 可能通过 task/subagent 工具把业务查询委派给子会话执行；
- * - 子会话的查询证据只有在「父子关系链可核验、属于当前任务根会话、目录匹配、处于本轮时间窗」时才允许采纳。
+ * - 工作台启动根目录（如 D:\teamai）下可同时存在机构报文（D:\teamai\institution）、
+ *   公管问题（D:\teamai\public）等多个业务场景目录；
+ * - 子会话证据只允许来自当前任务「实际生效场景目录」（或其合法下级目录），
+ *   绝不能因为同属一个启动根目录就跨场景采纳证据。
  *
- * 安全边界（正常执行、重启恢复、停止复核三条路径统一遵守）：
- * - 只沿 parentID 链向下遍历（BFS，最多 2 层、最多 16 个子会话），绝不按标题或内容猜测归属；
- * - 每条子会话记录都复核其 parentID 等于上游会话 ID，防止客户端忽略过滤参数时串入其他 Session；
- * - expectedDirectory 为必传参数：未传入有效目录、子会话未提供 location.directory、
- *   或目录不在期望工作目录及其子路径内时，一律排除（fail-closed）；
- * - 传入 submittedAt 时，剔除创建时间早于本轮投递时间窗的子会话；
- * - 所有远端读取失败均降级为空列表，不阻断主会话自身的快照核验。
+ * 统一安全边界（本模块是唯一实现，三条路径与状态机共用同一组纯函数）：
+ * 1. 父子链归属：parentID 必须等于当前核验的父会话 ID，杜绝客户端忽略过滤参数串入其他 Session；
+ * 2. 目录归属：expectedDirectory 必传（实际场景目录，非启动根目录），子会话目录必须等于它或位于其下，
+ *    且通过路径段逐级比对（不用字符串 startsWith），兼容盘符/大小写/斜杠/相对路径与 Junction 软链；
+ * 3. 轮次归属：传入 submittedAt 时剔除早于本轮投递时间窗（扣时钟容差）的历史子会话；
+ * 4. 拒绝可追踪：通过 onReject 回调上报具体原因码，不读取被拒绝子会话的消息内容。
  */
-import {isAbsolute, relative, resolve, sep} from 'node:path';
+import {existsSync, realpathSync} from 'node:fs';
+import {isAbsolute} from 'node:path';
+import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
 
 export type ChildSessionMessages = {
@@ -23,6 +26,23 @@ export type ChildSessionMessages = {
   directory?: string;
   messages: readonly SnapshotMessage[];
 };
+
+export type ChildRejectReason =
+  | typeof TOOL_IGNORE_REASON.CHILD_SESSION_DIRECTORY_MISMATCH
+  | typeof TOOL_IGNORE_REASON.CHILD_SESSION_OWNER_MISMATCH
+  | typeof TOOL_IGNORE_REASON.CHILD_SESSION_ROUND_MISMATCH;
+
+export type ChildVerificationRule = {
+  expectedParentID: string;
+  /** 实际生效的场景目录（例如 prepared.binding.directory 或已核验根 Session 的 location.directory）。 */
+  expectedDirectory: string;
+  /** 本轮最早允许的子会话创建时间（已扣时钟容差），可选。 */
+  minCreatedAt?: number;
+};
+
+type CandidateCheck =
+  | {ok: true}
+  | {ok: false; reason: ChildRejectReason};
 
 type SessionListItem = {
   id?: string;
@@ -50,35 +70,106 @@ function extractListData(value: unknown): SessionListItem[] {
   return [];
 }
 
-/** 严格目录归属校验：期望目录必填，子会话目录必须显式存在且位于期望目录内（Windows 忽略盘符/路径大小写）。 */
-function withinDirectory(expected: string | undefined, actual: unknown): boolean {
-  if (!expected || !expected.trim() || typeof actual !== 'string' || !actual.trim()) {
+/**
+ * 路径分段规范化（兼容 Windows 盘符/目录大小写、正反斜杠、相对路径以及存在的 Junction/软链）：
+ * - 真实存在且可访问的本地绝对路径先用 realpath 解开 Junction/软链，防止链接跨目录逃逸；
+ * - 模拟测试或不可访问路径退回纯词法规范化（解析 . 与 ..），不抛异常；
+ * - Windows 盘符路径统一忽略大小写比较（无论测试运行在 Windows 还是 macOS/Linux）。
+ */
+function normalizeDirectorySegments(dirPath: string | undefined): string[] | null {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) {
+    return null;
+  }
+  const trimmed = dirPath.trim();
+  const driveStyle = /^[A-Za-z]:[\\/]/.test(trimmed);
+  let resolvedPath = trimmed;
+  try {
+    if ((isAbsolute(trimmed) || (driveStyle && process.platform === 'win32')) && existsSync(trimmed)) {
+      resolvedPath = realpathSync.native(trimmed);
+    }
+  } catch {
+    // realpath 失败（如路径不可达）时退回词法规范化，目录边界仍然按段严格比对。
+  }
+  const unified = resolvedPath.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const isDrivePath = /^[A-Za-z]:\//.test(unified);
+  const ignoreCase = process.platform === 'win32' || isDrivePath || driveStyle;
+  const parts: string[] = [];
+  for (const raw of unified.split('/')) {
+    const part = raw.trim() === '.' ? '' : raw;
+    if (!part) {
+      continue;
+    }
+    if (part === '..') {
+      // 到达盘符根或文件系统根后不再向上弹出，保证 `../` 不能逃出根边界。
+      if (parts.length > 0 && parts[parts.length - 1] !== '..' &&
+        !(parts.length === 1 && /^[A-Za-z]:$/.test(parts[0]))) {
+        parts.pop();
+      } else if (!isDrivePath && !unified.startsWith('/')) {
+        parts.push('..');
+      }
+      continue;
+    }
+    parts.push(ignoreCase ? part.toLowerCase() : part);
+  }
+  return parts.length ? parts : null;
+}
+
+/** 判断 target 是否等于 expected 或位于 expected 下级目录（逐级路径段比较，不使用字符串 startsWith）。 */
+export function isWithinSceneDirectory(
+  expected: string | undefined,
+  actual: string | undefined,
+): boolean {
+  const rootSegments = normalizeDirectorySegments(expected);
+  const targetSegments = normalizeDirectorySegments(actual);
+  if (!rootSegments || !targetSegments || targetSegments.length < rootSegments.length) {
     return false;
   }
-  let root = resolve(expected);
-  let target = resolve(actual);
-  if (process.platform === 'win32') {
-    root = root.toLowerCase();
-    target = target.toLowerCase();
+  return rootSegments.every((segment, index) => segment === targetSegments[index]);
+}
+
+/** 判断两个目录是否指向同一场景目录（规范化后完全相同）。 */
+export function isSameSceneDirectory(a: string | undefined, b: string | undefined): boolean {
+  return isWithinSceneDirectory(a, b) && isWithinSceneDirectory(b, a);
+}
+
+/**
+ * 子会话候选核验统一入口（读取器、状态机快照复核、原生事件归属共用同一规则）。
+ * 返回具体拒绝原因码，便于在诊断 ignoredTools 中精确展示。
+ */
+export function verifyChildSessionCandidate(
+  child: {id?: unknown; parentID?: unknown; createdAt?: number; directory?: unknown},
+  rule: ChildVerificationRule,
+): CandidateCheck {
+  if (typeof child.id !== 'string' || !child.id || child.parentID !== rule.expectedParentID) {
+    return {ok: false, reason: TOOL_IGNORE_REASON.CHILD_SESSION_OWNER_MISMATCH};
   }
-  const rel = relative(root, target);
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+  if (typeof child.directory !== 'string' ||
+    !isWithinSceneDirectory(rule.expectedDirectory, child.directory)) {
+    return {ok: false, reason: TOOL_IGNORE_REASON.CHILD_SESSION_DIRECTORY_MISMATCH};
+  }
+  if (rule.minCreatedAt !== undefined && typeof child.createdAt === 'number' &&
+    child.createdAt < rule.minCreatedAt) {
+    return {ok: false, reason: TOOL_IGNORE_REASON.CHILD_SESSION_ROUND_MISMATCH};
+  }
+  return {ok: true};
 }
 
 /**
  * 读取根会话直接/间接子会话的消息快照，供统一查询证据聚合器按 SUBAGENT 来源核验。
- * 父子关系与目录归属在本模块统一把关；消息级时间过滤同时由聚合器基于 submittedAt 兜底。
+ * 被拒绝的子会话既不读取消息、也不继续向下扩展其子级，避免跨目录父会话成为桥接跳板。
  */
 export async function readVerifiedChildMessages(
   client: unknown,
   rootSessionID: string,
   options: {
-    /** 期望的场景工作目录（必传）：正常、恢复与停止复核路径统一传入。 */
+    /** 实际生效的场景工作目录（必传，禁止传工作台启动根目录代替场景目录）。 */
     expectedDirectory: string;
     maxSessions?: number;
-    /** 本轮 Prompt 投递时间戳（毫秒），可选用于在读阶段剔除历史旧子会话。 */
+    /** 本轮 Prompt 投递时间戳（毫秒），可选用于剔除历史旧子会话。 */
     submittedAt?: number;
     timeSkewMs?: number;
+    /** 子会话被拒绝时的原因回调（只上报原因码，不含路径或业务内容）。 */
+    onReject?: (reason: ChildRejectReason) => void;
   },
 ): Promise<ChildSessionMessages[]> {
   const typed = client as ChildReaderClient | undefined;
@@ -91,10 +182,9 @@ export async function readVerifiedChildMessages(
   const messageList = typed.message.list;
   const maxSessions = Math.max(1, Math.min(options.maxSessions ?? 16, 32));
   const skewMs = options.timeSkewMs ?? 2000;
-  const minChildCreatedAt = options.submittedAt !== undefined ? options.submittedAt - skewMs : undefined;
+  const minCreatedAt = options.submittedAt !== undefined ? options.submittedAt - skewMs : undefined;
   const result: ChildSessionMessages[] = [];
   const visited = new Set<string>([rootSessionID]);
-  // 队列记录当前父会话 ID 与层级，最多遍历 2 层子会话（子 Agent 再嵌套一层）。
   const queue: Array<{id: string; depth: number}> = [{id: rootSessionID, depth: 0}];
 
   while (queue.length > 0 && result.length < maxSessions) {
@@ -113,15 +203,17 @@ export async function readVerifiedChildMessages(
       if (result.length >= maxSessions) {
         break;
       }
-      if (!child || typeof child.id !== 'string' || !child.id ||
-        child.parentID !== current.id || visited.has(child.id)) {
+      if (!child || typeof child.id !== 'string' || !child.id || visited.has(child.id)) {
         continue;
       }
-      if (!withinDirectory(options.expectedDirectory, child.location?.directory)) {
-        continue;
-      }
-      if (minChildCreatedAt !== undefined && typeof child.time?.created === 'number' &&
-        child.time.created < minChildCreatedAt) {
+      const check = verifyChildSessionCandidate({
+        id: child.id,
+        parentID: child.parentID,
+        ...(typeof child.time?.created === 'number' ? {createdAt: child.time.created} : {}),
+        ...(child.location?.directory !== undefined ? {directory: child.location.directory} : {}),
+      }, {expectedParentID: current.id, expectedDirectory: options.expectedDirectory, minCreatedAt});
+      if (!check.ok) {
+        options.onReject?.(check.reason);
         continue;
       }
       visited.add(child.id);
@@ -133,8 +225,7 @@ export async function readVerifiedChildMessages(
           sessionID: child.id,
           parentSessionID: current.id,
           ...(typeof child.time?.created === 'number' ? {createdAt: child.time.created} : {}),
-          ...(typeof child.location?.directory === 'string'
-            ? {directory: child.location.directory} : {}),
+          ...(typeof child.location?.directory === 'string' ? {directory: child.location.directory} : {}),
           messages,
         });
       } catch {

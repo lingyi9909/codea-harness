@@ -260,7 +260,7 @@ test('R14-2 子会话原生终态事件不提前结束主会话，子会话事�
       sessionID: 'child-1', createdAt: 10050,
       messages: [assistantWithParts('cm', '子会话查询完成', [
         nativeToolPart({name: 'bash', id: 'shared-sub-call',
-          input: {command: 'python scripts/query_message.py'}}),
+          input: {command: 'python scripts/query_message.py'}, text: '{"records":[{"id":"SUB001"}]}'}),
       ], 10225)],
     }],
   });
@@ -276,7 +276,7 @@ test('R14-2 子会话原生终态事件不提前结束主会话，子会话事�
       sessionID: 'child-1', createdAt: 10050,
       messages: [assistantWithParts('cm', '子会话查询完成', [
         nativeToolPart({name: 'bash', id: 'shared-sub-call',
-          input: {command: 'python scripts/query_message.py'}}),
+          input: {command: 'python scripts/query_message.py'}, text: '{"records":[{"id":"SUB001"}]}'}),
       ], 10225)],
     }],
   });
@@ -348,12 +348,14 @@ const SCENARIO_SETUP: Record<E2EScenario, {
   },
   'shell-python': {
     answer: '已完成排查，查到 2 条记录。',
-    parts: [{name: 'shell', id: 'c-sh', input: {command: 'python3 ./scripts/queryPacket.py'}}],
+    parts: [{name: 'shell', id: 'c-sh', input: {command: 'python3 ./scripts/queryPacket.py'},
+      text: '{"records":[{"id":"S1"},{"id":"S2"}]}'}],
     emitSuccessEvent: true,
   },
   'powershell-python': {
     answer: '已完成排查，查到 1 条记录。',
-    parts: [{name: 'powershell', id: 'c-ps', input: {command: 'python.exe scripts\\query_msg.py -Id M9'}}],
+    parts: [{name: 'powershell', id: 'c-ps', input: {command: 'python.exe scripts\\query_msg.py -Id M9'},
+      text: '{"records":[{"id":"M9"}]}'}],
     emitSuccessEvent: true,
   },
   'custom-mcp': {
@@ -461,7 +463,8 @@ async function runEvidenceScenario(scenario: E2EScenario) {
   const subMessages = scenario === 'subagent-query'
     ? [assistantWithParts('sub-final', '子会话完成查询', [
       nativeToolPart({name: 'bash', id: 'sub-bash',
-        input: {command: 'python scripts/query_message.py --msgSn M008'}}),
+        input: {command: 'python scripts/query_message.py --msgSn M008'},
+        text: '{"records":[{"msgSn":"M008"}]}'}),
     ], childCreatedAt)]
     : [];
   let childDiscovered = false;

@@ -38,9 +38,15 @@ export const TOOL_IGNORE_REASON = {
   QUERY_SCRIPT_NOT_RECOGNIZED: 'QUERY_SCRIPT_NOT_RECOGNIZED',
   SCRIPT_HELP_ONLY: 'SCRIPT_HELP_ONLY',
   QUERY_SCRIPT_EXECUTION_FAILED: 'QUERY_SCRIPT_EXECUTION_FAILED',
-  /** 进程退出码为 0，但脚本未输出任何可供核验的内容，不能仅凭脚本名认定查询成功。 */
+  /** 脚本进程退出码 0 但未输出任何内容，不能仅凭脚本名认定查询成功。 */
+  QUERY_SCRIPT_NO_OUTPUT: 'QUERY_SCRIPT_NO_OUTPUT',
+  /** 脚本仅打印启动/连接/进度等运行过程信息，未返回可核验业务结果。 */
+  QUERY_SCRIPT_PROGRESS_ONLY: 'QUERY_SCRIPT_PROGRESS_ONLY',
+  /** 进程退出码为 0，但输出不是可正向确认的业务结果或明确契约，不能认定查询成功。 */
   QUERY_SCRIPT_OUTPUT_UNVERIFIED: 'QUERY_SCRIPT_OUTPUT_UNVERIFIED',
-  /** 复合命令含条件分支（如 || 或非目录切换后的 &&），无法确认查询分支实际执行。 */
+  /** 工具输出被截断且未能从末尾确认最终结果契约。 */
+  QUERY_OUTPUT_TRUNCATED: 'QUERY_OUTPUT_TRUNCATED',
+  /** 复合命令含条件分支（如 || 短路或多段条件链），无法确认查询分支实际执行。 */
   QUERY_COMMAND_BRANCH_UNCERTAIN: 'QUERY_COMMAND_BRANCH_UNCERTAIN',
   TOOL_FAILED: 'TOOL_FAILED',
   TOOL_NOT_COMPLETED: 'TOOL_NOT_COMPLETED',
@@ -51,7 +57,16 @@ export const TOOL_IGNORE_REASON = {
   METADATA_LOOKUP_ONLY: 'METADATA_LOOKUP_ONLY',
   ORCHESTRATION_WRAPPER_ONLY: 'ORCHESTRATION_WRAPPER_ONLY',
   TOOL_NAME_UNKNOWN: 'TOOL_NAME_UNKNOWN',
+  /** 子会话目录不属于当前实际场景目录（含目录缺失或跨场景目录）。 */
+  CHILD_SESSION_DIRECTORY_MISMATCH: 'CHILD_SESSION_DIRECTORY_MISMATCH',
+  /** 子会话归属元数据或 parentID 链与当前任务不一致。 */
+  CHILD_SESSION_OWNER_MISMATCH: 'CHILD_SESSION_OWNER_MISMATCH',
+  /** 子会话创建时间不属于本轮执行时间窗。 */
+  CHILD_SESSION_ROUND_MISMATCH: 'CHILD_SESSION_ROUND_MISMATCH',
 } as const;
+
+/** 子会话未通过归属核验时在 ignoredTools 中使用的固定标识（不计入 observed/recognized 工具）。 */
+export const CHILD_SESSION_DIAGNOSTIC_NAME = 'child_session';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
