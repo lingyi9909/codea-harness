@@ -279,26 +279,17 @@ export function classifyToolObservation(
 }
 
 /**
- * 从内容块提取有界文本供内存判定：保留头 16KB 与尾 48KB，绝不只截前 8000 字符。
- * 原因：脚本最终结果契约通常在 stdout 末尾，只取前缀会漏掉末尾的 success:false / 错误信封。
+ * 从内容块提取原始文本供内存判定。
+ * 文本的有界头尾窗口解析统一由 query-script-output.ts 的 assessScriptOutput 完成，
+ * 此处不在头尾窗口之间插入拼接分隔符，避免把不同位置的内容拼成不存在的完整 JSON。
  */
-const CONTENT_HEAD_CHARS = 16 * 1024;
-const CONTENT_TAIL_CHARS = 48 * 1024;
-
-function boundOutputText(text: string): string {
-  if (text.length <= CONTENT_HEAD_CHARS + CONTENT_TAIL_CHARS) {
-    return text;
-  }
-  return text.slice(0, CONTENT_HEAD_CHARS) + '\n' + text.slice(-CONTENT_TAIL_CHARS);
-}
-
 function extractContentText(content: unknown): string | undefined {
   if (!Array.isArray(content)) {
     return undefined;
   }
   const texts = content.flatMap(item =>
     isRecord(item) && item.type === 'text' && typeof item.text === 'string' ? [item.text] : []);
-  return texts.length ? boundOutputText(texts.join('\n')) : undefined;
+  return texts.length ? texts.join('\n') : undefined;
 }
 
 function readOutputTruncatedFlag(...sources: Array<Record<string, unknown> | undefined>): boolean {
@@ -324,8 +315,7 @@ export function observationFromToolPart(
   const metadata = isRecord(state.metadata) ? state.metadata : undefined;
   const input = state.input !== undefined ? state.input : raw.input;
   const rawOutputText = typeof state.output === 'string' ? state.output : undefined;
-  const outputText = extractContentText(state.content) ??
-    (rawOutputText !== undefined ? boundOutputText(rawOutputText) : undefined);
+  const outputText = extractContentText(state.content) ?? rawOutputText;
   const exitCode = extractExitCode(metadata) ??
     (typeof raw.exitCode === 'number' ? raw.exitCode : undefined);
   const executed = typeof raw.executed === 'boolean' ? raw.executed :
@@ -338,8 +328,9 @@ export function observationFromToolPart(
     status: state.status ?? raw.status,
     input,
     outputText,
-    outputTruncated: readOutputTruncatedFlag(metadata, state, raw) ||
-      (rawOutputText !== undefined && rawOutputText.length > CONTENT_HEAD_CHARS + CONTENT_TAIL_CHARS),
+    // 仅采信 OpenCode 显式声明的截断标记；内部头尾有界读取不等同于结果截断，
+    // 尾部完整契约仍可按最终结果判断。
+    outputTruncated: readOutputTruncatedFlag(metadata, state, raw),
     exitCode,
     executed,
     source,

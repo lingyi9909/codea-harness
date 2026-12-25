@@ -1,39 +1,29 @@
 /**
- * Shell / Python 查询脚本识别与脚本输出契约（R14-4 / R14-6 第二轮专项整改）。
+ * Shell / Python 查询脚本识别与复合命令输出归属（R14-4 / R14-6 专项整改）。
  *
  * 职责边界（对应 L1～L3 分层）：
  * - L1（工具调用完成）由 query-evidence-policy.ts 根据 OpenCode part/事件状态判断；
  * - L2（查询脚本实际执行）由本模块的复合命令执行链分析（guaranteedExec）与进程退出结果判断；
- * - L3（取得可验证业务结果）由本模块的 assessScriptOutput 正向契约判断。
+ * - L3（取得可验证业务结果）由 query-script-output.ts 的正向契约判断，本模块负责将合并 stdout
+ *   归属到具体命令段，绝不把其他独立脚本或 echo 的成功输出分配给查询脚本。
  *
- * 正向证据原则（禁止 exitCode===0 && output.length>0）：
- * 1. 只有明确成功信封、可验证业务数据负载或明确无数据结果，才可作为 L3 查询证据；
- *    启动/连接/进度日志、queryExecuted:false、无契约非空文本一律不采纳。
- * 2. 多条 JSON 按原始出现位置排序、按位置去重（绝不按文本内容去重），取最后一条脚本级契约；
- *    只读取顶层信封字段，绝不下钻 records/data 等业务明细，因此交易本身 FAILED/E02 不误判脚本失败。
- * 3. 长输出采用头 16KB + 尾 48KB 有界窗口，花括号栈单次线性扫描（O(n)，不会嵌套重复扫描卡顿）；
- *    截断且末尾无完整明确契约时判 QUERY_OUTPUT_TRUNCATED。
- * 4. 复合命令不实现完整 Shell 解释器：含 `||` 统一判分支不确定；`&&` 后段只有在整条上游条件链
- *    均为纯目录切换/环境变量赋值且必然执行时才确认执行，避免 `false && cd ... && python ...` 被误判。
- * 5. 命令 token 与 stdout 仅在内存短暂用于判定，绝不写入诊断字段。
+ * 复合命令保守原则（R14-6.1，不实现完整 Shell 解释器）：
+ * 1. 含 `||` 统一判分支不确定；`&&` 后段只有整条上游条件链均为纯目录切换/环境赋值且必然执行时才确认执行；
+ * 2. 单一查询脚本（含 `cd ... && python ...`、脚本内部重试、管道只读过滤器）输出归属明确，按最终契约判断；
+ * 3. 多个独立可输出命令段（如 `python query_message.py; python cleanup.py`）无法凭合并 stdout 确认
+ *    成功结果属于哪个脚本时，保守返回 QUERY_COMMAND_OUTPUT_AMBIGUOUS；明确失败诊断优先保留；
+ * 4. 命令 token 与 stdout 仅在内存短暂用于判定，绝不写入诊断字段。
  */
 import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
+import {
+  assessScriptOutput,
+  outputHasNonZeroExit,
+  type ScriptOutputAssessment,
+  type ScriptOutputKind,
+} from './query-script-output.ts';
 
-/** 脚本输出契约分类（方案一要求的语义分层）。 */
-export type ScriptOutputKind =
-  | 'EXPLICIT_SUCCESS'
-  | 'EXPLICIT_FAILURE'
-  | 'VERIFIED_BUSINESS_DATA'
-  | 'VERIFIED_EMPTY_RESULT'
-  | 'PROGRESS_ONLY'
-  | 'QUERY_NOT_EXECUTED'
-  | 'UNVERIFIED_OUTPUT'
-  | 'NO_OUTPUT'
-  | 'TRUNCATED_UNVERIFIED';
-
-export type ScriptOutputAssessment = {
-  kind: ScriptOutputKind;
-};
+export {assessScriptOutput, outputHasNonZeroExit};
+export type {ScriptOutputAssessment, ScriptOutputKind};
 
 /** 脚本分类器需要的最小策略视图（避免与工具策略模块循环引用）。 */
 export type ShellScriptPolicy = {
@@ -60,6 +50,7 @@ const SHELL_COMMAND_TYPE = TOOL_IGNORE_REASON;
 const READ_ONLY_SHELL_COMMAND = new Set([
   'ls', 'dir', 'pwd', 'cat', 'type', 'more', 'less', 'head', 'tail', 'find', 'tree',
   'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'findstr',
+  'select-object', 'sort-object', 'where-object', 'format-table', 'format-list',
   'echo', 'write-output', 'cd', 'chdir', 'whoami', 'env', 'printenv', 'which', 'where',
   'where.exe', 'stat', 'get-location', 'gl', 'clear', 'cls', 'set-location', 'pushd',
 ]);
@@ -70,39 +61,6 @@ const DIRECTORY_NAV_COMMAND = new Set(['cd', 'chdir', 'set-location', 'pushd']);
 const QUERY_SCRIPT_WORDS = new Set([
   'query', 'search', 'fetch', 'inspect', 'trace', 'lookup',
 ]);
-
-const SCRIPT_FAIL_STATUS = new Set(['failed', 'failure', 'error']);
-const SCRIPT_OK_STATUS = new Set(['success', 'succeeded', 'ok', 'completed']);
-const SCRIPT_PROGRESS_STATUS = new Set([
-  'running', 'pending', 'initializing', 'in_progress', 'processing', 'started', 'queued', 'progress',
-]);
-
-/** 业务数据负载字段名；信封判定与业务数据识别共用，保持语义一致。 */
-const BUSINESS_PAYLOAD_KEYS = ['records', 'rows', 'items', 'list', 'data', 'result', 'messages', 'packets'];
-
-/** 有界解析窗口：头 16KB 保留早期契约，尾 48KB 保证最终执行结果不被前置日志挤掉。 */
-const HEAD_WINDOW_CHARS = 16 * 1024;
-const TAIL_WINDOW_CHARS = 48 * 1024;
-const MAX_JSON_PARSE_CHARS = 128 * 1024;
-const MAX_ROOT_CANDIDATES = 128;
-
-const TRACEBACK_MARKER = 'Traceback (most recent call last)';
-const TRUNCATION_MARKER =
-  /output\s+(?:was\s+)?truncated|truncated\s+output|\.\.\.\s*\(\s*truncated\s*\)|\[truncated\]|输出已截断|内容已截断/i;
-
-/** 纯文本输出中的正向查询结果计数或明确无数据表述（非黑名单，需正向命中结果语义）。 */
-const TEXT_COUNT_RESULT = /共(?:查询到|查到|找到|检索到)\s*(\d+)\s*条|(?:查询到|查到|找到)\s*(\d+)\s*条/;
-const TEXT_EMPTY_RESULT = /未查询到(?:匹配)?(?:报文|数据|记录)|未查到(?:匹配)?(?:报文|数据|记录)|无匹配(?:数据|报文|记录)/;
-/** 运行过程日志行特征：用于把仅含过程信息的输出精确归类为 PROGRESS_ONLY。 */
-const LOG_LINE_PREFIX =
-  /^(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?(?:INFO|DEBUG|TRACE|WARN|WARNING)\b/i;
-const PROGRESS_PHRASE =
-  /^(?:starting|connecting|connected|initializing|loading|preparing|start|begin)\b/i;
-const PROGRESS_CN_PREFIX = /^(?:正在|初始化|连接中|连接成功|加载中|准备中|开始执行)/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
 
 function basenameKeepCase(pathValue: string): string {
   const normalized = pathValue.replace(/\\/g, '/');
@@ -115,273 +73,6 @@ function basenameLower(pathValue: string): string {
 
 function normalizeCommandWord(token: string): string {
   return basenameLower(token).replace(/\.exe$/, '');
-}
-
-/** 检查文本中是否含非零退出码提示（OpenCode bash 工具常在末尾追加 Exit code: N）。 */
-export function outputHasNonZeroExit(outputText: string | undefined): boolean {
-  if (!outputText) {
-    return false;
-  }
-  return /(?:^|\n)\s*Exit code:\s*[1-9]\d*\s*$/m.test(outputText) ||
-    /exited with (?:code|status)\s+[1-9]\d*/i.test(outputText);
-}
-
-function buildHeadTailWindow(text: string): {window: string; headCut: boolean} {
-  if (text.length <= HEAD_WINDOW_CHARS + TAIL_WINDOW_CHARS) {
-    return {window: text, headCut: false};
-  }
-  return {
-    window: text.slice(0, HEAD_WINDOW_CHARS) + '\n' + text.slice(-TAIL_WINDOW_CHARS),
-    headCut: true,
-  };
-}
-
-function hasBusinessPayload(obj: Record<string, unknown>): boolean {
-  return BUSINESS_PAYLOAD_KEYS.some(key => obj[key] !== undefined && obj[key] !== null);
-}
-
-function findBusinessArray(obj: Record<string, unknown>): unknown[] | undefined {
-  for (const key of BUSINESS_PAYLOAD_KEYS) {
-    if (Array.isArray(obj[key])) {
-      return obj[key] as unknown[];
-    }
-  }
-  return undefined;
-}
-
-/**
- * 脚本级信封判定（只看顶层字段，不下钻业务明细）：
- * 优先级：明确失败 > 显式未执行查询/过程状态 > 明确成功。
- * 这样 {"success":true,"queryExecuted":false} 或 {"success":true,"status":"initializing"} 不会误判成功。
- */
-function envelopeVerdict(
-  obj: Record<string, unknown>,
-): 'SUCCESS' | 'FAILURE' | 'NOT_EXECUTED' | 'PROGRESS' | null {
-  const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
-  if (obj.success === false || obj.ok === false || SCRIPT_FAIL_STATUS.has(status) ||
-    (typeof obj.error === 'string' && obj.error.trim() !== '' && !hasBusinessPayload(obj))) {
-    return 'FAILURE';
-  }
-  if (obj.queryExecuted === false || obj.skipped === true || obj.querySkipped === true) {
-    return 'NOT_EXECUTED';
-  }
-  if (SCRIPT_PROGRESS_STATUS.has(status) && !findBusinessArray(obj)?.length) {
-    return 'PROGRESS';
-  }
-  if (obj.success === true || obj.ok === true || SCRIPT_OK_STATUS.has(status)) {
-    return 'SUCCESS';
-  }
-  return null;
-}
-
-type PositionedJson = {start: number; value: unknown};
-
-/**
- * 从混合日志中按真实位置提取顶层 JSON 候选：
- * 1. 主策略：花括号/方括号栈单次线性扫描（O(n) 时间、O(n) 内存上限），记录顶层闭合区间起点与终点，
- *    嵌套的业务记录对象不作为独立候选；重复文本但不同位置的对象全部保留；
- * 2. 兜底策略：逐行解析纯 JSON 行，修复前置日志含未闭合花括号导致主扫描栈未归零的情况；
- * 3. 合并时按原始起始位置去重并升序排序，绝不按 JSON 文本内容全局去重。
- */
-function extractRootJsonCandidates(text: string): {
-  items: PositionedJson[];
-  unclosedRootTail: boolean;
-} {
-  const stack: Array<{open: '{' | '['; pos: number}> = [];
-  const spans: Array<{start: number; end: number}> = [];
-  let inString = false;
-  let escaped = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (stack.length === 0) {
-      if (ch === '{' || ch === '[') {
-        stack.push({open: ch, pos: i});
-        inString = false;
-        escaped = false;
-      }
-      continue;
-    }
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === '{' || ch === '[') {
-      stack.push({open: ch, pos: i});
-      continue;
-    }
-    if (ch === '}' || ch === ']') {
-      const expected = ch === '}' ? '{' : '[';
-      // 遇到类型不匹配的闭合符时弹栈恢复，避免异常花括号文本卡死后续解析。
-      if (stack[stack.length - 1].open === expected) {
-        const closed = stack.pop()!;
-        if (stack.length === 0) {
-          spans.push({start: closed.pos, end: i});
-        }
-      } else {
-        stack.pop();
-      }
-    }
-  }
-
-  const byStart = new Map<number, PositionedJson>();
-  for (const span of spans) {
-    const raw = text.slice(span.start, span.end + 1);
-    if (raw.length > MAX_JSON_PARSE_CHARS) {
-      continue;
-    }
-    try {
-      byStart.set(span.start, {start: span.start, value: JSON.parse(raw) as unknown});
-    } catch {
-      // 非合法 JSON 片段忽略。
-    }
-  }
-
-  // 逐行兜底：仅处理未被已闭合顶层区间覆盖的纯 JSON 行，位置仍取原始偏移。
-  let lineOffset = 0;
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.length > 2 && trimmed.length <= MAX_JSON_PARSE_CHARS &&
-      (trimmed.startsWith('{') && trimmed.endsWith('}') || trimmed.startsWith('[') && trimmed.endsWith(']')) &&
-      byStart.size < MAX_ROOT_CANDIDATES * 2) {
-      const start = lineOffset + (line.length - line.trimStart().length);
-      // 若该行本身已是顶层起点则去重跳过；若位于某个已闭合根对象内部（嵌套业务记录行）也跳过；
-      // 仅当主扫描因前置未闭合花括号等原因遗漏了该根对象时才补充解析，位置仍取原始行偏移。
-      const insideClosedRoot = spans.some(span => span.start < start && start <= span.end);
-      if (!byStart.has(start) && !insideClosedRoot) {
-        try {
-          byStart.set(start, {start, value: JSON.parse(trimmed) as unknown});
-        } catch {
-          // 非完整 JSON 行忽略。
-        }
-      }
-    }
-    lineOffset += line.length + 1;
-  }
-
-  const items = [...byStart.values()].sort((a, b) => a.start - b.start).slice(-MAX_ROOT_CANDIDATES);
-  return {items, unclosedRootTail: stack.length > 0};
-}
-
-/** 对无信封但有业务负载字段的顶层 JSON 判定业务数据/明确无数据。 */
-function classifyBusinessDataObject(obj: Record<string, unknown>): ScriptOutputKind | null {
-  const businessArray = findBusinessArray(obj);
-  if (businessArray) {
-    return businessArray.length > 0 ? 'VERIFIED_BUSINESS_DATA' : 'VERIFIED_EMPTY_RESULT';
-  }
-  if ((obj.recordCount === 0 || obj.total === 0) && obj.queryExecuted !== false) {
-    return 'VERIFIED_EMPTY_RESULT';
-  }
-  return null;
-}
-
-function assessPlainTextOutput(window: string): ScriptOutputKind {
-  const nonEmptyLines = window.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  // 1. 正向结果语义：明确的查询计数或明确的「未查询到/无匹配」结论（排除纯日志前缀行）。
-  const nonLogLines = nonEmptyLines.filter(line => !LOG_LINE_PREFIX.test(line));
-  for (const line of nonLogLines) {
-    const countMatch = TEXT_COUNT_RESULT.exec(line);
-    if (countMatch) {
-      const count = Number(countMatch[1] ?? countMatch[2] ?? '0');
-      return count === 0 ? 'VERIFIED_EMPTY_RESULT' : 'VERIFIED_BUSINESS_DATA';
-    }
-    if (TEXT_EMPTY_RESULT.test(line)) {
-      return 'VERIFIED_EMPTY_RESULT';
-    }
-  }
-  // 2. 全部非空行均为运行日志/进度信息 -> PROGRESS_ONLY（精确区分启动/连接日志）。
-  if (nonEmptyLines.length > 0 && nonEmptyLines.every(line =>
-    LOG_LINE_PREFIX.test(line) || PROGRESS_PHRASE.test(line) || PROGRESS_CN_PREFIX.test(line))) {
-    return 'PROGRESS_ONLY';
-  }
-  // 3. 其余非空输出没有正向业务结果特征，一律不可核验。
-  return 'UNVERIFIED_OUTPUT';
-}
-
-/**
- * 评估脚本输出契约（L3 正向证据判定）。
- * 输入：outputText（内存中的工具输出文本）与可选截断标记；
- * 输出：ScriptOutputKind；只有 EXPLICIT_SUCCESS / VERIFIED_BUSINESS_DATA / VERIFIED_EMPTY_RESULT 可作为 L3 证据。
- */
-export function assessScriptOutput(
-  outputText: string | undefined,
-  options: {truncated?: boolean} = {},
-): ScriptOutputAssessment {
-  if (!outputText || !outputText.trim()) {
-    return {kind: 'NO_OUTPUT'};
-  }
-  const {window} = buildHeadTailWindow(outputText);
-  const {items, unclosedRootTail} = extractRootJsonCandidates(window);
-
-  // 1. 在脚本级信封与业务数据候选中，取「真实输出位置最靠后」的一条有效结果。
-  let lastEnvelope: {start: number; verdict: NonNullable<ReturnType<typeof envelopeVerdict>>} | null = null;
-  let lastBusiness: {start: number; kind: ScriptOutputKind} | null = null;
-
-  for (const item of items) {
-    if (Array.isArray(item.value)) {
-      lastBusiness = {start: item.start,
-        kind: item.value.length > 0 ? 'VERIFIED_BUSINESS_DATA' : 'VERIFIED_EMPTY_RESULT'};
-      continue;
-    }
-    if (!isRecord(item.value)) {
-      continue;
-    }
-    const verdict = envelopeVerdict(item.value);
-    if (verdict) {
-      lastEnvelope = {start: item.start, verdict};
-    } else {
-      const businessKind = classifyBusinessDataObject(item.value);
-      if (businessKind) {
-        lastBusiness = {start: item.start, kind: businessKind};
-      }
-    }
-  }
-
-  const lastTracebackIndex = window.lastIndexOf(TRACEBACK_MARKER);
-  if (lastTracebackIndex >= 0) {
-    // 仅当 Traceback 之后没有任何更晚的明确成功信封时判脚本失败（支持脚本内部重试恢复）。
-    const successAfterTraceback = lastEnvelope?.verdict === 'SUCCESS' &&
-      lastEnvelope.start > lastTracebackIndex;
-    if (!successAfterTraceback) {
-      return {kind: 'EXPLICIT_FAILURE'};
-    }
-  }
-
-  const envelopeStart = lastEnvelope?.start ?? -1;
-  const businessStart = lastBusiness?.start ?? -1;
-  if (envelopeStart >= 0 && envelopeStart >= businessStart && lastEnvelope) {
-    switch (lastEnvelope.verdict) {
-      case 'FAILURE':
-        return {kind: 'EXPLICIT_FAILURE'};
-      case 'SUCCESS':
-        return {kind: 'EXPLICIT_SUCCESS'};
-      case 'NOT_EXECUTED':
-        return {kind: 'QUERY_NOT_EXECUTED'};
-      case 'PROGRESS':
-        return {kind: 'PROGRESS_ONLY'};
-    }
-  }
-  if (businessStart > envelopeStart && lastBusiness) {
-    return {kind: lastBusiness.kind};
-  }
-
-  // 2. 没有任何可确认的契约或业务负载时：截断/未闭合 JSON 判截断不可核验；日志归 PROGRESS_ONLY。
-  const hasTruncationEvidence = Boolean(options.truncated) || TRUNCATION_MARKER.test(window) ||
-    unclosedRootTail;
-  if (hasTruncationEvidence) {
-    return {kind: 'TRUNCATED_UNVERIFIED'};
-  }
-  return {kind: assessPlainTextOutput(window)};
 }
 
 /**
@@ -635,6 +326,41 @@ function classifySegment(
     reason: SHELL_COMMAND_TYPE.QUERY_SCRIPT_NOT_RECOGNIZED};
 }
 
+/**
+ * 纯文本回显命令（如 `echo done`）：参数不含任何结构化 JSON 特征，
+ * 不会产生可误认的成功契约，其输出可安全忽略并把 JSON 契约归属给查询脚本。
+ */
+function isBenignTextEcho(tokens: readonly string[]): boolean {
+  const first = normalizeCommandWord(tokens[0] ?? '');
+  if (first !== 'echo' && first !== 'write-output' && first !== 'write-host') {
+    return false;
+  }
+  const args = tokens.slice(1).join(' ');
+  return !/[{}\[\]]/.test(args) && !/\b(?:success|true|records)\b/i.test(args);
+}
+
+/**
+ * 复合命令 stdout 归属判断（R14-6.1）：
+ * 只有在「恰有一个可识别查询脚本 + 其余必然执行段均不可能产出结构化结果」时，
+ * 才允许把合并 stdout 的 JSON 契约归属给该查询脚本；
+ * 多个独立脚本、`echo '{"success":true}'` 等均返回归属不可确认。
+ */
+function outputAttributionUncertain(
+  guaranteedNonWrapper: ReadonlyArray<{segment: CommandSegment; index: number}>,
+  policy: ShellScriptPolicy,
+): boolean {
+  const querySegments = guaranteedNonWrapper.filter(item =>
+    isRecognizedScriptSegment(item.segment.tokens, policy));
+  if (querySegments.length > 1) {
+    return true;
+  }
+  if (querySegments.length === 0) {
+    return false;
+  }
+  return guaranteedNonWrapper.some(item =>
+    !isRecognizedScriptSegment(item.segment.tokens, policy) && !isBenignTextEcho(item.segment.tokens));
+}
+
 /** 输出未采纳原因优先级：具体脚本契约/执行原因优先于笼统未识别，便于现场直接定位。 */
 const SPECIFIC_REASON_PRIORITY: Record<string, number> = {
   QUERY_SCRIPT_EXECUTION_FAILED: 100,
@@ -711,6 +437,18 @@ export function classifyShellQueryCommand(
       !(isDirectoryOrEnvSegment(item.segment.tokens) && !item.segment.tokens.some(isPythonExecutable)) &&
       !(item.index > 0 && segments[item.index - 1].opAfter === '|' &&
         READ_ONLY_SHELL_COMMAND.has(normalizeCommandWord(item.segment.tokens[0] ?? ''))));
+
+  // 4. 输出归属门（R14-6.1）：先把合并 stdout 归属到具体脚本，再决定是否采纳 L3 契约；
+  //    绝不允许查询脚本失败后，由 cleanup.py 或 echo 的成功 JSON 把任务翻转成 SUCCEEDED。
+  if (outputAttributionUncertain(guaranteedNonWrapper, policy)) {
+    if (output.hasExplicitFailure &&
+      (output.lastFailureStart ?? -1) > (output.lastPositiveStart ?? -1)) {
+      return {succeeded: false, isQuery: false,
+        reason: SHELL_COMMAND_TYPE.QUERY_SCRIPT_EXECUTION_FAILED};
+    }
+    return {succeeded: true, isQuery: false,
+      reason: SHELL_COMMAND_TYPE.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
+  }
 
   const results = guaranteedNonWrapper.map(item =>
     classifySegment(item.segment.tokens, policy, output));

@@ -113,6 +113,7 @@ const ignoredToolReasonLabels:Record<string,string>={
   QUERY_SCRIPT_OUTPUT_UNVERIFIED:'脚本有非空输出但无法正向确认属于有效查询结果（非明确成功契约或业务数据），不采纳',
   QUERY_OUTPUT_TRUNCATED:'查询脚本输出被截断且末尾未能确认完整结果契约，无法完整核验',
   QUERY_COMMAND_BRANCH_UNCERTAIN:'复合命令存在条件分支（如 || 短路、多段 && 条件链或兜底命令），无法确认查询脚本已实际执行，不凭命令文本认定成功',
+  QUERY_COMMAND_OUTPUT_AMBIGUOUS:'复合命令包含多个独立执行步骤，无法确认查询结果所属脚本，禁止将其他脚本的成功输出归属给查询脚本',
   TOOL_FAILED:'工具或命令执行失败（工具状态为失败，或进程返回非零退出码）',
   TOOL_NOT_COMPLETED:'工具已调用但尚未完成执行',
   TOOL_NOT_EXECUTED:'工具未实际执行（可能被执行权限规则拦截）',

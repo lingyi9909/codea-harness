@@ -445,3 +445,41 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 | 6 | `QUERY_OUTPUT_TRUNCATED` | OpenCode 工具输出被截断且末尾契约不完整，或 stdout 尾部存在未闭合 JSON。建议脚本最后单独一行输出紧凑结果摘要 JSON（避免巨型报文占满尾部窗口） |
 | 7 | `CHILD_SESSION_*_MISMATCH` | 子会话目录不在当前机构场景目录下（如委派到了公管目录）、`parentID` 不符或属于历史轮次。确认 Subagent 在机构场景目录内运行，不要跨业务场景委派查询 |
 | 8 | `MCP_TOOL_NOT_QUERY` / `METADATA_LOOKUP_ONLY` | 使用了未配置的自定义 MCP 或只做了表结构检索。配置 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`；仅 `search_objects` 不算业务数据查询 |
+
+## 10. R14 第三轮专项整改（审核基线 `cd6e9aeb`，最新权威规则）
+
+本轮仅定向修复 R14-4.1、R14-4.2、R14-6.1 三个边界问题；R14-5、R14-7、R14-8 及 R1～R13 维持已关闭/已验收结论。为保持模块职责清晰，将脚本 stdout 结构化解析从 `query-script-evidence.ts` 拆出为 `institution/query-script-output.ts`（候选提取与来源语义、截断判定、L3 业务契约评估），`query-script-evidence.ts` 专注 Shell 条件链与输出归属，`query-evidence.ts` 兼容导出桶不变。
+
+### 10.1 三个问题的根因与最终实现
+
+1. **R14-4.1（P0）普通日志中的 JSON 数组误认业务结果**
+   - 根因：旧实现直接 `Array.isArray(item.value)` 就把 `[1]`、`[2]`、`[]` 当作有效业务集合；又因为取「位置最靠后」候选，`{"success":false}\nINFO retry [2]` 中日志里的 `[2]` 覆盖了明确失败信封。
+   - 实现：`JsonCandidate` 增加 `standalone` / `source`（`STANDALONE_JSON` | `EMBEDDED_FRAGMENT`），按同一起始行 JSON 前后是否存在非空白字符做通用边界判断（不针对具体日志文本设黑名单）。只有 `STANDALONE_JSON` 可能构成脚本级成功信封、业务数据对象或业务记录数组；`EMBEDDED_FRAGMENT` 中的成功/数组一律忽略（内嵌明确失败信封仍保留用于失败诊断）。独立数组进一步要求元素均为非空记录对象（拒绝 `[1]`/`[1,2,3]`）；独立 `[]` 仅在它本身就是完整输出且未截断时判 `VERIFIED_EMPTY_RESULT`（满足空数组需结合完整输出边界的要求）。明确失败信封保持有效，除非后续出现同一次查询的明确成功契约。
+
+2. **R14-4.2（P0）结果截断时错误采用历史成功结果**
+   - 根因：旧实现先按已解析候选得出成功，再检查截断标记；头尾窗口用 `'\n'` 拼接两段文本，也可能跨过被省略区间造出不存在的完整 JSON；`observationFromToolPart` 还把内部长文本有界读取误标为 `outputTruncated`。
+   - 实现：
+     - 头尾有界窗口（头 16KB + 尾 48KB）改为两个独立区域解析，永不拼接中间省略片段；候选原始偏移保持精确。
+     - 先计算「最后一条完整候选之后是否仍有未闭合 `{`/`[`（疑似新执行契约未完整读取）」与「OpenCode 显式截断标记/文本截断标记」，再决定最终契约。末尾存在未完整新契约时返回 `TRUNCATED_UNVERIFIED`，绝不回退采纳历史成功；已有明确失败诊断时优先保留 `EXPLICIT_FAILURE`；OpenCode 显式截断且末尾没有完整可核验契约时返回 `TRUNCATED_UNVERIFIED`；内部头尾有界读取仍完整保留尾部契约时按最终契约判断。
+     - `observationFromToolPart` 不再将内部长文本截断等同为 OpenCode 显式截断，两条 OpenCode 输出结构（`state.output` 与 `state.content[].text`）走同一判定路径。
+
+3. **R14-6.1（P0）其他脚本成功输出覆盖查询脚本失败**
+   - 根因：旧实现对整条复合命令的合并 stdout 只调用一次 `assessScriptOutput`，再把同一结果传给所有命令段，导致 `python3 query_message.py; python3 cleanup.py` 中 `cleanup.py` 的 `{"success":true}` 被归属给失败的查询脚本。
+   - 实现：在评估具体段之前增加「输出归属门」。仅当必然执行且非包装的命令段中恰有一个已识别查询脚本，且其余段均为不可能产出结构化结果的纯文本回显（如 `echo done`）或管道只读过滤器时，才允许把合并 stdout 的契约归属给该查询脚本；多个独立脚本、多个查询脚本或 `echo '{"success":true}'` 等无法确认输出归属的场景，一律返回新原因码 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`（中文说明：「复合命令包含多个独立执行步骤，无法确认查询结果所属脚本」）；若最后可核验契约是明确失败则保留 `QUERY_SCRIPT_EXECUTION_FAILED`。不实现完整 Shell 解释器。
+
+### 10.2 本轮测试与验证结果
+
+- `tests/api/institution-query-evidence-phase3.test.ts` 新增 10 组专项（共享集成夹具抽至 `tests/support/institution-evidence-fixture.ts`，phase2 复用）：
+  - 候选来源单测（`standalone/source`）、R14-4.1 全部反例与正向兼容、R14-4.2 全部截断与有界窗口边界、R14-6.1 全部输出归属矩阵；
+  - 完整 `InstitutionIntegration` + `InstitutionTaskStore` + SQLite 集成：全部反例在 `state.output` 与 `state.content[].text` 两种 OpenCode 结构下均 `UNKNOWN` / `INSTITUTION_RESULT_UNVERIFIED` / `evidenceCount=0` / `QUERY_EVIDENCE_MISSING`，七字段严格完整，原始 SQLite 事件 `detail` 不含 stdout 或命令参数；两次独立工具调用按 callId 分别判断且保留首次失败诊断；
+  - 真实 Python 子进程输出 R14-4.1/4.2 反例与正向契约、真实 Bash 复合命令执行 7 个场景（查询失败+清理成功、查询无输出+辅助成功、失败+echo 文本/JSON、单脚本内部重试成功、单脚本正常数据、`cd` 后单脚本）均按预期落库。
+- 稳定性专项：`162/162` 通过（原 152 项 + 新增 10 组），0 失败、0 跳过。
+- 完整 API 回归（16 套件）：`314` 通过 / `0` 失败 / `1` 历史 Windows 专项跳过。
+- R2 延迟失败事件连续 20 次：`pass=20 fail=0`；`typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+
+### 10.3 内网兼容范围与推荐输出契约（不改变既有部署方式）
+
+- **无需新增环境变量、无需修改启动方式或 Skill、不强制升级现有 Python 脚本**；沿用 `HARNESS_INSTITUTION_QUERY_SCRIPTS`、`HARNESS_INSTITUTION_QUERY_MCP_TOOLS`、`HARNESS_INSTITUTION_QUERY_COMMANDS`。
+- 兼容：`{"success":true}`/`{"ok":true}`/`{"status":"success"}` 等旧信封；`{"records":[...]}`/`{"data":[...]}`/`{"rows":[...]}` 等业务数组负载；`recordCount:0`/`total:0`/空业务数组；完整独立输出为 `[]`；独立业务记录数组 `[{"...":...}]`；非日志行的明确计数/无数据文本；脚本内部失败后重试最终成功。
+- 不再视为证据：日志行内嵌的 `[1]`、`[]`、`[1,2,3]` 等片段；`{"success":false}` 后仅跟 `INFO retry [2]` 等过程日志；末尾出现未闭合新契约或 OpenCode 声明截断且最终结果不可核验；多独立脚本复合命令中输出归属不可确认。
+- **推荐输出契约（仅针对输出契约不合规的个别脚本）**：脚本末尾单独一行输出紧凑 JSON，例如 `{"success":true,"queryExecuted":true,"recordCount":N,"data":[...]}`（无数据用 `data:[]`），失败输出 `{"success":false,"error":"..."}`；避免把结构化成功提示通过 `echo` 或清理脚本打印。

@@ -3,7 +3,8 @@
  *
  * 原 898 行单文件已按职责拆分为四个独立模块，外部模块继续从本文件导入即可，避免改动扩散：
  * - query-evidence-policy.ts：工具分类与证据策略（QueryEvidencePolicy / classifyToolObservation 等）；
- * - query-script-evidence.ts：Shell/Python 查询脚本识别、复合命令执行分支与脚本输出契约；
+ * - query-script-output.ts：脚本 stdout 结构化输出提取、来源校验与截断/业务契约判定；
+ * - query-script-evidence.ts：Shell/Python 查询脚本识别、复合命令执行分支与输出归属；
  * - query-evidence-accumulator.ts：多来源查询证据聚合与去重（ToolEvidenceAccumulator）；
  * - query-evidence-diagnostics.ts：七字段诊断结构、原因码目录与序列化/解析。
  *

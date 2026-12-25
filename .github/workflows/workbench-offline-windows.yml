@@ -92,6 +92,7 @@ jobs:
             'apps/server/src/institution/query-evidence-diagnostics.ts',
             'apps/server/src/institution/query-evidence-policy.ts',
             'apps/server/src/institution/query-script-evidence.ts',
+            'apps/server/src/institution/query-script-output.ts',
             'apps/server/src/institution/recovery.ts',
             'apps/server/src/institution/request-contract.ts',
             'apps/server/src/institution/result-evidence.ts',
