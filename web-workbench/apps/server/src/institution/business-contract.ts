@@ -11,13 +11,17 @@
  *   而「已完成排查/查询，报文返回错误码，原因为机构权限不足」或旧 Skill 直接给出
  *   「报文返回错误码 E403，原因为机构证书过期，建议联系机构更新证书」属于成功查出业务事实。
  * - 银行业务排查报告常常包含「认证失败」「无权限访问」「凭证失效」「数据库连接失败」
- *   等目标系统故障根因，绝不能把它们当成 Agent 自身执行失败/阻断而误杀合法结论（P0-5）。
+ *   等目标系统故障根因，绝不能把它们当成 Agent 自身执行失败/阻断而误杀合法结论（P0-5）；
+ *   同理，「交易未完成」「交易状态待核验」「业务未结束」属于被查询业务数据状态，
+ *   与 Agent 执行状态、排查完成状态必须严格区分（R1 第五轮）。
  *
  * 设计说明（Java 阅读提示，可类比有序 RuleChain + 新旧判定并行采样）：
  * - 第 1 层：结构化契约显式声明负向状态 -> 直接生效；
  * - 第 2 层：明确指向「排查动作本身」的阻断/证据不足/执行失败信号 -> 按冲突仲裁；
  *   对显式正向结构化契约只采用窄口径冲突信号，避免宽泛业务故障词翻盘；
  * - 第 3 层：明确部分取证/排查尚未闭环信号 -> PARTIAL；
+ *   结构化 JSON 先解析再判断，仅扫描业务叙述字段，不扫描 JSON 原文或 records/data 数据载荷；
+ *   普通文本与摘要中的部分取证必须指向排查/查询/取证/核验等执行动作，
  *   独立于是否出现数据级错误报告关键词，且优先于任何正向状态声明；
  * - 第 4 层：完整成功（结构化正向契约 + 载荷 + 查询证据，或完整排查/确定性业务事实报告）；
  * - 第 5 层：仅有局部数据级错误报告 -> PARTIAL；载荷为空、缺查询证据、阶段性回复或未知；
@@ -103,14 +107,23 @@ const AGENT_FAILED_SIGNAL =
 const INSUFFICIENT_SIGNAL =
   /证据不足|缺少(?:必要)?证据|无法(?:核实|证明|形成结论)|数据不足|不足以(?:判断|确认|得出结论)|无有效证据/;
 /**
- * 部分取证/排查未闭环信号（统一规则，不按单个反例堆叠正则）：
- * 「尚未/未/待 + 核验/完成/结束/查完/查询完/核实完」、
- * 「仅/只 + 查到/查询到/完成/取得 + 部分/第一条」、
- * 「其余/剩余 + 记录/报文/数据 + 尚未/未/待」。
- * 独立于数据级错误报告关键词，也优先于结构化正向状态声明。
+ * 排查动作未闭环的部分取证信号（统一规则，不按业务状态或单个反例堆叠正则）：
+ * 1. 排查/查询/取证/核验等执行动作 + 尚未/未/待/未能 + 完成/结束/闭环；
+ * 2. 尚未/未/待 + 完成/结束 + 执行动作，或 尚未/待 + 执行动作 + 其余/剩余/全部；
+ * 3. 其余/剩余（记录/报文/数据）+ 尚未/未/待 + 执行动作/完成；
+ * 4. 仅/只 + 查到/查询到/完成/取得/核验 + 部分/第一条（明示局部取证）。
+ * 「交易未完成」「交易状态待核验」「业务未结束」属于被查询业务数据状态，不指向执行动作，故不命中。
  */
-const PARTIAL_SIGNAL =
-  /(?:尚未|未|待)(?:核验|完成|结束|查完|查询完|核实完)|(?:仅|只)(?:查到|查询到|完成|取得)(?:部分|第一条)|(?:其余|剩余)(?:记录|报文|数据)?(?:尚未|未|待)/;
+const INVESTIGATION_ACTION = '排查|查询|取证|核验|查证|检索|核对';
+const PARTIAL_SIGNAL = new RegExp(
+  `(?:${INVESTIGATION_ACTION})(?:过程)?(?:尚未|未|待|未能|无法)(?:完成|结束|闭环|查完|核验完)` +
+  `|(?:尚未|未|待)(?:完成|结束)(?:全部)?(?:的)?(?:${INVESTIGATION_ACTION})` +
+  `|(?:尚未|待)(?:核验|查询|取证|排查)(?:其余|剩余|其他|全部|所有)` +
+  `|(?:其余|剩余)(?:记录|报文|数据|部分)?(?:尚未|未|待)(?:核验|查询|排查|取证|完成)` +
+  `|(?:仅|只)(?:查到|查询到|完成|取得|核验|查得)(?:部分|第一条)`,
+);
+/** 结构化结果中仅用于评估排查完成度的业务叙述字段；records/data/result 等为被查询业务数据。 */
+const NARRATIVE_KEYS = ['summary', 'message', 'conclusion', 'reason', 'detail', 'description'];
 /**
  * 数据级错误报告：查询已取回报文，报文内容本身携带错误码与原因。
  * 只有不存在排查动作级负向信号、且形成确定性结论时才属于业务事实成功。
@@ -148,6 +161,30 @@ function extractJsonCandidates(answer: string): string[] {
     candidates.push(trimmed);
   }
   return candidates;
+}
+
+/**
+ * 提取用于仲裁「排查是否完成」的叙述文本（R1 第五轮）：
+ * 结构化结果先解析再判断，只取摘要/结论等业务叙述字段；
+ * records/data/result 等载荷是被查询业务数据，其状态描述（如「待核验」）
+ * 只反映业务本身，不得影响 Agent 的排查完成状态。
+ */
+function investigationNarrative(answer: string, contract: BusinessContract | null): string {
+  if (!contract) {
+    return answer;
+  }
+  let prose = answer;
+  for (const candidate of extractJsonCandidates(answer)) {
+    prose = prose.replace(candidate, ' ');
+  }
+  const narrative: string[] = [prose];
+  for (const key of NARRATIVE_KEYS) {
+    const value = contract.structured[key];
+    if (typeof value === 'string') {
+      narrative.push(value);
+    }
+  }
+  return narrative.join('\n');
 }
 
 /** 判断载荷字段是否包含实际业务内容；null、空串、空数组、空对象都不是有效结论。 */
@@ -255,9 +292,10 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
 } {
   const contract = parseBusinessContract(answer);
   const structured = contract?.structured ?? null;
-  const complete = INVESTIGATION_COMPLETE.test(answer);
-  const partial = PARTIAL_SIGNAL.test(answer);
-  const dataFinding = hasQueryEvidence && DATA_LEVEL_ERROR_REPORT.test(answer);
+  const narrative = investigationNarrative(answer, contract);
+  const complete = INVESTIGATION_COMPLETE.test(narrative);
+  const partial = PARTIAL_SIGNAL.test(narrative);
+  const dataFinding = hasQueryEvidence && DATA_LEVEL_ERROR_REPORT.test(narrative);
   // 显式结构化正向契约不允许宽泛业务故障词翻盘，只检查窄口径的排查动作冲突。
   const structuredPositive = Boolean(contract && contract.outcome === BUSINESS_OUTCOME.SUCCESS);
 
@@ -266,17 +304,17 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
     return {outcome: contract.outcome, structured: contract.structured, reason: 'STRUCTURED_NEGATIVE'};
   }
   // 第 2 层：排查动作级负向信号优先于数据级错误报告与正向状态声明。
-  if (AGENT_BLOCKED_SIGNAL.test(answer)) {
+  if (AGENT_BLOCKED_SIGNAL.test(narrative)) {
     return {outcome: BUSINESS_OUTCOME.BLOCKED, structured, reason: 'AGENT_BLOCKED'};
   }
-  if (INSUFFICIENT_SIGNAL.test(answer)) {
+  if (INSUFFICIENT_SIGNAL.test(narrative)) {
     return {outcome: BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE, structured, reason: 'INSUFFICIENT_EVIDENCE'};
   }
-  if ((!structuredPositive || partial) && AGENT_FAILED_SIGNAL.test(answer)) {
+  if ((!structuredPositive || partial) && AGENT_FAILED_SIGNAL.test(narrative)) {
     return {outcome: BUSINESS_OUTCOME.FAILED, structured, reason: 'AGENT_FAILED'};
   }
   // 第 3 层：明确部分取证/排查尚未闭环，统一优先于正向结论与结构化正向状态，
-  // 不以数据级错误报告关键词为前提。
+  // 不以数据级错误报告关键词为前提；仅匹配指向执行动作的表达。
   if (partial) {
     return {outcome: BUSINESS_OUTCOME.PARTIAL, structured, reason: 'PARTIAL_EVIDENCE'};
   }
@@ -293,7 +331,7 @@ export function detectBusinessOutcome(answer: string, hasQueryEvidence: boolean)
     }
     return {outcome: BUSINESS_OUTCOME.SUCCESS, structured, reason: 'STRUCTURED_SUCCESS'};
   }
-  if (hasQueryEvidence && !partial && (complete || (dataFinding && CONCLUSIVE_DATA_REPORT.test(answer)))) {
+  if (hasQueryEvidence && !partial && (complete || (dataFinding && CONCLUSIVE_DATA_REPORT.test(narrative)))) {
     return {outcome: BUSINESS_OUTCOME.SUCCESS, structured: null,
       reason: dataFinding ? 'BUSINESS_ERROR_CODE_FOUND' : 'INVESTIGATION_COMPLETE'};
   }

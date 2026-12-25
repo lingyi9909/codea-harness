@@ -54,7 +54,13 @@ type Scenario =
   | 'structured-found-target-db-failure'
   | 'partial-plain-text-incomplete'
   | 'partial-structured-found-incomplete'
-  | 'partial-data-error-incomplete';
+  | 'partial-data-error-incomplete'
+  | 'business-incomplete-not-investigation'
+  | 'structured-business-incomplete'
+  | 'structured-records-pending-status'
+  | 'complete-business-pending-status'
+  | 'complete-business-not-ended'
+  | 'partial-blocked-after-evidence';
 
 const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
   id: 'part-' + name,
@@ -259,6 +265,21 @@ async function runScenario(scenario: Scenario) {
           {content: [{type: 'text', text: answer}, queryToolPart()]}));
       } else if (scenario === 'partial-data-error-incomplete') {
         messages.push(assistantMessage('仅查到部分记录，报文返回错误码，其余报文尚未核验。'));
+      } else if (scenario === 'business-incomplete-not-investigation') {
+        messages.push(assistantMessage('已完成排查，报文返回错误码 E02，原因为交易未完成。'));
+      } else if (scenario === 'structured-business-incomplete') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，报文返回错误码 E02，原因为交易未完成。"}'));
+      } else if (scenario === 'structured-records-pending-status') {
+        messages.push(assistantMessage(
+          '{"status":"found","summary":"已完成排查，查到一笔交易。",' +
+          '"records":[{"交易状态":"待核验","进度":"未完成"}]}'));
+      } else if (scenario === 'complete-business-pending-status') {
+        messages.push(assistantMessage('已完成排查，交易状态待核验。'));
+      } else if (scenario === 'complete-business-not-ended') {
+        messages.push(assistantMessage('已完成排查，报文显示业务未结束。'));
+      } else if (scenario === 'partial-blocked-after-evidence') {
+        messages.push(assistantMessage('已取得部分证据，后续查询权限不足导致排查终止。'));
       }
       return {data: messages};
     }},
@@ -641,4 +662,65 @@ test('R1 部分取证同类表达与优先级统一回归：不依赖错误报�
   assert.equal(detectBusinessOutcome(
     '{"status":"found","summary":"下游数据库连接失败，服务不可用","result":{"records":1}}', true).outcome,
     BUSINESS_OUTCOME.SUCCESS);
+});
+
+test('R1 第五轮：被查询业务未完成与排查尚未完成严格区分（反例保持 SUCCEEDED）', {timeout: 45000}, async () => {
+  const succeeded: Scenario[] = [
+    'business-incomplete-not-investigation',
+    'structured-business-incomplete',
+    'structured-records-pending-status',
+    'complete-business-pending-status',
+    'complete-business-not-ended',
+  ];
+  for (const scenario of succeeded) {
+    const value = await runScenario(scenario);
+    assert.equal(value.final?.status, 'SUCCEEDED', scenario);
+    assert.equal(value.prompts, 1, scenario);
+  }
+  const blocked = await runScenario('partial-blocked-after-evidence');
+  assert.equal(blocked.final?.status, 'FAILED');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.prompts, 1);
+});
+
+test('R1 第五轮统一回归表：业务数据状态不干预排查仲裁，执行动作未闭环仍受控', () => {
+  // 被查询业务本身未完成/待核验/未结束，或数据载荷字段含此类状态，均不得误判为排查未完成。
+  const succeeded = [
+    '已完成排查，报文返回错误码 E02，原因为交易未完成。',
+    '已完成排查，交易状态待核验。',
+    '已完成排查，报文显示业务未结束。',
+    '{"status":"found","summary":"已完成排查，报文返回错误码 E02，原因为交易未完成。"}',
+    '{"status":"found","summary":"已完成排查，查到一笔交易。",' +
+      '"records":[{"交易状态":"待核验","进度":"未完成"}]}',
+    '{"status":"found","summary":"已完成排查，查到一笔交易。",' +
+      '"data":{"交易状态":"待核验","业务进度":"未完成"}}',
+    '{"status":"found","summary":"已完成排查，查到一笔交易。","records":[{"排查状态":"待核验"}]}',
+  ];
+  for (const answer of succeeded) {
+    assert.equal(detectBusinessOutcome(answer, true).outcome, BUSINESS_OUTCOME.SUCCESS, answer);
+  }
+
+  // 明确指向排查/查询/取证/核验执行动作的部分取证仍统一落 PARTIAL。
+  const partials = [
+    '仅查到部分记录，排查尚未完成。',
+    '其余报文尚未核验。',
+    '仅查到部分记录，其余报文尚未核验，排查尚未完成。',
+    '只查到第一条报文，其余尚未核验。',
+    '仅完成部分取证，剩余记录待核验。',
+    '已取回部分报文，排查尚未结束。',
+    '仅取得部分记录，其余数据未核验。',
+    '已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。',
+    '{"status":"found","summary":"仅查到部分记录，其余报文尚未核验，排查尚未完成。"}',
+  ];
+  for (const answer of partials) {
+    assert.equal(detectBusinessOutcome(answer, true).outcome, BUSINESS_OUTCOME.PARTIAL, answer);
+  }
+
+  // 已取得部分证据但查询权限不足导致排查终止 -> BLOCKED（状态机落 FAILED）。
+  assert.equal(detectBusinessOutcome('已取得部分证据，后续查询权限不足导致排查终止。', true).outcome,
+    BUSINESS_OUTCOME.BLOCKED);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，但后续数据库查询失败，排查中断。', true).outcome,
+    BUSINESS_OUTCOME.FAILED);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，证据不足，无法核实结论。', true).outcome,
+    BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
 });
