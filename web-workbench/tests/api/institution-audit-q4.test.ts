@@ -236,6 +236,8 @@ test('P1-3 启动故障按来源分类，接入概览反映 OM02 实际配置', 
   assert.equal(startupFailureCheckName('OPENCODE_HTTP_503'), 'execution-config');
   assert.equal(startupFailureCheckName('SQLITE_BUSY'), 'sqlite-lease');
   assert.equal(startupFailureCheckName('INSTITUTION_API_DB_PATH_INVALID'), 'sqlite-lease');
+  assert.equal(startupFailureCheckName('INSTITUTION_API_DB_ALREADY_IN_USE'), 'sqlite-lease');
+  assert.equal(startupFailureCheckName('INSTITUTION_API_DB_WORKSPACE_CONFLICT'), 'sqlite-lease');
   assert.equal(startupFailureCheckName('UNKNOWN_STARTUP_ERROR'), 'startup');
 });
 

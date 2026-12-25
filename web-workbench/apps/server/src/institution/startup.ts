@@ -113,7 +113,7 @@ export function checkInstitutionPrerequisites(
  * 只有 SQLite 租约或数据库路径异常才归入 sqlite-lease，其余归入 execution-config / startup。
  */
 export function startupFailureCheckName(code: string): string {
-  if (/SQLITE|DATABASE|DB_PATH|LEASE/i.test(code)) {
+  if (/SQLITE|DATABASE|_DB_|DB_PATH|LEASE/i.test(code)) {
     return 'sqlite-lease';
   }
   if (/OPENCODE|SKILL|MODEL|RECOVERY|PERMISSION/i.test(code)) {

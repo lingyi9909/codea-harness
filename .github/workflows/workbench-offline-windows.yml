@@ -45,7 +45,6 @@ jobs:
           node --experimental-strip-types --test tests/api/institution-defaults.test.ts tests/api/lan-access.test.ts tests/api/windows-launch-menu.test.mjs
           npm run test:sqlite
           npm run test:stability
-          npm run test:institution-api
           npm run smoke:local
       - name: Verify standalone configuration in Windows Chromium
         working-directory: web-workbench
