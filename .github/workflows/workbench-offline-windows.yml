@@ -53,6 +53,47 @@ jobs:
           if($LASTEXITCODE -ne 0) { throw 'Windows Chromium install failed' }
           node --experimental-strip-types --test tests/ui/anonymous-institution.test.ts tests/ui/unified-config.test.ts
           if($LASTEXITCODE -ne 0) { throw 'Standalone configuration browser test failed' }
+      - name: Verify PowerShell and CMD CRLF command separator semantics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $dir=Join-Path $env:RUNNER_TEMP 'r14-crlf-semantics'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          @'
+          import {appendFileSync} from 'node:fs';
+          appendFileSync('markers.log', 'QUERY\n');
+          console.log('{"success":false}');
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'query.mjs') -Encoding utf8
+          @'
+          import {appendFileSync} from 'node:fs';
+          appendFileSync('markers.log', 'CLEANUP\n');
+          console.log('{"success":true}');
+          '@ | Set-Content -LiteralPath (Join-Path $dir 'cleanup.mjs') -Encoding utf8
+          $crlf="node query.mjs`r`nnode cleanup.mjs`r`n"
+          $crlfFile=Join-Path $dir 'crlf.cmd'
+          [IO.File]::WriteAllText($crlfFile, $crlf, [Text.Encoding]::ASCII)
+          Push-Location $dir
+          try {
+            # 真实 PowerShell：CRLF 换行分隔两条独立命令
+            Remove-Item -LiteralPath 'markers.log' -Force -ErrorAction SilentlyContinue
+            $psOut = Invoke-Expression $crlf 2>&1
+            if($LASTEXITCODE -ne 0) { throw 'PowerShell CRLF chain failed' }
+            $psText = ($psOut | ForEach-Object { $_.ToString() }) -join "`n"
+            if($psText.Trim() -ne "{`"success`":false}`n{`"success`":true}") { throw "PowerShell CRLF stdout mismatch: $psText" }
+            $psMarkers = (Get-Content -LiteralPath 'markers.log' -Raw).Trim() -split "`r?`n"
+            if(($psMarkers -join ',') -ne 'QUERY,CLEANUP') { throw 'PowerShell CRLF execution order mismatch' }
+
+            # 真实 CMD：CRLF 换行分隔两条独立命令
+            Remove-Item -LiteralPath 'markers.log' -Force -ErrorAction SilentlyContinue
+            $cmdOut = & cmd.exe /d /s /c $crlfFile 2>&1
+            if($LASTEXITCODE -ne 0) { throw 'CMD CRLF chain failed' }
+            $cmdText = ($cmdOut | ForEach-Object { $_.ToString() }) -join "`n"
+            if($cmdText.Trim() -ne "{`"success`":false}`n{`"success`":true}") { throw "CMD CRLF stdout mismatch: $cmdText" }
+            $cmdMarkers = (Get-Content -LiteralPath 'markers.log' -Raw).Trim() -split "`r?`n"
+            if(($cmdMarkers -join ',') -ne 'QUERY,CLEANUP') { throw 'CMD CRLF execution order mismatch' }
+            Write-Output 'WINDOWS_CRLF_SEMANTICS ps=ok cmd=ok'
+          } finally { Pop-Location }
+
       - name: Keep only runtime dependencies
         working-directory: web-workbench
         run: npm prune --omit=dev --ignore-scripts --no-audit --no-fund
@@ -91,6 +132,7 @@ jobs:
             'apps/server/src/institution/query-evidence-accumulator.ts',
             'apps/server/src/institution/query-evidence-diagnostics.ts',
             'apps/server/src/institution/query-evidence-policy.ts',
+            'apps/server/src/institution/query-command-source.ts',
             'apps/server/src/institution/query-script-evidence.ts',
             'apps/server/src/institution/query-script-output.ts',
             'apps/server/src/institution/recovery.ts',

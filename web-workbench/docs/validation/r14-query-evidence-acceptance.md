@@ -545,3 +545,46 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - 离线包下载（Artifact `18025471019`，`codea-workbench-windows-offline`，24,061,018 字节，SHA256 `2c90b7e4dd6025a55379b86e3edd78711e053f71e5b27a20aff64c6df97da61d`）：
   https://github.com/lingyi9909/codea-harness/actions/runs/52232502618/artifacts/18025471019
 - 部署方式不变：`启动工作台.cmd "D:\teamai"`；不新增环境变量、不改 Skill、不强制升级现有 Python 脚本；旧脚本兼容范围与推荐输出契约同第 10.3 节。
+
+## 13. R14 第六轮专项整改（审核基线 `f9f17b95`，最新权威规则）
+
+本轮仅处理 R14-6.1 查询输出来源可信性及 C02 测试假阳性；R14-4.2 与其余已关闭事项维持原验收结论，不扩大研发范围。
+
+### 13.1 根因与最终实现
+
+新增独立模块 `apps/server/src/institution/query-command-source.ts`，将命令输出来源判定收敛为四类互斥分类，停止以散点黑名单修补：
+- `QUERY_SCRIPT`：已识别查询脚本，允许进入业务结果判断；
+- `NEUTRAL_WRAPPER`：可证明无独立业务输出的目录切换、环境赋值、无输出守卫；
+- `STDIN_FILTER`：按逐命令形式白名单可证明仅消费当前 stdin 的过滤器；
+- `UNPROVEN`：无法证明输出来源的其他命令，拒绝作为查询成功证据。
+
+`query-script-evidence.ts` 收敛为命令分段（`parseShellCommand`）、条件链执行分析（`analyzeCommandExecution`）与输出归属门（`analyzeOutputAttribution`），三类职责保持独立；L3 契约判定仍在 `query-script-output.ts`。
+
+1. **管道过滤器参数归属（P0）**
+   - 根因：旧实现用通用「模式过滤器 + 值选项」规则覆盖所有命令，把 `grep -e success previous.json` 中的 `previous.json` 误当作第二个筛选表达式；且 POSIX 选项大小写不敏感匹配导致 `grep -f`（外部模式文件）被误认为 `grep -F`（固定字符串）。
+   - 实现：`FILTER_FORMS` 逐命令声明合法布尔开关、带值选项与位置参数语义；`grep` 家族的 `-e`/`--regexp` 为显式表达式选项，显式指定后禁止任何位置操作数（grep 会将其解释为文件输入），无显式表达式时最多允许一个位置表达式；`-f`/`--file`、`-r`/`-R`、`-d`、PowerShell `-Path`/`-LiteralPath`/`-InputObject` 等独立输入选项不进入白名单；POSIX 命令严格区分选项大小写，PowerShell 命令大小写不敏感；未知选项、额外文件操作数、选项缺少参数值、多级管道中任一环节不可证明均返回 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`。保留 `head -20`、`grep -e success`、`grep success`、`Select-Object -First 20`、`Select-String -Pattern ...`、`2>&1` 等正常场景。
+
+2. **单个 `&` 命令连接符（P0）**
+   - 根因：旧解析器只识别 `&&`，单个 `&` 留在同一 token 列表中且只取首个 `.py` 参数，导致 `python3 query_message.py & python3 cleanup.py` 的 `cleanup.py` 输出被误归属查询脚本。
+   - 实现：`parseShellCommand()` 显式区分段首 PowerShell 调用运算符 `& python ...`、`2>&1`/`>&2`/`<&0` 重定向与 `&>` 全流重定向；其余单 `&` 在 Bash 表示后台执行、CMD 表示命令连接，方言与输出来源无法可靠证明，标记 `reliable=false` 并由输出归属门返回 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`；保留 `cd scripts; & python ...` 等正常调用。
+
+3. **动态回显来源（P0）**
+   - 根因：旧 `isNeutralTextEcho()` 仅检查正向结果词汇与括号，将 `echo "$PREVIOUS"` 这类环境变量展开视为静态中性文本。
+   - 实现：新增 `isStaticNeutralEcho()`，要求 `echo`/`Write-Output`/`Write-Host` 全部参数为静态中性文本（拒绝 `$VAR`、`${VAR}`、`$(...)`、反引号命令替换、CMD `%VAR%`/`!VAR!`、PowerShell `$env:VAR`、括号表达式等动态来源），再复用 L3 正向契约语义判定；不执行命令、不读取真实环境变量内容、不增加敏感信息落库；保留 `echo done` 等正常场景。
+
+4. **C02 测试假阳性（P1）**
+   - 根因：真实 Bash `-c` 原始字符串中的 `\r` 不是命令分隔符，第一个脚本实际未执行（打开 `query_message.py\r` 失败）而第二个脚本成功、退出码仍为 0；旧用例仅检查退出码与分类器结果，形成假阳性。
+   - 实现：保留 CRLF 解析器专项测试；真实 Bash 用例增加独立执行标记文件、stderr 为空、实际 stdout 精确匹配与执行顺序断言，并从真实 Bash 用例集移除 C02；新增专项核验真实 Bash 原始 CRLF 行为（标记仅 `CLEANUP`、stderr 非空、stdout 仅 cleanup 输出），明确不将 Bash 结果描述为 PowerShell/CMD 执行；Windows CI 新增 `Verify PowerShell and CMD CRLF command separator semantics` 步骤，用真实 `pwsh` 与 `cmd.exe` 分别验证 CRLF 两条命令的执行标记与顺序；离线包必需文件清单纳入 `query-command-source.ts`。
+
+### 13.2 测试与回归结果
+
+- 新增 `tests/api/institution-query-evidence-phase6.test.ts`：E01–E10 全通过；请求数据 `msgSn=000123` 与历史文件 `msgSn=OTHER` 严格区分；E01–E05 均断言 `evidenceCount=0`；每条用例同时验证模型回答「未查询到匹配报文」与「找到 1 条异常报文」且均不得凭回答产生成功证据；覆盖 `state.output` / `state.content[].text`、真实状态机 + SQLite 落库、七字段、错误码、`ignoredTools.reason`、`promptCount=1` 与零 stdout/命令参数/报文编号泄漏；E01–E07/E09/E10 由真实 Python/Bash 子进程驱动并核验执行标记、stderr、stdout 与顺序。
+- 第五轮测试修正 C02 假阳性并扩充真实 Bash 执行标记与 stderr 断言。
+- 稳定性专项：**184/184 通过**（原 178 项全保留 + 新增 1 项 C02 语义核验 + 第六轮 5 组），0 失败、0 跳过。
+- 完整非浏览器 API 回归（16 套件）：**336 通过 / 0 失败 / 1 历史 Windows 专项跳过**（`test:stability` 184 项；其余 15 套件 152 过 / 0 败 / 1 跳过）。
+- R2 延迟失败事件连续 20 次：`R2_CONSECUTIVE pass=20 fail=0`；`typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+- PowerShell / CMD 实机边界：本机无 `pwsh`/`cmd.exe`，其命令文本仅做工具分类与集成验证，实机换行与打包由 Windows CI 步骤覆盖。
+
+### 13.3 Windows 离线包
+
+（待本轮 Commit 触发 Windows CI 后补全 Run ID、Artifact ID、文件大小与 SHA256。）

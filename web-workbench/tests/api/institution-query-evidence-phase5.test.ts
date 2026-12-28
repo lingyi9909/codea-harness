@@ -8,14 +8,15 @@
  * 4. 两种 OpenCode 工具输出结构（state.output 与 state.content[].text）一致性；
  * 5. 真实 InstitutionIntegration + InstitutionTaskStore + SQLite 落库 + 七字段证据诊断 +
  *    禁止重投 Prompt + 原始事件零 stdout/命令参数泄漏；
- * 6. 真实 Python 子进程与真实 Bash 复合命令执行（含 LF/CRLF 换行命令）。
+ * 6. 真实 Python 子进程与真实 Bash 复合命令执行（含 LF 换行与 CRLF 平台语义区分）。
  *
- * 环境边界：本机无 pwsh，PowerShell 命令仅做工具分类/集成验证，不伪称实机执行。
+ * 环境边界：本机无 pwsh/cmd，PowerShell/CMD 命令仅做工具分类/集成验证，不伪称实机执行；
+ * CRLF 作为 Windows 换行语义由解析器专项与 Windows CI 的 pwsh/cmd 步骤分别实测。
  */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync, rmSync} from 'node:fs';
-import {writeFile} from 'node:fs/promises';
+import {readFile, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -337,46 +338,64 @@ test('真实 Python 进程输出：D01–D08 输出契约驱动完整任务链�
   }
 });
 
-test('真实 Bash 复合命令：C01–C07/C10 换行命令与管道输出归属驱动完整任务链路', async t => {
+test('真实 Bash 复合命令：C01/C03–C07/C10 换行命令与管道输出归属驱动完整任务链路', async t => {
   if (!PYTHON_BIN || !BASH_BIN) {
     t.skip('本机缺少 Python 或 bash，真实 Bash 复合命令子进程验证未执行');
     return;
   }
   const root = mkdtempSync(join(tmpdir(), 'inst-r14-r5-bash-'));
   try {
+    // 每个脚本写入独立执行标记，确保复合命令中的目标脚本确实按预期执行（不依赖退出码 0 假象）。
+    const markerScript = (name: string, stdout: string) =>
+      `import json\nopen('markers.log','a').write('${name}\\n')\nprint(${stdout})\n`;
     await writeFile(join(root, 'query_message.py'),
-      'import json\nprint(json.dumps({"success": False}))\n', 'utf8');
+      markerScript('QUERY', 'json.dumps({"success": False})'), 'utf8');
     await writeFile(join(root, 'query_success.py'),
-      'import json\nprint(json.dumps({"success": True, "records": [{"msgSn": "M7"}]}))\n', 'utf8');
-    await writeFile(join(root, 'query_silent.py'), 'pass\n', 'utf8');
+      markerScript('QUERY', 'json.dumps({"success": True, "records": [{"msgSn": "M7"}]})'), 'utf8');
+    await writeFile(join(root, 'query_silent.py'),
+      "open('markers.log','a').write('QUERY\\n')\n", 'utf8');
     await writeFile(join(root, 'cleanup.py'),
-      'import json\nprint(json.dumps({"success": True}))\n', 'utf8');
+      markerScript('CLEANUP', 'json.dumps({"success": True})'), 'utf8');
     await writeFile(join(root, 'previous.json'), '{"success":true,"records":[{"msgSn":"OLD"}]}\n', 'utf8');
 
     const exec = (cmd: string) => {
       const proc = spawnSync(BASH_BIN!, ['-c', cmd], {encoding: 'utf8', cwd: root});
-      return {stdout: (proc.stdout ?? '').trim(), exitCode: proc.status ?? -1};
+      return {
+        stdout: (proc.stdout ?? '').trim(),
+        stderr: proc.stderr ?? '',
+        exitCode: proc.status ?? -1,
+      };
     };
     const cases: Array<{id: string; cmd: string; expectStatus: 'SUCCEEDED' | 'UNKNOWN';
-      reason?: string}> = [
+      reason?: string; expectedStdout: string; expectedMarkers: string[]}> = [
       {id: 'C01', cmd: `${PYTHON_BIN} query_message.py\n${PYTHON_BIN} cleanup.py`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
-      {id: 'C02', cmd: `${PYTHON_BIN} query_message.py\r\n${PYTHON_BIN} cleanup.py`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
+        expectStatus: 'UNKNOWN', reason: AMBIGUOUS,
+        expectedStdout: '{"success": false}\n{"success": true}', expectedMarkers: ['QUERY', 'CLEANUP']},
       {id: 'C03', cmd: `${PYTHON_BIN} query_silent.py\n${PYTHON_BIN} cleanup.py`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
+        expectStatus: 'UNKNOWN', reason: AMBIGUOUS,
+        expectedStdout: '{"success": true}', expectedMarkers: ['QUERY', 'CLEANUP']},
       {id: 'C04', cmd: `${PYTHON_BIN} query_silent.py | cat previous.json`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
+        expectStatus: 'UNKNOWN', reason: AMBIGUOUS,
+        expectedStdout: '{"success":true,"records":[{"msgSn":"OLD"}]}', expectedMarkers: ['QUERY']},
       {id: 'C05', cmd: `${PYTHON_BIN} query_silent.py | head -n 1 previous.json`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
+        expectStatus: 'UNKNOWN', reason: AMBIGUOUS,
+        expectedStdout: '{"success":true,"records":[{"msgSn":"OLD"}]}', expectedMarkers: ['QUERY']},
       {id: 'C06', cmd: `${PYTHON_BIN} query_silent.py | echo 未查询到匹配报文`,
-        expectStatus: 'UNKNOWN', reason: AMBIGUOUS},
-      {id: 'C07', cmd: `${PYTHON_BIN} query_success.py | head -20`, expectStatus: 'SUCCEEDED'},
-      {id: 'C10', cmd: `${PYTHON_BIN} query_success.py`, expectStatus: 'SUCCEEDED'},
+        expectStatus: 'UNKNOWN', reason: AMBIGUOUS,
+        expectedStdout: '未查询到匹配报文', expectedMarkers: ['QUERY']},
+      {id: 'C07', cmd: `${PYTHON_BIN} query_success.py | head -20`, expectStatus: 'SUCCEEDED',
+        expectedStdout: '{"success": true, "records": [{"msgSn": "M7"}]}', expectedMarkers: ['QUERY']},
+      {id: 'C10', cmd: `${PYTHON_BIN} query_success.py`, expectStatus: 'SUCCEEDED',
+        expectedStdout: '{"success": true, "records": [{"msgSn": "M7"}]}', expectedMarkers: ['QUERY']},
     ];
     for (const item of cases) {
+      rmSync(join(root, 'markers.log'), {force: true});
       const proc = exec(item.cmd);
       assert.equal(proc.exitCode, 0, `${item.id} 真实 Bash 进程退出码应为 0`);
+      assert.equal(proc.stderr, '', `${item.id} 真实 Bash stderr 应为空，实际 ${proc.stderr}`);
+      assert.equal(proc.stdout, item.expectedStdout, `${item.id} 实际 stdout 与预期不符`);
+      const markers = (await readFile(join(root, 'markers.log'), 'utf8')).trim().split(/\r?\n/);
+      assert.deepEqual(markers, item.expectedMarkers, `${item.id} 目标脚本执行顺序不符`);
       for (const useStateOutput of [false, true]) {
         const scenario: ScenarioCase = {
           id: 'realbash-' + item.id + (useStateOutput ? '-out' : '-content'),
@@ -387,6 +406,35 @@ test('真实 Bash 复合命令：C01–C07/C10 换行命令与管道输出归属
         assertScenarioOutcome(await runCase(scenario, useStateOutput), scenario);
       }
     }
+  } finally {
+    rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('真实 Bash 原始 CRLF 语义核验：与 Windows PowerShell/CMD 换行语义分别对待', async t => {
+  if (!PYTHON_BIN || !BASH_BIN) {
+    t.skip('本机缺少 Python 或 bash，真实 Bash CRLF 语义验证未执行');
+    return;
+  }
+  const root = mkdtempSync(join(tmpdir(), 'inst-r14-r5-bash-crlf-'));
+  try {
+    await writeFile(join(root, 'query_message.py'),
+      "open('markers.log','a').write('QUERY\\n')\nimport json\nprint(json.dumps({'success': False}))\n", 'utf8');
+    await writeFile(join(root, 'cleanup.py'),
+      "open('markers.log','a').write('CLEANUP\\n')\nimport json\nprint(json.dumps({'success': True}))\n", 'utf8');
+    const cmd = `${PYTHON_BIN} query_message.py\r\n${PYTHON_BIN} cleanup.py`;
+    const proc = spawnSync(BASH_BIN!, ['-c', cmd], {encoding: 'utf8', cwd: root});
+    const stdout = (proc.stdout ?? '').trim();
+    const stderr = proc.stderr ?? '';
+    const markers = (await readFile(join(root, 'markers.log'), 'utf8')).trim().split(/\r?\n/);
+    // Bash -c 原始字符串中的 \r 属于文件名而非命令分隔符：第一个脚本未执行，退出码仍可能为 0。
+    // 因此不得将 C02 的 Bash 原始 CRLF 结果描述成 PowerShell/CMD 的真实执行结果。
+    assert.equal(proc.status, 0);
+    assert.deepEqual(markers, ['CLEANUP'], '真实 Bash 原始 CRLF 下第一个脚本并未执行');
+    assert.notEqual(stderr, '', '真实 Bash 原始 CRLF 应产生 stderr 错误提示');
+    assert.equal(stdout, '{"success": true}');
+    assert.equal(classifyBothStructures(cmd, stdout).reason, AMBIGUOUS,
+      '解析器按 CRLF 独立命令保守拒绝归属，不采纳仅来自 cleanup 的成功输出');
   } finally {
     rmSync(root, {recursive: true, force: true});
   }
