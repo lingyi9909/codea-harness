@@ -81,15 +81,16 @@ jobs:
             const stdout = (proc.stdout ?? '').replace(/\r\n/g, '\n').trim();
             const stderr = (proc.stderr ?? '').trim();
             const markers = readFileSync(join(dir, 'markers.log'), 'utf8').replace(/\r\n/g, '\n').trim();
-            if (proc.status !== 0) throw new Error(name + ' CRLF exit ' + proc.status + ' stderr=' + stderr);
-            if (stderr) throw new Error(name + ' CRLF stderr: ' + stderr);
-            if (stdout !== expected) throw new Error(name + ' CRLF stdout: ' + JSON.stringify(stdout));
-            if (markers !== expectedMarkers) throw new Error(name + ' CRLF markers: ' + JSON.stringify(markers));
+            const fail = (msg) => { console.log('::error::' + msg); throw new Error(msg); };
+            if (proc.status !== 0) fail(name + ' CRLF exit ' + proc.status + ' stderr=' + stderr);
+            if (stderr) fail(name + ' CRLF stderr: ' + stderr);
+            if (stdout !== expected) fail(name + ' CRLF stdout: ' + JSON.stringify(stdout));
+            if (markers !== expectedMarkers) fail(name + ' CRLF markers: ' + JSON.stringify(markers));
             console.log('WINDOWS_CRLF_SEMANTICS ' + name + '=ok');
           }
           '@ | Set-Content -LiteralPath (Join-Path $dir 'verify-crlf.mjs') -Encoding utf8
           node (Join-Path $dir 'verify-crlf.mjs') $dir
-          if($LASTEXITCODE -ne 0) { throw 'Windows CRLF semantics verification failed' }
+          if($LASTEXITCODE -ne 0) { Write-Output "::error::Windows CRLF semantics verification failed"; exit 1 }
 
       - name: Keep only runtime dependencies
         working-directory: web-workbench
