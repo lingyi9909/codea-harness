@@ -168,13 +168,14 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       return;
     }
     let live=true;let timer:ReturnType<typeof setTimeout>;
-    // SSE 为实时消息主通道；轮询仅做状态校验与断线恢复，连接在线时显著降低频率。
+    // SSE 为实时消息主通道；轮询仅做低频状态校验与断线恢复。
     const connected=stream.connectionState==='connected';
     const busy=()=>Boolean(state?.active||pendingExecution?.id===id);
-    const poll=async()=>{let interval=connected?(busy()?6000:20000):(busy()?2500:8000);try{
+    const nextInterval=(active:boolean)=>active?2500:connected?8000:5000;
+    const poll=async()=>{let interval=nextInterval(busy());try{
       const value=await api.chat(id);
       if(!live)return;
-      interval=connected?(value.active||pendingExecution?.id===id?6000:20000):(value.active||pendingExecution?.id===id?2500:8000);
+      interval=nextInterval(value.active||pendingExecution?.id===id);
       if(restoreContext.current){
         if(migrating.current&&value.directory!==directory){
           rememberChat(localStorage,sessionKey,value.directory,{id,title:displayChatTitle(value.title,summarizeFirstInput(value.messages.find(m=>m.role==='user')?.text,Boolean(investigationRef.current))),updated:Date.now()});

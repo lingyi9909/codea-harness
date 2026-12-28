@@ -656,6 +656,7 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 ### 14.5 Windows 离线部署包与 CI 排障
 
 - 首次 CI（Run `52270603298`，Commit `e0be15bb`）在步骤 7「Verify standalone configuration in Windows Chromium」失败：在线 SSE 降频轮询后缺少终态权威快照校验，浏览器用例等待最终结论超时。补充 Commit `500a17e5` 后在 `chatStream.ts` 生命周期事件触发一次状态校验，并在 `DirectChat.tsx` 活跃轮询判定中纳入 `pendingExecution`，Run `52272272246` 步骤 7 与步骤 8（PowerShell/CMD CRLF 语义）均通过。
+- Run `52274362154`（Commit `8ac7d2de`）步骤 7 再次偶发失败：若 SSE 在终态事件前未就绪，在线空闲 20s 轮询间隔会错过 5s 浏览器断言窗口。进一步将轮询降频收敛为「活跃 2.5s、在线空闲 8s、断线恢复 5s」（仍较原 0.9s/1.8s 明确降频），由 SSE 生命周期事件触发单次即时校验。
 - 离线包必需文件清单已纳入阶段二新增的共用模块 `apps/server/src/institution/snapshot-reader.ts`。
 
 （待最终 CI 完成后补全 Run ID、Artifact ID、字节数与 SHA256。）
