@@ -1,5 +1,5 @@
 /**
- * 原生 Session 中断结果确认（R3）。
+ * 原生 Session 中断结果确认。
  *
  * 业务背景：
  * - 表单/权限阻断或执行超时时工作台会请求 OpenCode 中断 Session；
@@ -14,6 +14,7 @@
  */
 import {setTimeout as delay} from 'node:timers/promises';
 import type {chatConnection} from '../modules/chat/connection.ts';
+import {DIAGNOSTIC_EVENT, INSTITUTION_ERROR_CODE} from './constants.ts';
 
 type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
 
@@ -53,4 +54,26 @@ export async function interruptAndVerifyStop(
   } catch {
     return false;
   }
+}
+
+/**
+ * 中断确认与「停止不可确认」诊断/占位登记的统一入口。
+ * 正常执行与启动恢复对账共用，避免两条路径分叉或重复记录。
+ */
+export async function interruptWithUnconfirmedReport(
+  client: NativeClient,
+  sessionID: string,
+  taskId: string,
+  report: {
+    note: (eventType: string, detail?: string) => void;
+    onUnconfirmedStop?: (taskId: string, sessionID: string, reason: string) => void;
+  },
+  reason: string = INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED,
+): Promise<boolean> {
+  if (await interruptAndVerifyStop(client, sessionID)) {
+    return true;
+  }
+  report.note(DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, reason);
+  report.onUnconfirmedStop?.(taskId, sessionID, reason);
+  return false;
 }

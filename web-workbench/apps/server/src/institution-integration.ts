@@ -30,7 +30,7 @@ import {type ExecutionRegistry} from './execution-registry.ts';
 import type {SceneConfigStore} from './scene-config.ts';
 import type {SceneAccessStore} from './scene-access.ts';
 import type {chatConnection} from './modules/chat/connection.ts';
-import {InstitutionTaskStore,TASK_DELIVERY_STAGE,validConcurrency} from './institution-task-store.ts';
+import {InstitutionTaskStore} from './institution-task-store.ts';
 import {encodeSafeFailure} from './institution-failure-diagnostics.ts';
 import type {InstitutionConcurrency,TaskRow,TaskStatus} from './institution-task-store.ts';
 import {
@@ -40,7 +40,6 @@ import {
   INSTITUTION_LIMITS,
   NATIVE_EVENT_CAPABILITY,
   type NativeEventCapability,
-  httpStatusForInstitutionCode,
   institutionDigest,
   institutionIntegrationConfig,
   transientInstitutionPollError,
@@ -49,11 +48,9 @@ import {
 import type {
   InstitutionExecutionState,
   NativeEventInput,
-  PendingForm,
-  PendingPermission,
 } from './institution/execution-state.ts';
 import type {SnapshotMessage} from './institution/result-evidence.ts';
-import {readVerifiedChildMessages} from './institution/child-session-reader.ts';
+import {readSessionSnapshot, type SessionSnapshot} from './institution/snapshot-reader.ts';
 import {textFromEventContent} from './institution/query-evidence.ts';
 import {recoverInstitutionTasks} from './institution/recovery.ts';
 import type {RecoverySummary} from './institution/recovery.ts';
@@ -123,7 +120,6 @@ export const institutionTaskStatus = (row: TaskRow) => ({
   result: row.status === 'SUCCEEDED' && row.result_text ? {summary: row.result_text} : null,
   errorCode: row.status === 'FAILED' || row.status === 'UNKNOWN' ? row.error_code : null,
 });
-const status = institutionTaskStatus;
 
 /**
  * 任务执行服务（类比 Java 的 @Service + 有界线程池 ExecutorService）。
@@ -144,7 +140,7 @@ export class InstitutionIntegration {
   private readonly active=new Set<Promise<void>>();
   /** One shared native event subscription for all institution tasks (not one per task). */
   private eventStream?:Promise<void>;
-  // R2：事件能力状态明确区分 UNSUPPORTED / CONNECTING / ONLINE / UNAVAILABLE。
+  // 事件能力状态明确区分 UNSUPPORTED / CONNECTING / ONLINE / UNAVAILABLE。
   // 订阅已创建但首条事件未到达（CONNECTING）时禁止旧版成功推断，避免延迟失败事件被覆盖。
   private eventCapability: NativeEventCapability = NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
   /** 以下四个运行时映射由事件订阅与 task-runner.ts 共享，仅本类与 runner 访问。 */
@@ -250,7 +246,7 @@ export class InstitutionIntegration {
   }
 
   /**
-   * R11：配置读取瞬断后启动有界退避恢复调度。
+   * 配置读取瞬断后启动有界退避恢复调度。
    * 排队任务均写入带去重键的明确诊断，持续不可用时给出处理策略，禁止无解释的 QUEUED。
    */
   private scheduleConfigRecovery(error: unknown): void {
@@ -284,7 +280,7 @@ export class InstitutionIntegration {
       return;
     }
     this.configRecoveryTimer = setTimeout(() => {
-      // P0-7：探测期间保持 configProbing=true，禁止并发 pump() 绕过指纹领取任务。
+      // 探测期间保持 configProbing=true，禁止并发 pump() 绕过指纹领取任务。
       this.configRecoveryTimer = undefined;
       void this.probeConfigRecovery();
     }, delayMs);
@@ -317,7 +313,7 @@ export class InstitutionIntegration {
   }
 
   /**
-   * 启动期分阶段恢复（API06/API07）：无首个 HTTP 请求也必须执行。
+   * 启动期分阶段恢复：无首个 HTTP 请求也必须执行。
    * 先完成未投递任务排队与指纹计算，再启动原 Session 只读对账和正常调度。
    * 恢复失败时置 degraded，禁止领取新任务，由启动层按 isolated/strict 处理。
    */
@@ -344,7 +340,7 @@ export class InstitutionIntegration {
       fingerprint: this.currentConfig?.fingerprint ?? '',
       maxConcurrency: this.tasks.concurrency(),
       onDispatchStart: taskId => this.recoveryReserved.add(taskId),
-      // R5：恢复对账释放名额后立即补位消费队列，无需等待新的 B 平台请求。
+      // 恢复对账释放名额后立即补位消费队列，无需等待新的 B 平台请求。
       onDispatchDone: taskId => {
         this.recoveryReserved.delete(taskId);
         this.pump();
@@ -407,7 +403,7 @@ export class InstitutionIntegration {
   /**
    * API 创建任务：Repository.create() 先落库，再通知 pump() 消费。
    * 幂等重放不会重复创建 Session；调用方拿到 taskId 后即可异步轮询。
-   * P0-7：允许直接传入本次已解析的 fingerprint，避免并发 pump 清空 currentConfig 后入库空指纹。
+   * 允许直接传入本次已解析的 fingerprint，避免并发 pump 清空 currentConfig 后入库空指纹。
    */
   create(
     userHash: string,
@@ -421,7 +417,7 @@ export class InstitutionIntegration {
     if (this.closed || this.startupDegraded) {
       throw new AuthProblem(503, 'INSTITUTION_MODULE_UNAVAILABLE');
     }
-    // R4：入队即持久化当前有效配置指纹，保证从未领取即重启的 QUEUED 任务可安全恢复。
+    // 入队即持久化当前有效配置指纹，保证从未领取即重启的 QUEUED 任务可安全恢复。
     const effectiveFingerprint = fingerprint !== undefined
       ? fingerprint
       : this.currentConfig?.fingerprint ?? null;
@@ -430,11 +426,11 @@ export class InstitutionIntegration {
     if (created.created) {
       void this.pump();
     }
-    return {data: status(created.row), created: created.created};
+    return {data: institutionTaskStatus(created.row), created: created.created};
   }
 
   /**
-   * HTTP 入口（R12 / P0-7）：身份与参数校验通过后先做数据库幂等预检，再刷新有效配置。
+   * HTTP 入口：身份与参数校验通过后先做数据库幂等预检，再刷新有效配置。
    * 历史请求重试不依赖 OpenCode 可用性：相同 requestId 同参数返回原任务，异参返回 409；
    * 只有新任务才需要有效执行配置与指纹，create() 内的事务并发幂等校验保持不变。
    * 直接使用本次刷新返回的 fingerprint，且不以 await pump() 阻塞 HTTP 202 响应。
@@ -453,7 +449,7 @@ export class InstitutionIntegration {
     const existing = this.tasks.existingByRequest(
       this.cfg.clientId, userHash, requestId, day, msgSn, gatewayServiceName);
     if (existing) {
-      return {data: status(existing), created: false};
+      return {data: institutionTaskStatus(existing), created: false};
     }
     let config: ResolvedExecutionConfig;
     try {
@@ -463,7 +459,7 @@ export class InstitutionIntegration {
         error instanceof AuthProblem ? error.code : INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
       throw new AuthProblem(503, INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
     }
-    // P0-7：本次已强制重读远端，仅让紧随其后的首次 pump 复用该结果；不以 await pump 阻塞响应。
+    // 本次已强制重读远端，仅让紧随其后的首次 pump 复用该结果；不以 await pump 阻塞响应。
     this.skipNextPumpRefresh = true;
     try {
       return this.create(userHash, requestId, day, msgSn, gatewayServiceName, externalUserId,
@@ -480,7 +476,7 @@ export class InstitutionIntegration {
     if (!row) {
       throw new AuthProblem(404, 'INVESTIGATION_NOT_FOUND');
     }
-    return status(row);
+    return institutionTaskStatus(row);
   }
 
   listAdmin(statusFilter: TaskStatus | undefined, query: string | undefined, offset: number,
@@ -555,7 +551,7 @@ export class InstitutionIntegration {
       return false;
     }
     if(!this.eventStream){
-      // R2：开始订阅并不等于订阅已在线；先进入 CONNECTING，等待首条事件或活动信号。
+      // 开始订阅并不等于订阅已在线；先进入 CONNECTING，等待首条事件或活动信号。
       this.eventCapability = NATIVE_EVENT_CAPABILITY.CONNECTING;
       const running=this.consumeNativeEvents(client);
       this.eventStream=running.finally(()=>{this.eventStream=undefined;});
@@ -577,7 +573,7 @@ export class InstitutionIntegration {
           }
           this.eventCapability = NATIVE_EVENT_CAPABILITY.ONLINE;
           const data = event.data as unknown as Record<string, unknown>;
-          // P0-3：对齐 OpenCode 原生协议，form.created 的会话标识位于 event.data.form.sessionID；
+          // 对齐 OpenCode 原生协议，form.created 的会话标识位于 event.data.form.sessionID；
           // 兼容旧测试/旧版本在 data.sessionID 直接携带标识的载荷。
           const nativeForm = data.form as Record<string, unknown> | undefined;
           const sessionId = event.type === 'form.created' && typeof nativeForm?.sessionID === 'string'
@@ -609,7 +605,7 @@ export class InstitutionIntegration {
           }
           // 先向本轮状态机记录原生事件，再写诊断和唤醒快照核验；
           // 乱序、重复或旧轮事件由状态机统一过滤，不得回退已确定终态。
-          // R14-2：OpenCode 2.4.x 的 called/success/failed 只带 data.id 不带 name，
+          // OpenCode 2.4.x 的 called/success/failed 只带 data.id 不带 name，
           // 工具名在 session.tool.input.started.data.name，输入在 called.data.input / input.started。
           const toolCallId = event.type.startsWith('session.tool.') &&
             typeof data.id === 'string' && data.id ? data.id : undefined;
@@ -718,7 +714,7 @@ export class InstitutionIntegration {
       await delay(NO_EVENT_POLL_MS, undefined, {signal: this.stop.signal});
       return;
     }
-    // R2：CONNECTING / UNAVAILABLE 也注册事件唤醒，使首条事件或整轮终态
+    // CONNECTING / UNAVAILABLE 也注册事件唤醒，使首条事件或整轮终态
     // 到达时立即进入快照核验，而不是等待固定长轮询。
     const controller = new AbortController();
     const wake = () => controller.abort();
@@ -758,15 +754,15 @@ export class InstitutionIntegration {
     if (this.closed || this.startupDegraded || this.pumping) {
       return;
     }
-    // P0-7：配置退避计时器或远端探测在途时，禁止并发 pump() 绕过指纹领取任务。
+    // 配置退避计时器或远端探测在途时，禁止并发 pump() 绕过指纹领取任务。
     if (this.configUnavailableCode !== null || this.configRecoveryTimer || this.configProbing) {
       return;
     }
     this.pumping = true;
     try {
-      // R4/R11：生产态（已有当前配置）领取前实时刷新；瞬断时清空当前配置并启动有界退避恢复，
+      // 生产态（已有当前配置）领取前实时刷新；瞬断时清空当前配置并启动有界退避恢复，
       // 绝不按旧指纹执行，也不静默停掉队列消费。
-      // P0-7：仅当本次 pump 由 HTTP 创建入口刚刷新的配置触发时复用，避免双次远端请求；
+      // 仅当本次 pump 由 HTTP 创建入口刚刷新的配置触发时复用，避免双次远端请求；
       // 其余调度（任务结束补位、并发调整、恢复释放）仍实时重读配置。
       const reuseJustRefreshed = this.skipNextPumpRefresh;
       this.skipNextPumpRefresh = false;
@@ -782,7 +778,7 @@ export class InstitutionIntegration {
       if (this.closed || this.startupDegraded || this.configProbing) {
         return;
       }
-      // 领取名额包含启动恢复对账与停止未确认的任务，确保原生占用不超额（R3/R5）。
+      // 领取名额包含启动恢复对账与停止未确认的任务，确保原生占用不超额。
       const capacity = this.tasks.concurrency();
       while (!this.closed && !this.startupDegraded && this.configUnavailableCode === null &&
         this.active.size + this.recoveryReserved.size + this.unconfirmedStops.size < capacity) {
@@ -792,7 +788,7 @@ export class InstitutionIntegration {
         }
         // job 的 Promise 会一直跟踪此任务，直到数据库状态落为终态。
         let job: Promise<void>;
-        job = this.runTask(task).catch(error => {
+        job = runInstitutionTask(this, task).catch(error => {
           if (!this.closed) {
             this.tasks.finish(task.id, 'UNKNOWN', null,
               error instanceof AuthProblem ? error.code : 'INSTITUTION_WORKER_UNEXPECTED');
@@ -806,7 +802,7 @@ export class InstitutionIntegration {
         this.active.add(job);
       }
     } catch (error) {
-      // R11：非配置类调度异常也须留痕，禁止异常静默吞掉后长期保留无解释的 QUEUED。
+      // 非配置类调度异常也须留痕，禁止异常静默吞掉后长期保留无解释的 QUEUED。
       if (!this.closed) {
         const detail = error instanceof AuthProblem ? error.code : 'INSTITUTION_PUMP_UNEXPECTED';
         for (const taskId of this.tasks.queuedTaskIds(50)) {
@@ -819,7 +815,7 @@ export class InstitutionIntegration {
     }
   }
   /**
-   * R3：登记停止不可确认的任务并启动低频复核。
+   * 登记停止不可确认的任务并启动低频复核。
    * 服务运行期间持续复核，确认停止后复用原 Session 对账并安全释放并发占位。
    */
   registerUnconfirmedStop(taskId: string, sessionID: string, reason: string): void {
@@ -876,81 +872,18 @@ export class InstitutionIntegration {
     }
   }
 
-  /**
-   * 读取本 Session 尚未解决的原生表单（AG05 表单阻断）。
-   * - 旧版 OpenCode 明确不支持表单接口（404/405/501）时按兼容空列表处理；
-   * - 其他读取失败不能当作“无表单”，通过 unavailable 标记阻止误判成功。
-   * - 表单标题、字段与填写内容一律不落库，只记录阻断类别。
-   */
-  private async readNativeForms(
-    client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
-    sessionID: string,
-  ): Promise<{forms: PendingForm[]; unavailable: boolean}> {
-    const formApi = client.session.form;
-    if (!formApi || typeof formApi.list !== 'function') {
-      return {forms: [], unavailable: false};
-    }
-    try {
-      const native = await formApi.list({sessionID});
-      return {
-        forms: (Array.isArray(native) ? native : []).filter(form => form.sessionID === sessionID),
-        unavailable: false,
-      };
-    } catch (error) {
-      if (error instanceof AuthProblem &&
-        ['OPENCODE_HTTP_404', 'OPENCODE_HTTP_405', 'OPENCODE_HTTP_501'].includes(error.code)) {
-        return {forms: [], unavailable: false};
-      }
-      return {forms: [], unavailable: true};
-    }
-  }
-
-  /**
-   * 一次只读快照：并行读取活跃状态、收件箱、消息、权限、表单与已归属的子会话消息。
-   * 子会话读取器内部自行容错，旧版 OpenCode 无 session.list 或无子会话时返回空列表。
-   */
+  /** 读取本任务只读快照；子会话边界优先取任务实际场景目录，绝不回退启动根目录扩大证据范围。 */
   async readStatusSnapshot(
     client: Awaited<ReturnType<ReturnType<typeof chatConnection>>>,
     sessionID: string,
     options?: {expectedDirectory?: string; submittedAt?: number},
-  ): Promise<{
-    active: Record<string, unknown>;
-    inboxCount: number;
-    messages: readonly SnapshotMessage[];
-    permissions: readonly PendingPermission[];
-    forms: readonly PendingForm[];
-    formCheckUnavailable: boolean;
-    childSessions: Awaited<ReturnType<typeof readVerifiedChildMessages>>;
-    childRejections: string[];
-  }> {
-    // R14-7：子会话边界优先使用任务实际场景目录（prepared.binding.directory），
-    // 仅在直接单元测试未传参时回退当前有效场景绑定目录，绝不优先退回工作台启动根目录。
+  ): Promise<SessionSnapshot> {
     const expectedDirectory = options?.expectedDirectory?.trim() ||
       this.currentConfig?.binding.directory || this.deps.workspace;
-    const childRejections: string[] = [];
-    const [active, inbox, messages, permissionsPending, formResult, childSessions] =
-      await Promise.all([
-        client.session.active(),
-        client.session.inbox.list({sessionID}),
-        client.message.list({sessionID, order: 'desc', limit: 100}),
-        client.permission.list({sessionID}),
-        this.readNativeForms(client, sessionID),
-        readVerifiedChildMessages(client, sessionID, {
-          expectedDirectory,
-          ...(options?.submittedAt !== undefined ? {submittedAt: options.submittedAt} : {}),
-          onReject: reason => childRejections.push(reason),
-        }),
-      ]);
-    return {
-      active,
-      inboxCount: inbox.length,
-      messages: messages.data as unknown as readonly SnapshotMessage[],
-      permissions: permissionsPending,
-      forms: formResult.forms,
-      formCheckUnavailable: formResult.unavailable,
-      childSessions,
-      childRejections,
-    };
+    return readSessionSnapshot(client, sessionID, {
+      expectedDirectory,
+      ...(options?.submittedAt !== undefined ? {submittedAt: options.submittedAt} : {}),
+    });
   }
 
   /** 仅把失败工具的固定标识与分类写入诊断；不采集工具参数、SQL 或输出。 */
@@ -983,15 +916,8 @@ export class InstitutionIntegration {
   }
 
   /**
-   * 单任务执行入口：将生命周期编排委托给 institution/task-runner.ts（R9）。
-   * 本类只保留调度、事件订阅与运行时宿主状态，职责边界更清晰。
-   */
-  private async runTask(task: TaskRow): Promise<void> {
-    await runInstitutionTask(this, task);
-  }
-  /**
    * 关闭 C：停止继续领取任务并向轮询发送取消信号。
-   * API06：不把 QUEUED/RUNNING 统一改成 UNKNOWN，而是保留 delivery_stage 与 fingerprint，
+   * 不把 QUEUED/RUNNING 统一改成 UNKNOWN，而是保留 delivery_stage 与 fingerprint，
    * 由下次启动按投递阶段恢复或只读对账，避免可证明未投递的任务被误判。
    */
   close() {
@@ -1061,7 +987,7 @@ export async function registerInstitutionIntegration(
     };
   } else {
     try {
-      // API06/API07：启动期即取得唯一租约、完成迁移和分阶段恢复，
+      // 启动期即取得唯一租约、完成迁移和分阶段恢复，
       // 然后才允许注册并开放新任务调度，不再等待首个 HTTP 请求。
       store = new InstitutionTaskStore(cfg.databasePath, deps.workspace, {autoReconcile: false});
       manager = new InstitutionIntegration(cfg, deps, store);
@@ -1110,7 +1036,7 @@ export async function registerInstitutionIntegration(
     // 兼容模式同样执行访问准入钩子：默认无额外限制，启用服务令牌或显式 HTTPS 要求时生效。
     registerInstitutionPublicRoutes(app, requireManager, access);
   } else if (startup.enabled && access.portMode === 'restricted' && access.restrictedPort !== null) {
-    // P1-3：禁用模式（HARNESS_INSTITUTION_API_ENABLED=0）的纯页面实例不得监听受限端口。
+    // 禁用模式（HARNESS_INSTITUTION_API_ENABLED=0）的纯页面实例不得监听受限端口。
     // 与主实例共享 requireManager()：同一任务管理器、幂等域与 SQLite 租约。
     const restrictedApp = createRestrictedInstitutionApp(requireManager, access);
     app.addHook('onReady', async () => {

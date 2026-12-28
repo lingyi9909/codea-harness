@@ -1,5 +1,5 @@
 /**
- * 查询证据诊断定义与生成（R14-3 / R14-8 拆分：诊断信息生成模块）。
+ * 查询证据诊断定义与生成：结构化七字段诊断的序列化与解析。
  *
  * 职责：
  * - 定义七字段结构化诊断的数据结构、证据来源枚举与工具未采纳原因码目录；
@@ -106,7 +106,7 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
 }
 
 /**
- * 序列化 R14-3 诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
+ * 序列化 查询证据诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
  * 避免 appendEvent 的 1024 字符截断把诊断 JSON 切成半截。
  */
 export function serializeQueryEvidenceDiagnostics(

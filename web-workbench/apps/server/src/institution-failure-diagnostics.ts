@@ -1,5 +1,5 @@
 /**
- * 机构任务失败诊断：管理员可查看脱敏后的原生错误对象 + 分类建议（OM03）。
+ * 机构任务失败诊断：管理员可查看脱敏后的原生错误对象 + 分类建议。
  *
  * 维护人员需要原生 error.message/stack/SQL 结构与错误码来排障，
  * 只采集失败时原生提供的 error 对象（不主动收集 Prompt/整段模型思考）。
@@ -42,11 +42,12 @@ const guidelines:Record<FailureCategory,{reason:string;suggestion:string}>={
   EXECUTION:{reason:'原生执行或工具返回异常',suggestion:'结合工具调用 ID、执行时间和 OpenCode 原生日志继续核查。'},
   UNKNOWN:{reason:'原生工具报告失败，但未提供可识别的错误分类',suggestion:'按调用 ID 查询 OpenCode 原生会话与对应 MCP/Shell 服务日志。'},
 };
+// 只接受系统/SQL 标准错误码；任意大写业务 code 可能是业务机密，不能进入诊断。
+const SYSTEM_ERROR_CODE_RE=/^(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EACCES|EPERM|ENOENT|EHOSTUNREACH|ECONNABORTED|ER_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|HTTP_[1-5]\d\d|[1-5]\d\d|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|UNAVAILABLE)$/;
+const OBSERVED_CODE_RE=/\b(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EACCES|EPERM|ER_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+)\b/g;
 const diagnosticCode=(value:unknown):string|null=>{
   const v=safeIdentifier(value,64);
-  // A arbitrary uppercase 'code' can itself be a business secret. Admit only
-  // recognized system/SQL codes, never an unbounded opaque application value.
-  return v&&/^(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EACCES|EPERM|ENOENT|EHOSTUNREACH|ECONNABORTED|ER_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|HTTP_[1-5]\d\d|[1-5]\d\d|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|UNAVAILABLE)$/.test(v)?v:null;
+  return v&&SYSTEM_ERROR_CODE_RE.test(v)?v:null;
 };
 /**
  * 序列化原生错误（含非枚举的 Error.message/stack），再做入库前凭证脱敏。
@@ -114,7 +115,7 @@ export function makeSafeFailure(error:unknown,toolName:unknown,toolCallId:unknow
   ].join(' ').slice(0,4096);
   const category=classify(raw);
   const observed=explicitCode??[
-    ...raw.matchAll(/\b(?:ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EACCES|EPERM|ER_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+)\b/g),
+    ...raw.matchAll(OBSERVED_CODE_RE),
   ].map(m=>diagnosticCode(m[0])).find((v):v is string=>Boolean(v))??null;
   let text=guidelines[category];
   // More specific, still fully controlled descriptions: SQL names, paths and

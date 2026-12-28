@@ -1,5 +1,5 @@
 /**
- * 服务重启后的分阶段任务恢复与原 Session 只读对账（API06）。
+ * 服务重启后的分阶段任务恢复与原 Session 只读对账。
  *
  * 业务背景：
  * - 旧版启动时把 QUEUED/RUNNING 一律改为 UNKNOWN，在途任务既无法恢复也缺少审计依据。
@@ -24,10 +24,11 @@ import {
 } from './constants.ts';
 import {TASK_DELIVERY_STAGE} from '../institution-task-store.ts';
 import {RECOVERY_PHASE, type RecoveryPhase} from './startup.ts';
-import {InstitutionExecutionState, type PendingForm, type PendingPermission} from './execution-state.ts';
-import {interruptAndVerifyStop} from './native-stop.ts';
+import {InstitutionExecutionState} from './execution-state.ts';
+import {interruptWithUnconfirmedReport} from './native-stop.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
-import {isSameSceneDirectory, readVerifiedChildMessages} from './child-session-reader.ts';
+import {isSameSceneDirectory} from './child-session-reader.ts';
+import {readSessionSnapshot} from './snapshot-reader.ts';
 import {serializeQueryEvidenceDiagnostics} from './query-evidence.ts';
 import {
   CHILD_SESSION_DIAGNOSTIC_NAME,
@@ -40,7 +41,7 @@ import type {chatConnection} from '../modules/chat/connection.ts';
 type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
 
 /**
- * 恢复配置指纹格式版本（R13）。
+ * 恢复配置指纹格式版本。
  *
  * 兼容范围与升级行为：
  * - v1：第一批研发第二轮审核前计算、未包含版本号与 skillId 的开发态指纹；
@@ -126,30 +127,6 @@ export type RecoverInstitutionTasksInput = RecoveryContext & {
   onReconciliationComplete?: () => void;
 };
 
-/**
- * 读取原 Session 的表单交互状态。
- * 接口可选，但一旦读取失败或返回格式异常，必须标记 formCheckUnavailable，
- * 由统一状态机阻止误判成功（恢复阶段交互状态读取失败不得放行 SUCCEEDED）。
- */
-async function readOptionalForms(
-  client: NativeClient,
-  sessionID: string,
-): Promise<{forms: PendingForm[]; unavailable: boolean}> {
-  const api = client.session.form;
-  if (!api || typeof api.list !== 'function') {
-    return {forms: [], unavailable: false};
-  }
-  try {
-    const native = await api.list({sessionID});
-    if (!Array.isArray(native)) {
-      return {forms: [], unavailable: true};
-    }
-    return {forms: native.filter(form => form.sessionID === sessionID), unavailable: false};
-  } catch {
-    return {forms: [], unavailable: true};
-  }
-}
-
 /** 生成仅含固定工具标识与归属原因码的诊断 JSON（用于恢复前归属拒绝诊断）。 */
 function childMismatchDiagnostic(reason: string): string {
   const diagnostics: QueryEvidenceDiagnostics = {
@@ -199,7 +176,7 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
     context.note(row.id, DIAGNOSTIC_EVENT.RECOVERY_DISPATCHED, 'INFO');
 
     const submittedAt = row.prompt_sent_at ?? row.created_at;
-    // R14-7 第二轮：优先以「已核验归属的原根 Session 实际 location.directory」作为本任务场景边界；
+    // 优先以「已核验归属的原根 Session 实际 location.directory」作为本任务场景边界；
     // 若当前有效场景目录已知，必须与之一致（防配置漂移）；绝不使用启动根目录 context.workspace 扩大边界。
     const nativeDirectory = (native as {location?: {directory?: unknown}}).location?.directory;
     const verifiedRootDirectory = typeof nativeDirectory === 'string' ? nativeDirectory.trim() : '';
@@ -222,44 +199,39 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
       baselineEventIds: new Set<string>(),
       expectedDirectory,
     });
-    // 沿用首次 Prompt 投递时持久化的截止时间，重启不重置十分钟（R5）；
+    // 沿用首次 Prompt 投递时持久化的截止时间，重启不重置十分钟；
     // 排队等待时间不计入执行超时，故以 prompt_sent_at 为基准。
     const end = submittedAt + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
     let queryEvidenceDiagnosticLogged = false;
+    const confirmStop = (reason: string) => interruptWithUnconfirmedReport(
+      client, sessionID, row.id,
+      {
+        note: (eventType, detail) => context.note(row.id, eventType, 'ERROR', detail),
+        onUnconfirmedStop: context.onUnconfirmedStop,
+      },
+      reason,
+    );
     while (!context.stopSignal.aborted && Date.now() < end) {
-      const childRejections: string[] = [];
-      const [active, inbox, messages, permissionsPending, formResult, childSessions] =
-        await Promise.all([
-          client.session.active(),
-          client.session.inbox.list({sessionID}),
-          client.message.list({sessionID, order: 'desc', limit: 100}),
-          client.permission.list({sessionID}),
-          readOptionalForms(client, sessionID),
-          readVerifiedChildMessages(client, sessionID, {
-            expectedDirectory,
-            submittedAt,
-            onReject: reason => childRejections.push(reason),
-          }),
-        ]);
-      if (formResult.unavailable) {
-        context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN');
-      }
+      const snapshot = await readSessionSnapshot(client, sessionID, {
+        expectedDirectory,
+        submittedAt,
+        onFormUnavailable: () => context.note(row.id, DIAGNOSTIC_EVENT.FORM_CHECK_UNAVAILABLE, 'WARN'),
+      });
       // 只采用投递之后产生的消息，避免旧轮回复或旧 idle 结束恢复对账。
-      const roundMessages = (messages.data as unknown as SnapshotMessage[]).filter(message =>
+      const roundMessages = snapshot.messages.filter(message =>
         !message.time?.created || message.time.created >= submittedAt - 2000);
       const assessment = state.observeSnapshot({
         messages: roundMessages,
-        active: Boolean(active[sessionID]),
-        inboxCount: inbox.length,
-        permissions: permissionsPending as PendingPermission[],
-        forms: formResult.forms,
-        formCheckUnavailable: formResult.unavailable,
-        // 恢复对账只读取快照，不订阅原生事件；保留旧版快照等价终态判定能力。
+        active: Boolean(snapshot.active[sessionID]),
+        inboxCount: snapshot.inboxCount,
+        permissions: snapshot.permissions,
+        forms: snapshot.forms,
+        formCheckUnavailable: snapshot.formCheckUnavailable,
+        // 恢复对账只读取快照，不订阅原生事件；保留快照等价终态判定能力。
         eventCapability: NATIVE_EVENT_CAPABILITY.UNAVAILABLE,
-        childSessions,
-        childRejections,
+        childSessions: snapshot.childSessions,
+        childRejections: snapshot.childRejections,
       });
-      // R14-3：恢复路径同样输出结构化查询证据诊断，重启后现场可直接查看识别结果。
       if (assessment.verdict !== EXECUTION_VERDICT.CONTINUE && !queryEvidenceDiagnosticLogged) {
         queryEvidenceDiagnosticLogged = true;
         context.note(row.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC,
@@ -268,17 +240,11 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
             assessment.evidence?.queryEvidence ?? state.queryDiagnostics()));
       }
       if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
-        // R3：正常执行与恢复对账复用同一套停止确认逻辑。
-        // 需要中断时（active 且存在权限/表单请求），必须调用 interrupt() 并确认已停止，
-        // 否则保留 RUNNING/并发占位，不得直接写 FAILED 后释放资源。
+        // 需要中断时必须确认原生会话已停止，否则保留 RUNNING/并发占位，不得写终态释放资源。
         if (assessment.interruptRequired) {
-          const stopped = await interruptAndVerifyStop(client, sessionID);
-          if (!stopped) {
+          const reason = assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED;
+          if (!await confirmStop(reason)) {
             unconfirmed = true;
-            context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
-              assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
-            context.onUnconfirmedStop?.(row.id, sessionID,
-              assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
             return;
           }
           context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_STOP_CONFIRMED);
@@ -306,14 +272,10 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
     }
     if (!context.stopSignal.aborted) {
       // 超时后必须确认原生会话已停止；无法确认时保留 RUNNING 与并发占位，禁止断言已结束。
-      const stopped = await interruptAndVerifyStop(client, sessionID);
-      if (stopped) {
+      if (await confirmStop(INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT)) {
         context.tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
       } else {
         unconfirmed = true;
-        context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
-          INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
-        context.onUnconfirmedStop?.(row.id, sessionID, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
       }
     }
   }).catch(() => {
@@ -360,7 +322,7 @@ export async function recoverInstitutionTasks(
     const isDispatched = row.delivery_stage === TASK_DELIVERY_STAGE.DISPATCHED;
     if (!row.fingerprint) {
       if (row.status === 'QUEUED' && !row.session_id && row.delivery_stage === TASK_DELIVERY_STAGE.CLAIMED) {
-        // R4：创建后从未调用 take() 的真实排队任务不存在“可能已执行”的风险；
+        // 创建后从未调用 take() 的真实排队任务不存在“可能已执行”的风险；
         // 补写当前有效配置指纹后恢复排队，避免因旧库缺字段误判 UNKNOWN。
         // 已被 take() 置为 RUNNING 的旧库记录仍按 fail-closed 保持 UNKNOWN。
         tasks.resetToQueued(row.id, fingerprint);
@@ -374,26 +336,21 @@ export async function recoverInstitutionTasks(
       summary.unknownUnverifiable++;
       continue;
     }
-    if (row.created_at < cutoff) {
-      // 已超出 7 天保留期：未投递任务明确 FAILED；可能已投递任务无法核实，落 UNKNOWN。
+    // 已过期或配置漂移：未投递任务明确 FAILED；可能已投递任务无法核实，落 UNKNOWN，绝不重发。
+    const rejectedCode = row.created_at < cutoff ? INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED
+      : row.fingerprint !== fingerprint ? INSTITUTION_ERROR_CODE.RECOVERY_DRIFT : null;
+    if (rejectedCode) {
       if (isDispatched) {
-        tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+        tasks.markUnknownRecovery(row.id, rejectedCode);
       } else {
-        tasks.failRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
+        tasks.failRecovery(row.id, rejectedCode);
       }
-      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED);
-      summary.failedExpired++;
-      continue;
-    }
-    if (row.fingerprint !== fingerprint) {
-      // 配置漂移：未投递任务明确 FAILED；可能已投递任务必须禁止重发，落 UNKNOWN。
-      if (isDispatched) {
-        tasks.markUnknownRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', rejectedCode);
+      if (rejectedCode === INSTITUTION_ERROR_CODE.RECOVERY_EXPIRED) {
+        summary.failedExpired++;
       } else {
-        tasks.failRecovery(row.id, INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
+        summary.failedDrift++;
       }
-      note(row.id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', INSTITUTION_ERROR_CODE.RECOVERY_DRIFT);
-      summary.failedDrift++;
       continue;
     }
     if (isDispatched && row.session_id) {

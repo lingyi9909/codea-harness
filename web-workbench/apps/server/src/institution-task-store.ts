@@ -1,5 +1,5 @@
 /**
- * 机构任务 SQLite 仓储（API01 / API06 / API07）
+ * 机构任务 SQLite 仓储
  *
  * 职责：保存幂等请求、任务状态、并发档位、原生 Session 回收关联与用户聚合。
  * Java 研发阅读提示：
@@ -7,7 +7,7 @@
  * - DatabaseSync.prepare().get()/all()/run() 类似 JDBC PreparedStatement；同步执行，SQL 完成才继续下一条 JS。
  * - 阅读顺序：建表与迁移 -> 租约 -> 幂等创建 -> 状态机 take/finish -> 分批清理 -> 统计。
  *
- * API01 关键约束：
+ * 关键约束：
  * - GET/管理查询一律只读，绝不触发全局 DELETE，避免高频查询进入写路径与锁冲突。
  * - 为 created_at 建索引，物理清理改为启动及定时分批执行，命中时间索引。
  * - 过期幂等键仅在创建时按 (client_id,user_hash,request_id) 做单行、带 created_at < cutoff 的删除。
@@ -32,6 +32,8 @@ const RETENTION_MS = INSTITUTION_LIMITS.RETENTION_MS;
 const CLEANUP_BATCH_SIZE = INSTITUTION_LIMITS.CLEANUP_BATCH_SIZE;
 const CLEANUP_INTERVAL_MS = INSTITUTION_LIMITS.CLEANUP_INTERVAL_MS;
 const DIGEST = institutionDigest;
+const payloadHashFor = (day: string, msgSn: string, gatewayServiceName: string): string =>
+  DIGEST(JSON.stringify([day, msgSn, gatewayServiceName]));
 
 /** 对外任务状态：沿用 V1 五种状态，禁止在本批扩张对外枚举。 */
 export type TaskStatus = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
@@ -88,7 +90,7 @@ export type InstitutionTaskStoreOptions = {
   scheduleCleanup?: boolean;
   /**
    * 是否由仓储构造函数直接将 QUEUED/RUNNING 改为 UNKNOWN。
-   * 默认 true 保持旧版直接调用方兼容；服务启动恢复（API06）显式传 false，
+   * 默认 true 保持旧版直接调用方兼容；服务启动恢复显式传 false，
    * 由 InstitutionIntegration 按投递阶段执行分阶段对账，避免误判或重复投递。
    */
   autoReconcile?: boolean;
@@ -136,11 +138,11 @@ export class InstitutionTaskStore {
       "request_id TEXT NOT NULL,payload_hash TEXT NOT NULL,day TEXT NOT NULL,msg_sn TEXT NOT NULL," +
       "gateway_service_name TEXT," +
       "status TEXT NOT NULL,session_id TEXT,result_text TEXT,error_code TEXT,external_user_id TEXT," +
-      // API06：投递阶段与配置指纹，用于区分“可证明未投递”与“可能已投递”。
+      // 投递阶段与配置指纹，用于区分“可证明未投递”与“可能已投递”。
       "delivery_stage TEXT NOT NULL DEFAULT 'CLAIMED',fingerprint TEXT,prompt_sent_at INTEGER," +
       "created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL," +
       "UNIQUE(client_id,user_hash,request_id));" +
-      // API01：以 created_at 为首列的索引，供 7 天有效期过滤与分批物理清理命中。
+      // 以 created_at 为首列的索引，供 7 天有效期过滤与分批物理清理命中。
       "CREATE INDEX IF NOT EXISTS ix_institution_api_tasks_created ON institution_api_tasks(created_at);" +
       "CREATE INDEX IF NOT EXISTS ix_institution_api_task_status ON institution_api_tasks(status,created_at);" +
       "CREATE TABLE IF NOT EXISTS institution_api_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);" +
@@ -178,7 +180,7 @@ export class InstitutionTaskStore {
     if (!columns.some(column => column.name === 'gateway_service_name')) {
       this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN gateway_service_name TEXT");
     }
-    // 增量迁移 API06 字段：旧库历史任务的指纹保留 NULL，无法证明投递阶段时不重放。
+    // 增量迁移投递阶段与指纹字段：旧库历史任务的指纹保留 NULL，无法证明投递阶段时不重放。
     if (!columns.some(column => column.name === 'delivery_stage')) {
       this.db.exec("ALTER TABLE institution_api_tasks ADD COLUMN delivery_stage TEXT NOT NULL DEFAULT 'CLAIMED'");
     }
@@ -221,21 +223,30 @@ export class InstitutionTaskStore {
     }
   }
 
+  /** 统一写事务边界：异常一律回滚，避免多层重复 BEGIN/COMMIT/ROLLBACK。 */
+  private transaction<T>(action: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = action();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   /**
-   * Claim the database atomically BEFORE any in-flight task status migration.
-   * Two service processes may never take() from the same institution queue.
-   * The workspace fingerprint prevents accidental cross-project sharing.
-   * A dead PID is a stale lease left by a crash and may be reclaimed safely;
-   * it does NOT imply prior tasks completed.
+   * 原子占用数据库租约：同一队列绝不允许两个服务进程同时领取。
+   * 工作目录指纹防止跨项目误用；已退出进程留下的过期租约可安全回收，
+   * 但不代表其未完成的任务已经结束。
    */
   private claimExclusive(workspace?: string): void {
     const normalized = workspace ? realpathSync.native(workspace) : undefined;
     const fingerprint = normalized
       ? DIGEST(process.platform === 'win32' ? normalized.toLowerCase() : normalized)
       : undefined;
-    this.db.exec('BEGIN IMMEDIATE');
-    let committed = false;
-    try {
+    this.transaction(() => {
       const owner = this.db.prepare("SELECT value FROM institution_api_settings WHERE key='workspace_fingerprint'")
         .get() as {value: string} | undefined;
       if (owner && fingerprint && owner.value !== fingerprint) {
@@ -258,7 +269,7 @@ export class InstitutionTaskStore {
             }
           }
         } catch {
-          // Invalid owner metadata must fail closed; do not reset live tasks.
+          // 租约元数据损坏时按占用处理，绝不重置仍在运行的任务。
         }
         if (alive) {
           throw new AuthProblem(409, 'INSTITUTION_API_DB_ALREADY_IN_USE');
@@ -270,13 +281,7 @@ export class InstitutionTaskStore {
       }
       this.db.prepare("INSERT INTO institution_api_settings(key,value) VALUES('active_instance',?) " +
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(this.lease);
-      this.db.exec('COMMIT');
-      committed = true;
-    } finally {
-      if (!committed) {
-        this.db.exec('ROLLBACK');
-      }
-    }
+    });
   }
 
   /** 为已存在但未登记的原生 Session 建立待回收关联；与任务物理清理解耦。 */
@@ -289,7 +294,7 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 按 7 天有效期分批物理清理过期任务（API01）。
+   * 按 7 天有效期分批物理清理过期任务。
    * 使用 created_at 时间索引查找主键，再按主键单行删除；关联诊断事件随外键级联清理，
    * 独立待回收记录不被级联删除。
    *
@@ -305,22 +310,17 @@ export class InstitutionTaskStore {
       return 0;
     }
     const remove = this.db.prepare('DELETE FROM institution_api_tasks WHERE id=? AND created_at<?');
-    this.db.exec('BEGIN IMMEDIATE');
-    let deleted = 0;
-    try {
+    return this.transaction(() => {
+      let deleted = 0;
       for (const row of ids) {
         deleted += Number(remove.run(row.id, cutoff).changes);
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-    return deleted;
+      return deleted;
+    });
   }
 
   /**
-   * P0-6：查询侧统一七天有效期截止时间戳。
+   * 查询侧统一七天有效期截止时间戳。
    * 物理清理按 15 分钟分批执行，在行尚未删除的窗口内，所有读路径与 take()
    * 必须使用同一 cutoff 过滤，保证 GET 不可见与 POST 幂等覆盖口径一致。
    */
@@ -340,10 +340,10 @@ export class InstitutionTaskStore {
     /** 入队时持久化的当前配置指纹；从未领取即重启时据此安全恢复排队（R4）。 */
     fingerprint?: string | null,
   ): {row: TaskRow; created: boolean} {
-    const payloadHash = DIGEST(JSON.stringify([day, msgSn, gatewayServiceName]));
+    const payloadHash = payloadHashFor(day, msgSn, gatewayServiceName);
     const id = randomUUID();
     const now = Date.now();
-    const cutoff = now - RETENTION_MS;
+    const cutoff = this.retentionCutoff();
     const lookupKey = this.db.prepare(
       'SELECT * FROM institution_api_tasks WHERE client_id=? AND user_hash=? AND request_id=?',
     );
@@ -358,41 +358,35 @@ export class InstitutionTaskStore {
 
     // 在同一写事务内使用统一 cutoff：仅对已过期且回收关联已保全的旧幂等键执行单行删除；
     // 未过期的重复请求继续复用原任务，不同参数仍返回 409。
-    this.db.exec('BEGIN IMMEDIATE');
-    let row: TaskRow | undefined;
-    let created = false;
-    try {
-      row = lookupKey.get(clientId, userHash, requestId) as TaskRow | undefined;
+    const {row: saved, created} = this.transaction(() => {
+      let row = lookupKey.get(clientId, userHash, requestId) as TaskRow | undefined;
       if (row && row.created_at < cutoff) {
         deleteExpired.run(row.id, cutoff);
         row = undefined;
       }
+      let created = false;
       if (!row) {
         const change = insert.run(id, clientId, userHash, requestId, payloadHash, day, msgSn,
           gatewayServiceName, externalUserId ?? null, fingerprint ?? null, now, now);
         created = Number(change.changes) === 1;
       }
-      row = lookupKey.get(clientId, userHash, requestId) as TaskRow | undefined;
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-    if (!row) {
+      return {row: lookupKey.get(clientId, userHash, requestId) as TaskRow | undefined, created};
+    });
+    if (!saved) {
       throw new Error('INSTITUTION_API_TASK_NOT_SAVED');
     }
-    if (row.payload_hash !== payloadHash) {
+    if (saved.payload_hash !== payloadHash) {
       throw new AuthProblem(409, 'REQUEST_ID_PAYLOAD_CONFLICT');
     }
     if (created) {
-      this.recordDiagnostic(row.id, DIAGNOSTIC_EVENT.TASK_CREATED);
+      this.recordDiagnostic(saved.id, DIAGNOSTIC_EVENT.TASK_CREATED);
     }
-    return {row, created};
+    return {row: saved, created};
   }
 
   /**
    * 给 B 平台查询自己的任务，必须同时匹配业务用户哈希（WHERE 条件）。
-   * API01：纯只读 SELECT，不调用 prune()，不会在执行读事务时升级为写锁。
+   * 纯只读 SELECT，不调用 prune()，不会在执行读事务时升级为写锁。
    */
   get(clientId: string, userHash: string, id: string): TaskRow | undefined {
     return this.db.prepare(
@@ -489,6 +483,26 @@ export class InstitutionTaskStore {
     };
   }
 
+  /** 管理视图公共字段；userHash 仅展示截断摘要，避免暴露完整哈希。 */
+  private adminBase(row: Pick<TaskRow,
+    'id' | 'client_id' | 'user_hash' | 'external_user_id' | 'request_id' | 'day' | 'msg_sn' |
+    'gateway_service_name' | 'status' | 'error_code' | 'created_at' | 'updated_at'>) {
+    return {
+      taskId: row.id,
+      clientId: row.client_id,
+      userHash: row.user_hash.slice(0, 12),
+      externalUserId: row.external_user_id,
+      requestId: row.request_id,
+      day: row.day,
+      msgSn: row.msg_sn || null,
+      gatewayServiceName: row.gateway_service_name,
+      status: row.status,
+      errorCode: row.error_code,
+      createdAt: new Date(row.created_at).toISOString(),
+      updatedAt: new Date(row.updated_at).toISOString(),
+    };
+  }
+
   /** 管理后台任务列表：参数采用绑定值，不拼接用户输入到 SQL 语句；只读。 */
   listAdmin(statusFilter: TaskStatus | undefined, query: string | undefined, offset: number, userHash?: string, limit = 50) {
     const clauses: string[] = ['created_at>=?'];
@@ -520,19 +534,8 @@ export class InstitutionTaskStore {
       limit,
       offset,
       items: rows.map(row => ({
-        taskId: row.id,
-        clientId: row.client_id,
-        userHash: row.user_hash.slice(0, 12),
-        externalUserId: row.external_user_id,
-        requestId: row.request_id,
-        day: row.day,
-        msgSn: row.msg_sn || null,
-        gatewayServiceName: row.gateway_service_name,
-        status: row.status,
-        errorCode: row.error_code,
+        ...this.adminBase(row),
         hasResult: row.has_result === 1,
-        createdAt: new Date(row.created_at).toISOString(),
-        updatedAt: new Date(row.updated_at).toISOString(),
       })),
     };
   }
@@ -545,20 +548,9 @@ export class InstitutionTaskStore {
       throw new AuthProblem(404, 'INVESTIGATION_NOT_FOUND');
     }
     return {
-      taskId: row.id,
-      clientId: row.client_id,
-      userHash: row.user_hash.slice(0, 12),
-      externalUserId: row.external_user_id,
-      requestId: row.request_id,
-      day: row.day,
-      msgSn: row.msg_sn || null,
-      gatewayServiceName: row.gateway_service_name,
-      status: row.status,
-      errorCode: row.error_code,
-      createdAt: new Date(row.created_at).toISOString(),
-      updatedAt: new Date(row.updated_at).toISOString(),
+      ...this.adminBase(row),
       result: row.status === 'SUCCEEDED' && row.result_text ? {summary: row.result_text} : null,
-      // R14-3：附加最近一次查询证据诊断，供管理页在任务详情顶部直接展示识别阶段与原因。
+      // 附加最近一次查询证据诊断，供管理页展示识别阶段与原因。
       queryEvidence: this.latestQueryEvidenceAdmin(id),
     };
   }
@@ -622,7 +614,7 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 数据库层幂等预检（R12）：在读取 OpenCode 配置前识别已存在的同 requestId 任务。
+   * 数据库层幂等预检：在读取 OpenCode 配置前识别已存在的同 requestId 任务。
    * 相同参数返回原任务；不同参数抛出 409，与 create() 的并发事务校验保持一致。
    */
   existingByRequest(
@@ -633,11 +625,11 @@ export class InstitutionTaskStore {
     msgSn: string,
     gatewayServiceName: string,
   ): TaskRow | undefined {
-    const payloadHash = DIGEST(JSON.stringify([day, msgSn, gatewayServiceName]));
+    const payloadHash = payloadHashFor(day, msgSn, gatewayServiceName);
     const row = this.db.prepare(
       'SELECT * FROM institution_api_tasks WHERE client_id=? AND user_hash=? AND request_id=?',
     ).get(clientId, userHash, requestId) as TaskRow | undefined;
-    if (!row || row.created_at < Date.now() - RETENTION_MS) {
+    if (!row || row.created_at < this.retentionCutoff()) {
       return undefined;
     }
     if (row.payload_hash !== payloadHash) {
@@ -647,7 +639,7 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 从队列领取最早的有效任务：QUEUED -> RUNNING（R4/R5）。
+   * 从队列领取最早的有效任务：QUEUED -> RUNNING。
    * Java 类比：带状态条件的 CAS 更新；只有 UPDATE changes===1 的调用者领取成功。
    * 领取时校验入队指纹：与当前启动配置不一致的排队任务明确 FAILED(RECOVERY_DRIFT)，
    * 不得按旧 Skill/模型上下文执行，也不得跳过其他有效任务。
@@ -687,7 +679,7 @@ export class InstitutionTaskStore {
    * 原生事件 ID 去重，避免重复时间线。
    */
   appendEvent(taskId: string, eventType: string, level: 'INFO' | 'WARN' | 'ERROR' = 'INFO', detail?: string, nativeEventId?: string): void {
-    // R6：所有诊断文本在写入 SQLite 前统一脱敏；SAFE_FAILURE_V1 的 JSON 体单独做
+    // 所有诊断文本在写入 SQLite 前统一脱敏；SAFE_FAILURE_V1 的 JSON 体单独做
     // 结构化递归脱敏并保留完整 JSON 供管理员诊断解析，其余文本限制 1024 字符。
     let safeDetail: string | null = null;
     if (detail !== undefined) {
@@ -747,26 +739,21 @@ export class InstitutionTaskStore {
   }
 
   /**
-   * 保存该任务对应的 OpenCode Session ID 并标记「可能已投递」，同时在同一事务写入独立的待回收关联（API01/API04/API06）。
+   * 保存该任务对应的 OpenCode Session ID 并标记「可能已投递」，同时在同一事务写入独立的待回收关联。
    * 原 Session 创建后、Prompt 投递前就落盘阶段与标识：此后若进程崩溃，
    * 重启只能只读核对原 Session，绝不能重发 Prompt。
    * 待回收记录不设置外键，任务 7 天后被物理清理时仍保留，供后续原 Session 对账。
    */
   session(id: string, nativeId: string): void {
     const now = Date.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.transaction(() => {
       this.db.prepare("UPDATE institution_api_tasks " +
         "SET session_id=?,delivery_stage=?,prompt_sent_at=?,updated_at=? WHERE id=? AND status='RUNNING'")
         .run(nativeId, TASK_DELIVERY_STAGE.DISPATCHED, now, now, id);
       this.db.prepare("INSERT OR IGNORE INTO institution_api_session_cleanup " +
         "(task_id,session_id,owner_instance,status,created_at,due_at) VALUES (?,?,?,?,?,?)")
         .run(id, nativeId, this.serviceIdentity, CLEANUP_STATE.PENDING, now, now + RETENTION_MS);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   /** 读取待回收关联（运维与 API04 对账使用，不暴露给 B 平台）。 */
@@ -825,20 +812,23 @@ export class InstitutionTaskStore {
       .run(TASK_DELIVERY_STAGE.CLAIMED, fingerprint ?? null, Date.now(), id);
   }
 
+  /** 恢复校验不通过的统一终态写入：未投递可明确 FAILED，已投递或不可核实保持 UNKNOWN。 */
+  private finalizeRecovery(id: string, next: 'FAILED' | 'UNKNOWN', errorCode: string): void {
+    this.db.prepare("UPDATE institution_api_tasks SET status=?,error_code=?,delivery_stage=?,updated_at=?" +
+      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
+      .run(next, errorCode, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
+    this.recordDiagnostic(id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED,
+      next === 'FAILED' ? 'ERROR' : 'WARN', errorCode);
+  }
+
   /** 恢复校验不通过：明确失败并给出可识别原因，禁止投递 Prompt。 */
   failRecovery(id: string, errorCode: string): void {
-    this.db.prepare("UPDATE institution_api_tasks SET status='FAILED',error_code=?,delivery_stage=?,updated_at=?" +
-      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
-      .run(errorCode, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
-    this.recordDiagnostic(id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'ERROR', errorCode);
+    this.finalizeRecovery(id, 'FAILED', errorCode);
   }
 
   /** 原 Session 核实失败或身份不符：保持 UNKNOWN，绝不重发 Prompt。 */
   markUnknownRecovery(id: string, errorCode: string): void {
-    this.db.prepare("UPDATE institution_api_tasks SET status='UNKNOWN',error_code=?,delivery_stage=?,updated_at=?" +
-      " WHERE id=? AND status IN ('QUEUED','RUNNING')")
-      .run(errorCode, TASK_DELIVERY_STAGE.FINALIZED, Date.now(), id);
-    this.recordDiagnostic(id, DIAGNOSTIC_EVENT.RECOVERY_ABORTED, 'WARN', errorCode);
+    this.finalizeRecovery(id, 'UNKNOWN', errorCode);
   }
 
   /** 仅写入停机诊断事件，不改动任务状态；供 API06 分阶段恢复保留可恢复上下文。 */
@@ -854,7 +844,7 @@ export class InstitutionTaskStore {
 
   /**
    * 兼容旧版直接调用方：关闭时将未完成任务标记 UNKNOWN（不是 FAILED）。
-   * API06 服务关闭不再调用本方法，而是保留 QUEUED/RUNNING 与 delivery_stage/fingerprint，
+   * 服务关闭不再调用本方法，而是保留 QUEUED/RUNNING 与 delivery_stage/fingerprint，
    * 由下次启动按投递阶段恢复或对账，避免把可证明未投递的任务误判为 UNKNOWN。
    */
   stopUnfinished(): void {

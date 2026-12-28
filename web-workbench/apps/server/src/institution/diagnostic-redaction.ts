@@ -1,5 +1,5 @@
 /**
- * 诊断日志凭证脱敏（OM03 / R6 / P0-2，入库前统一处理）。
+ * 诊断日志凭证脱敏（入库前统一处理）。
  *
  * 业务背景：
  * - 维护人员需要原生错误分类、SQL 结构、表名、错误码与堆栈来排障；
@@ -9,7 +9,7 @@
  * 设计原则（Java 阅读提示，可类比 Logback 的 MaskingConverter + 结构化脱敏）：
  * 1. 对可解析的 JSON 递归处理每个字段：命中敏感键时整值（含数组/嵌套对象）替换为
  *    [REDACTED]，字符串叶子单独脱敏后重新序列化；绝不对整行序列化 JSON 再跑文本正则，
- *    避免 Cookie:/Authorization: 等头部规则跨引号截断 JSON 结构（P0-2）；
+ *    避免 Cookie:/Authorization: 等头部规则跨引号截断 JSON 结构；
  * 2. 对非结构化文本（堆栈、SQL、头部行）做正则兜底，头部值在逗号后的下一个
  *    key=value / key: value 之前停止，保留同行错误码与后续凭证assignment；
  * 3. 敏感键匹配覆盖下划线、连字符与驼峰命名（dbPassword / apiSecret / authToken 等）；
@@ -114,7 +114,7 @@ export function redactDiagnosticText(text: string): string {
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (parsed && typeof parsed === 'object') {
-        // P0-2：仅对叶子字符串脱敏后重新序列化，禁止对整行 JSON 再执行文本正则。
+        // 仅对叶子字符串脱敏后重新序列化，禁止对整行 JSON 再执行文本正则。
         return JSON.stringify(redactJsonValue(parsed));
       }
     } catch {

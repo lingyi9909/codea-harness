@@ -1,5 +1,5 @@
 /**
- * 机构排查单任务执行生命周期（R1/R2/R3/R9）。
+ * 机构排查单任务执行生命周期。
  *
  * 业务背景：
  * - 原 runTask() 集中在 institution-integration.ts，超过 200 行且混合了配置准备、
@@ -35,28 +35,15 @@ import {
   type SnapshotFacts,
 } from './execution-state.ts';
 import type {SnapshotMessage} from './result-evidence.ts';
-import type {ChildSessionMessages} from './child-session-reader.ts';
+import type {SessionSnapshot} from './snapshot-reader.ts';
 import {type QueryEvidencePolicy, serializeQueryEvidenceDiagnostics} from './query-evidence.ts';
-import {interruptAndVerifyStop} from './native-stop.ts';
+import {interruptWithUnconfirmedReport} from './native-stop.ts';
 import type {UnconfirmedStopEntry} from './unconfirmed-stop-monitor.ts';
 import type {ResolvedExecutionConfig} from './execution-config.ts';
 import {institutionPrompt} from './request-contract.ts';
 import {encodeSafeFailure} from '../institution-failure-diagnostics.ts';
 
 type NativeClient = Awaited<ReturnType<ReturnType<typeof chatConnection>>>;
-type Snapshot = {
-  active: Record<string, unknown>;
-  inboxCount: number;
-  messages: readonly SnapshotMessage[];
-  permissions: SnapshotFacts['permissions'];
-  forms: SnapshotFacts['forms'];
-  formCheckUnavailable: boolean;
-  /** R14-2：已按 parentID 链与目录核验的子会话快照，用于补偿主会话未直接执行的查询证据。 */
-  childSessions?: readonly ChildSessionMessages[];
-  /** R14-7：子会话归属核验被拒绝的具体原因码（目录/归属/轮次），用于可追踪诊断。 */
-  childRejections?: readonly string[];
-};
-
 /** 由 InstitutionIntegration 提供的运行时宿主能力，避免本模块持有全局状态。 */
 export type TaskRunnerHost = {
   readonly deps: InstitutionIntegrationDeps;
@@ -84,7 +71,7 @@ export type TaskRunnerHost = {
     client: NativeClient,
     sessionID: string,
     options?: {expectedDirectory?: string; submittedAt?: number},
-  ): Promise<Snapshot>;
+  ): Promise<SessionSnapshot>;
   verifyExecutionConfig(
     client: NativeClient,
     expectedFingerprint: string | null | undefined,
@@ -99,8 +86,17 @@ class UnconfirmedStopError extends Error {
   }
 }
 
+/** 停止不可确认时的统一诊断与占位登记回调（保持宿主方法绑定）。 */
+function unconfirmedStopReporter(host: TaskRunnerHost, task: TaskRow) {
+  return {
+    note: (eventType: string, detail?: string) => host.note(task.id, eventType, 'ERROR', detail),
+    onUnconfirmedStop: (taskId: string, sessionID: string, reason: string) =>
+      host.registerUnconfirmedStop(taskId, sessionID, reason),
+  };
+}
+
 /**
- * 第 1 步：按当前有效配置解析 Skill、模型与权限，并与入队指纹校验一致性（R4）。
+ * 第 1 步：按当前有效配置解析 Skill、模型与权限，并与入队指纹校验一致性。
  * 拒绝使用 B 平台传入的执行目标，确保实际投递要素与数据库记录完全一致。
  */
 async function prepareExecution(
@@ -215,7 +211,7 @@ function diagnosticForFailureCode(code: string): string {
 
 /**
  * 统一处理确定失败：必要时先确认原生会话已停止，再写诊断并抛出业务异常。
- * 停止不可确认时抛出 UnconfirmedStopError，由上层保留并发占位等待对账（R3）。
+ * 停止不可确认时抛出 UnconfirmedStopError，由上层保留并发占位等待对账。
  */
 async function failTask(
   host: TaskRunnerHost,
@@ -226,11 +222,9 @@ async function failTask(
   interruptRequired: boolean,
   definiteFailure: {value: boolean},
 ): Promise<never> {
-  if (interruptRequired) {
-    const stopped = await interruptAndVerifyStop(client, sessionID);
-    if (!stopped) {
-      throw new UnconfirmedStopError();
-    }
+  if (interruptRequired &&
+    !await interruptWithUnconfirmedReport(client, sessionID, task.id, unconfirmedStopReporter(host, task))) {
+    throw new UnconfirmedStopError();
   }
   definiteFailure.value = true;
   host.note(task.id, diagnosticForFailureCode(errorCode), 'ERROR');
@@ -270,7 +264,7 @@ async function waitForOutcome(
   };
 
   while (!host.isClosed() && Date.now() < end) {
-    let snapshot: Snapshot;
+    let snapshot: SessionSnapshot;
     try {
       snapshot = await host.readStatusSnapshot(client, sessionID, {expectedDirectory: sceneDirectory, submittedAt});
       if (consecutivePollErrors > 0) {
@@ -311,14 +305,14 @@ async function waitForOutcome(
       inboxCount: snapshot.inboxCount,
       permissions: snapshot.permissions,
       forms: snapshot.forms,
-      // R2：CONNECTING 与 ONLINE 均由状态机禁止旧版成功推断；
+      // CONNECTING 与 ONLINE 均由状态机禁止旧版成功推断；
       // 只有 UNSUPPORTED / UNAVAILABLE 才允许快照等价终态兜底。
       eventCapability: capability,
-      // P0-1：表单接口瞬断时不得锁定 SUCCEEDED 终态，否则下次快照恢复后
+      // 表单接口瞬断时不得锁定 SUCCEEDED 终态，否则下次快照恢复后
       // 状态机幂等返回的无答案结论会导致任务死等到十分钟超时。
       formCheckUnavailable: snapshot.formCheckUnavailable,
-      childSessions: snapshot.childSessions ?? [],
-      childRejections: snapshot.childRejections ?? [],
+      childSessions: snapshot.childSessions,
+      childRejections: snapshot.childRejections,
     };
     const assessment = state.observeSnapshot(facts);
 
@@ -344,7 +338,7 @@ async function waitForOutcome(
         continue;
       }
       // 整轮执行已结束但业务证据不足：对外落 UNKNOWN，绝不写 FAILED 或 SUCCEEDED。
-      // R14-3：在短复核全部结束后落最终七字段诊断，避免停留在首次 UNKNOWN 的旧快照。
+      // 在短复核全部结束后落最终七字段诊断，避免停留在首次 UNKNOWN 的旧快照。
       logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
       host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN', assessment.reason);
       throw new AuthProblem(502, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
@@ -356,7 +350,7 @@ async function waitForOutcome(
         await host.awaitNativeProgress(sessionID, usingEvents);
         continue;
       }
-      // R2：只要事件能力尚未确认不可用（含 CONNECTING / ONLINE），
+      // 只要事件能力尚未确认不可用（含 CONNECTING / ONLINE），
       // 就给迟到的整轮失败/中断事件留出短确认窗口，再复核状态机；
       // 失败始终覆盖先前的 SUCCEEDED，避免提前落库。
       if (capability !== NATIVE_EVENT_CAPABILITY.UNAVAILABLE && !host.isClosed()) {
@@ -385,13 +379,11 @@ async function waitForOutcome(
     await host.awaitNativeProgress(sessionID, usingEvents);
   }
 
-  if (!host.isClosed()) {
-    const stopped = await interruptAndVerifyStop(client, sessionID);
-    if (!stopped) {
-      throw new UnconfirmedStopError();
-    }
+  if (!host.isClosed() &&
+    !await interruptWithUnconfirmedReport(client, sessionID, task.id, unconfirmedStopReporter(host, task))) {
+    throw new UnconfirmedStopError();
   }
-  // P0-4：超时后原生执行结果不可确认，必须落 UNKNOWN（与恢复路径和 V1 契约一致），
+  // 超时后原生执行结果不可确认，必须落 UNKNOWN（与恢复路径和 V1 契约一致），
   // 不得标记 definiteFailure 将任务误落 FAILED。
   logQueryEvidenceDiagnostic(state.queryDiagnostics());
   host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
@@ -449,11 +441,9 @@ export async function runInstitutionTask(host: TaskRunnerHost, task: TaskRow): P
     }
   } catch (error) {
     if (error instanceof UnconfirmedStopError) {
-      // R3：停止不可确认，保留 RUNNING/DISPATCHED 与并发占位，
-      // 由运行期低频复核确认停止后安全释放，或下次启动只读对账。
+      // 停止不可确认：统一诊断与占位登记已在 interruptWithUnconfirmedReport 完成，
+      // 此处保持 RUNNING/DISPATCHED，待运行期复核或下次启动只读对账。
       host.registerUnconfirmedStop(task.id, nativeId ?? task.session_id ?? '',
-        INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
-      host.note(task.id, DIAGNOSTIC_EVENT.INTERRUPT_UNVERIFIED, 'ERROR',
         INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED);
       return;
     }
