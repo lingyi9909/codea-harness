@@ -15,8 +15,9 @@
  * 本页面负责权限态、筛选、自动刷新、任务详情；
  * 并发配置和按用户聚合拆在 InstitutionTaskOperations.tsx。
  */
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import Markdown from 'react-markdown';
+import {createDetailRefreshControl} from './institutionDetailRefresh.ts';
 import {api,ApiError,type InstitutionAccessOverview,type InstitutionAdminTaskDetail,type InstitutionTaskPage,type InstitutionTaskLogPage,type InstitutionTaskStatus,type QueryEvidenceDiagnostics} from './api/client.ts';
 import {ProfileLogin} from './ProfileLogin.tsx';
 import {InstitutionConcurrencyControl,InstitutionUserGroupsView} from './InstitutionTaskOperations.tsx';
@@ -266,15 +267,16 @@ export function InstitutionTaskManagementPage(){
   const [logPage,setLogPage]=useState<InstitutionTaskLogPage|null>(null);
   const [logError,setLogError]=useState('');
 
-  // 自动刷新只驱动列表与未完成任务的详情；手动刷新统一刷新当前视图的全部数据。
+  // 自动刷新驱动列表与运行中的任务详情；首次打开或手动刷新必刷，终态切换不额外请求。
   const [autoRefresh,setAutoRefresh]=useState(0);
   const [manualRefresh,setManualRefresh]=useState(0);
-  const refresh=()=>setManualRefresh(n=>n+1);
-  const selectedActive=!detail||active(detail.status);
-  const detailRefresh=selectedActive?autoRefresh:0;
+  const detailControl=useRef(createDetailRefreshControl()).current;
+  const [detailRefresh,setDetailRefresh]=useState(0);
+  const refresh=()=>{setManualRefresh(n=>n+1);setDetailRefresh(detailControl.manual());};
   const selectTask=(id:string)=>{
     setSelectedId(id);setDetail(null);setDetailError('');
     setLogOffset(0);setLogPage(null);setLogError('');
+    setDetailRefresh(detailControl.select());
   };
   const handleAccessError=(e:unknown)=>{
     if(e instanceof ApiError&&(e.status===401||e.status===403)){
@@ -304,10 +306,12 @@ export function InstitutionTaskManagementPage(){
   useEffect(()=>{
     if(mode!=='ready')return;
     const timer=window.setInterval(()=>{
-      if(!document.hidden)setAutoRefresh(n=>n+1);
+      if(document.hidden)return;
+      setAutoRefresh(n=>n+1);
+      setDetailRefresh(detailControl.autoTick());
     },5000);
     return()=>window.clearInterval(timer);
-  },[mode]);
+  },[mode,detailControl]);
 
   // 任务列表：仅默认视图请求；切换筛选/分页或刷新时重查。
   useEffect(()=>{
@@ -326,18 +330,18 @@ export function InstitutionTaskManagementPage(){
     return()=>{live=false;};
   },[mode,filter,appliedQuery,offset,pageSize,autoRefresh,manualRefresh]);
 
-  // 任务详情与诊断日志：仅未结束任务随自动刷新更新，已结束任务只在手动刷新时重读。
+  // 任务详情与诊断日志：由独立刷新计数驱动，终态返回不再触发额外请求。
   useEffect(()=>{
     if(mode!=='ready'||accessView||usersView||!selectedId)return;
     let live=true;
     api.institutionTask(selectedId).then(data=>{
-      if(live){setDetail(data);setDetailError('');}
+      if(live){detailControl.observe(data.status);setDetail(data);setDetailError('');}
     }).catch(e=>{
       if(!live||handleAccessError(e))return;
       setDetailError(errorText(e));
     });
     return()=>{live=false;};
-  },[mode,selectedId,detailRefresh,manualRefresh]);
+  },[mode,selectedId,detailRefresh,detailControl]);
 
   useEffect(()=>{
     if(mode!=='ready'||accessView||usersView||!selectedId)return;
@@ -354,7 +358,7 @@ export function InstitutionTaskManagementPage(){
       setLogError(errorText(e));
     });
     return()=>{live=false;};
-  },[mode,selectedId,logOffset,logLimit,detailRefresh,manualRefresh]);
+  },[mode,selectedId,logOffset,logLimit,detailRefresh,detailControl]);
   const logPages=Math.max(1,Math.ceil((logPage?.total??0)/logLimit));
   const totalPages=Math.max(1,Math.ceil((page?.total??0)/pageSize));
   function moveTo(index:number){

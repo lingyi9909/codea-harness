@@ -670,3 +670,23 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
   - SHA256（Artifact ZIP）：`b73a92c903787e95bd119da0b448ee5b532c9fe52aa62bb52c2260552d1a3707`
   - 保留至：`2027-01-11T10:41:53Z`
   - 解压后进入 `web-workbench`，运行 `.\启动工作台.cmd "D:\teamai"`；包内 `OFFLINE-MANIFEST.json` 记录逐文件字节数与 SHA256，且已由步骤 11 全量核验。
+
+## 15. R15 独立审核定向整改（审核 Commit `6b820c2c`，CONDITIONAL PASS）
+
+第一、第二阶段通过，第三阶段有条件通过；历史 R14 查询证据整改事项全部关闭，不再安排 Shell 特殊命令扩展及大规模代码重构。本轮仅完成以下两项小范围优化，不扩大研发范围。
+
+### 15.1 R15-1（P1）轮询状态闭包问题
+
+- 根因：原轮询 Effect 读取的是创建时的 `state`/`pendingExecution` 闭包，任务经 idle 快照确认结束后，下一次间隔仍可能按 2500ms 持续轮询。
+- 修复：`DirectChat.tsx` 新增 `statusRef`/`pendingRef` 与统一 setter `updateStatus`/`updatePending`，所有状态更新同步写入实时引用；新增 `apps/web/src/chatPolling.ts`，`startChatPoll()` 每轮通过 `readState()` 读取实时引用，请求完成后先更新业务状态再计算下一次间隔，不把业务状态放进 Effect 依赖，定时器链持续运行且不重复请求。
+- 验收：执行中 2500ms、在线空闲 8000ms、断线空闲 5000ms；任务完成后即使没有新的 SSE 事件，也自动恢复空闲轮询频率。
+
+### 15.2 R15-2（P2）已完成任务详情重复请求
+
+- 根因：`detailRefresh` 由 `detail.status` 派生并在 `autoRefresh` 与 0 之间切换，首次打开已结束任务或任务转入终态时依赖变化会额外触发一轮详情及日志请求。
+- 修复：新增 `apps/web/src/institutionDetailRefresh.ts` 的 `createDetailRefreshControl()`，`InstitutionTaskManagementPage.tsx` 以独立刷新计数驱动详情与日志 Effect：首次打开与手动刷新必刷，运行中随自动刷新更新，详情返回终态仅记录状态而不递增计数，终态自动停止刷新且手动刷新始终有效。
+
+### 15.3 自动化验证与交付
+
+- 新增 `tests/ui/refresh-control.test.ts`（4 项）：断言三档轮询间隔、idle 快照后无 SSE 事件时的精确请求时间序列、不重建定时器读取实时引用的请求序列，以及详情首次打开/运行中/终态/手动刷新的请求次数；已纳入 `npm run test:chat` 与 Windows CI 步骤 6。
+- （待本轮回归与 Windows CI 完成后补全 Commit、Tree、回归结果与离线包下载地址。）

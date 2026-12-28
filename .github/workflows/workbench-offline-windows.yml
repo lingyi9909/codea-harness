@@ -42,6 +42,7 @@ jobs:
         run: |
           npm run typecheck
           npm run web:typecheck
+          node --experimental-strip-types --test tests/ui/refresh-control.test.ts
           node --experimental-strip-types --test tests/api/institution-defaults.test.ts tests/api/lan-access.test.ts tests/api/windows-launch-menu.test.mjs
           npm run test:sqlite
           npm run test:stability

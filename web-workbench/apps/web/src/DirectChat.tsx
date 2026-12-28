@@ -8,8 +8,9 @@
  */
 import {BusinessVerification} from './BusinessVerification.tsx';
 import {localStorage,sessionStorage} from './userStorage.ts';
-import {useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react';
+import {useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode,type SetStateAction} from 'react';
 import {createPortal} from 'react-dom';
+import {startChatPoll} from './chatPolling.ts';
 import {streamingMessages,useChatStream} from './chatStream.ts';
 import {completeOnNativeIdle,lacksTerminalEvidence,visibleToolEvidence,type PendingExecution} from './executionLifecycle.ts';
 import {ChatHistoryPanel} from './ChatHistoryPanel.tsx';
@@ -140,6 +141,16 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
   // A queued OpenCode prompt can briefly appear idle in session.active().
   // Keep its submission visible until a new native idle turn or a real active->idle transition.
   const [pendingExecution,setPendingExecution]=useState<PendingExecution|null>(null);
+  // 轮询读取最新状态引用，避免 Effect 闭包持有首次渲染时的状态。
+  const statusRef=useRef<ChatStatus|null>(null),pendingRef=useRef<PendingExecution|null>(null);
+  const updateStatus=(next:SetStateAction<ChatStatus|null>)=>{
+    const value=typeof next==='function'?next(statusRef.current):next;
+    statusRef.current=value;update(value);
+  };
+  const updatePending=(next:SetStateAction<PendingExecution|null>)=>{
+    const value=typeof next==='function'?next(pendingRef.current):next;
+    pendingRef.current=value;setPendingExecution(value);
+  };
   useEffect(()=>{window.dispatchEvent(new Event('harness:chat-history'));},[id,cachedTitle]);
   useEffect(()=>{
     if(draft||refs)sessionStorage.setItem(composerKey,JSON.stringify({text:draft,files:refs}));
@@ -150,7 +161,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
     if(next===id)return;
     const saved=readDraft(draftKey(sessionKey,directory,next));
     setCachedTitle(readHistory(localStorage,sessionKey,directory).find(row=>row.id===next)?.title??'');
-    select(next);update(null);setPendingExecution(null);write(saved.text);attach(saved.files);toggleFiles(Boolean(saved.files));
+    select(next);updateStatus(null);updatePending(null);write(saved.text);attach(saved.files);toggleFiles(Boolean(saved.files));
     fail('');migrating.current=false;restoreContext.current=true;
     activateChat(localStorage,sessionStorage,sessionKey,directory,next);
     window.dispatchEvent(new Event('harness:chat-history'));
@@ -167,39 +178,36 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       if(restoreContext.current){restoreContext.current=false;investigationRef.current?.reset('');}
       return;
     }
-    let live=true;let timer:ReturnType<typeof setTimeout>;
     // SSE 为实时消息主通道；轮询仅做低频状态校验与断线恢复。
-    const connected=stream.connectionState==='connected';
-    const busy=()=>Boolean(state?.active||pendingExecution?.id===id);
-    const nextInterval=(active:boolean)=>active?2500:connected?8000:5000;
-    const poll=async()=>{let interval=nextInterval(busy());try{
-      const value=await api.chat(id);
-      if(!live)return;
-      interval=nextInterval(value.active||pendingExecution?.id===id);
-      if(restoreContext.current){
-        if(migrating.current&&value.directory!==directory){
-          rememberChat(localStorage,sessionKey,value.directory,{id,title:displayChatTitle(value.title,summarizeFirstInput(value.messages.find(m=>m.role==='user')?.text,Boolean(investigationRef.current))),updated:Date.now()});
-          switchTo('');return;
+    const busy=()=>Boolean(statusRef.current?.active||pendingRef.current?.id===id);
+    return startChatPoll({
+      readState:()=>({active:busy(),connected:stream.connectionState==='connected'}),
+      request:()=>api.chat(id),
+      onResult:value=>{
+        if(restoreContext.current){
+          if(migrating.current&&value.directory!==directory){
+            rememberChat(localStorage,sessionKey,value.directory,{id,title:displayChatTitle(value.title,summarizeFirstInput(value.messages.find(m=>m.role==='user')?.text,Boolean(investigationRef.current))),updated:Date.now()});
+            switchTo('');return;
+          }
+          migrating.current=false;restoreContext.current=false;
+          const first=value.messages.find(m=>m.role==='user')?.text;
+          const known=readHistory(localStorage,sessionKey,directory).find(row=>row.id===id);
+          const title=displayChatTitle(value.title,known?.title||summarizeFirstInput(first,Boolean(investigationRef.current)));
+          if(known?.title!==title)rememberChat(localStorage,sessionKey,directory,{id,title,updated:known?.updated??Date.now()});
+          setCachedTitle(title);
+          activateChat(localStorage,sessionStorage,sessionKey,directory,id);
+          const rangePrompt=value.messages.slice().reverse().find(m=>m.role==='user'&&/^时间范围（起点含、终点不含）：/m.test(m.text));
+          investigationRef.current?.reset(id,rangePrompt?.text);
         }
-        migrating.current=false;restoreContext.current=false;
-        const first=value.messages.find(m=>m.role==='user')?.text;
-        const known=readHistory(localStorage,sessionKey,directory).find(row=>row.id===id);
-        const title=displayChatTitle(value.title,known?.title||summarizeFirstInput(first,Boolean(investigationRef.current)));
-        if(known?.title!==title)rememberChat(localStorage,sessionKey,directory,{id,title,updated:known?.updated??Date.now()});
-        setCachedTitle(title);
-        activateChat(localStorage,sessionStorage,sessionKey,directory,id);
-        const rangePrompt=value.messages.slice().reverse().find(m=>m.role==='user'&&/^时间范围（起点含、终点不含）：/m.test(m.text));
-        investigationRef.current?.reset(id,rangePrompt?.text);
-      }
-      if(embedded)fail('');
-      update(value);stream.prune.current(value.messages);
-      if(embedded)setPendingExecution(previous=>completeOnNativeIdle(previous,value));
-    }catch(e){
-      if(!live)return;
-      if(migrating.current&&e instanceof ApiError&&e.code==='DIRECTORY_OUTSIDE_CHAT_ROOTS')switchTo('');
-      else fail(explain(e));
-    }finally{if(live)timer=setTimeout(poll,interval);}};
-    void poll();return()=>{live=false;clearTimeout(timer);};
+        if(embedded)fail('');
+        updateStatus(value);stream.prune.current(value.messages);
+        if(embedded)updatePending(previous=>completeOnNativeIdle(previous,value));
+      },
+      onError:e=>{
+        if(migrating.current&&e instanceof ApiError&&e.code==='DIRECTORY_OUTSIDE_CHAT_ROOTS')switchTo('');
+        else fail(explain(e));
+      },
+    });
   },[id,refresh,sessionKey,directory,stream.requestsVersion,stream.connectionState]);
   async function run(fn:()=>Promise<void>){if(busy)return false;wait(true);fail('');try{await fn();bump(n=>n+1);return true;}catch(e){fail(explain(e));return false;}finally{wait(false);}}
   const currentTitle=id?displayChatTitle(state?.id===id?state.title:undefined,cachedTitle):'';
@@ -268,12 +276,12 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       // A single global choice also applies to follow-up messages in an old
       // session. Switch first and fail closed if this directory lacks it.
       await api.chatAction(session,'model',globalModel);
-      update(previous=>previous?.id===session?{...previous,model:globalModel}:previous);
+      updateStatus(previous=>previous?.id===session?{...previous,model:globalModel}:previous);
     }
     await stream.connect(session);
     stream.clearLifecycle.current(); // Old terminal event must not end a new turn.
     await api.chatAction(session,'messages',{text,scenario,...(embedded?{}:{files:rerun?[]:refs.split(/\r?\n/).map(v=>v.trim()).filter(Boolean)})});
-    if(embedded)setPendingExecution({id:session,submittedAt:Date.now(),
+    if(embedded)updatePending({id:session,submittedAt:Date.now(),
       baselineIdleIds:state?.id===session?state.messages.filter(message=>message.idleOutcome).map(message=>message.id):[],
       baselineMessageIds:state?.id===session?state.messages.map(message=>message.id):[]});
     const prior=readHistory(localStorage,sessionKey,directory).find(row=>row.id===session);
@@ -295,7 +303,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
   const lifecycleFinished=Boolean(embedded&&lifecycle&&lifecycle.status!=='started');
   useEffect(()=>{
     if(!embedded||!lifecycleFinished||!id)return;
-    setPendingExecution(previous=>previous?.id===id?null:previous);
+    updatePending(previous=>previous?.id===id?null:previous);
   },[embedded,id,lifecycle?.id,lifecycleFinished]);
   const active=Boolean(!pending&&!lifecycleFinished&&(snapshot?.active||streamAhead||executionWaiting||lifecycle?.status==='started'));
   const unconfirmed=Boolean(embedded&&snapshot&&lacksTerminalEvidence(snapshot)&&!pending&&!lifecycleFinished);
@@ -349,7 +357,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       bottom-node.scrollTop>1)node.scrollTop=bottom;
     lastFeedHeight.current=nextHeight;
   },[messages,stream.tools]);
-  const interrupt=id&&!lifecycleFinished&&((state?.id===id&&state.active)||executionWaiting||unconfirmed)&&<button className="running-action" disabled={busy} onClick={()=>run(async()=>{await api.chatAction(id,'interrupt');if(embedded)setPendingExecution(null);})}>{state?.id===id&&state.active?'正在执行 · 中断执行':unconfirmed&&!executionWaiting?'状态待确认 · 尝试中断':'已提交 · 中断执行'}</button>;
+  const interrupt=id&&!lifecycleFinished&&((state?.id===id&&state.active)||executionWaiting||unconfirmed)&&<button className="running-action" disabled={busy} onClick={()=>run(async()=>{await api.chatAction(id,'interrupt');if(embedded)updatePending(null);})}>{state?.id===id&&state.active?'正在执行 · 中断执行':unconfirmed&&!executionWaiting?'状态待确认 · 尝试中断':'已提交 · 中断执行'}</button>;
   const homeEmpty=!investigation&&!id&&!messages.length&&!state?.active&&!pending;
   return <section className={investigation?"scene-page log-investigation "+(id?"log-investigation-active":"log-investigation-setup"):"scene-page silver-chat-home "+(homeEmpty?"silver-chat-empty":"silver-chat-active")}><div className="scene-title"><div className="thread-heading"><h1>{investigation?.title??(sceneId==='data'?'公管数据分析':'直接对话')}</h1>
       {currentTitle&&<h2 className="conversation-title" title={currentTitle}>{currentTitle}</h2>}</div>
@@ -364,7 +372,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       onRenamed={row=>{
         if(row.id!==id)return;
         setCachedTitle(row.title);
-        update(previous=>previous?.id===row.id?{...previous,title:row.title}:previous);
+        updateStatus(previous=>previous?.id===row.id?{...previous,title:row.title}:previous);
       }}
       onDeleted={removed=>{
         if(removed===id)switchTo('',true);
