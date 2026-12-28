@@ -136,6 +136,7 @@ jobs:
             'apps/server/src/institution/recovery.ts',
             'apps/server/src/institution/request-contract.ts',
             'apps/server/src/institution/result-evidence.ts',
+            'apps/server/src/institution/snapshot-reader.ts',
             'apps/server/src/institution/skill-discovery.ts',
             'apps/server/src/institution/startup.ts',
             'apps/server/src/institution/task-runner.ts',

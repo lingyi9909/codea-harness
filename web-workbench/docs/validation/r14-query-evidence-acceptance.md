@@ -593,3 +593,69 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
   https://github.com/lingyi9909/codea-harness/actions/runs/52257960555/artifacts/18034467596
 - 其中 Windows CRLF 语义实测步骤由 Node 校验器调用真实 `powershell.exe -NoProfile -Command` 与 `cmd.exe /d /s /c`，通过独立执行标记文件、stderr 为空及 stdout/markers 严格比对，验证两条 CRLF 分隔命令按 `QUERY → CLEANUP` 顺序实际执行；CMD 脚本首行 `@echo off` 仅用于关闭命令行回显噪声，不改变 CRLF 分隔语义。
 - 部署方式不变：`启动工作台.cmd "D:\teamai"`；不新增环境变量、不改 Skill、不强制升级现有 Python 脚本；旧脚本兼容范围与推荐输出契约同第 10.3 节。
+
+## 14. 代码精简与可维护性重构交付（研发基线 `3b7cf9e6`）
+
+本轮暂停第七轮补丁式 Shell 特殊命令整改，按三阶段提交完成复杂度收敛；不新增业务功能、不扩大产品范围、不改 B 平台 HTTP 契约、不合并 `main`。全部历史轮次/任务编号注释已统一清理，相关过程说明保留在本文档。
+
+### 14.1 三阶段 Commit / Tree 与行数对比
+
+| 阶段 | Commit | Git Tree | 变更范围 | 行数变化（含新增共享模块） |
+|---|---|---|---|---|
+| 基线 | `3b7cf9e67c05468a25daffd06bf57e5948ccd2bb` | `7c9e4958ffc0b29e54548716296ad8c7e3425542` | 重构起点 | — |
+| 阶段一 | `d1fe9ae6edd12ccd65c579e11d5d92c93a22d77d` | `80f133fef1602ec433a9d9e266bf41bbbc33a34c` | 查询识别、输出契约、业务结果、执行状态机 | 10 文件 +770 / -1131（净 -361） |
+| 阶段二 | `51abe23f0e120866ffe50b64adf8486bd3c984df` | `95ad2ce613875a2cb10c463e64b2c8d2c0abde06` | 接口调度、异常恢复、存储、诊断 | 9 文件 +323 / -346（净 -23，另抽取共用快照读取 90 行） |
+| 阶段三 | `e0be15bb73692008bfa7b7df1a52b40abe4972b5` | `d55a42e24326e7964d185b5879186095dafc58d6` | 前端消息处理、状态管理、重复刷新及全局注释清理 | 20 文件 +104 / -274（净 -170） |
+| 阶段三补充 | `500a17e51de832bbd3c0748ea630d7da7d7e0bef` | `a57caae08ac2946a49ba8b47bf3b937a9164567a` | 在线 SSE 终态触发权威快照校验并修正活跃轮询判定 | 2 文件 +5 / -2 |
+| 合计 | `3b7cf9e6..500a17e5` | — | 34 文件 | **+1202 / -1753（净 -551 行）** |
+
+核心查询识别三文件行数对比（`query-command-source.ts` + `query-script-evidence.ts` + `query-script-output.ts`）：**1424 → 853 行（-571 行，-40.1%）**，且未通过压缩格式、删除必要业务注释或把逻辑转移到其他文件制造下降；`query-evidence-policy.ts` 维持 370 行不变。
+
+重点文件明细：
+| 文件 | 重构前 | 重构后 |
+|---|---:|---:|
+| `query-command-source.ts` | 429 | 253 |
+| `query-script-evidence.ts` | 403 | 272 |
+| `query-script-output.ts` | 592 | 328 |
+| `business-contract.ts` | 361 | 337 |
+| `execution-state.ts` | 705 | 655 |
+| `result-evidence.ts` | 203 | 149 |
+| `institution-integration.ts` | 1142 | 1068 |
+| `institution-task-store.ts` | 903 | 893 |
+| `task-runner.ts` | 476 | 466 |
+| `recovery.ts` | 469 | 426 |
+| `DirectChat.tsx` | 455 | 453 |
+| `InstitutionTaskManagementPage.tsx` | 538 | 550 |
+| `progressiveMessages.ts` | 148 | 已删除（逐字动画取消） |
+| `institution/snapshot-reader.ts` | 0 | 90（正常执行与恢复共用） |
+
+### 14.2 删除与合并的重复逻辑
+
+- **查询识别（阶段一）**：用「实际命令入口识别」替换任意 token 搜索的 `findPythonScriptArgument()`；四类来源分类收敛到 `query-command-source.ts`；删除低频参数白名单与复杂通用 Shell 语法推演；`query-script-evidence.ts` 与 `query-script-output.ts` 分别只负责「执行确定性与输出归属」和「头尾有界窗口 + JSON 候选 + 有效业务结果」；单次线性栈扫描替代重复扫描，消除大输出 O(n²) 退化。
+- **业务结果与状态机（阶段一）**：建立唯一业务结果入口，删除 `legacyBusinessOutcome`、`BUSINESS_OUTCOME_SAMPLING`、`samplingRecorded`、`sampling` 字段及诊断事件，清理 `parseStructuredResult`、`isQueryTool`、`collectQueryEvidence`、`hasStructuredBusinessResult`、`RESULT_DIAGNOSTIC_EVENTS` 等无调用方的兼容导出。
+- **正常执行与恢复（阶段二）**：新增 `institution/snapshot-reader.ts` 统一并行读取活跃状态、收件箱、消息、权限、表单与已归属子会话；删除 `InstitutionIntegration.readNativeForms()` 与 `recovery.readOptionalForms()` 两份重复表单读取；`native-stop.ts` 新增 `interruptWithUnconfirmedReport()`，统一中断确认、停止不可确认诊断与并发占位登记，消除 `task-runner.ts` 与 `recovery.ts` 两条路径分叉；`task-runner.ts` 删除本地重复 `Snapshot` 类型与冗余 `runTask()` 包装。
+- **存储与诊断（阶段二）**：`institution-task-store.ts` 用统一 `transaction()` 收敛 4 处 BEGIN/COMMIT/ROLLBACK；`finalizeRecovery()` 合并 `failRecovery()`/`markUnknownRecovery()` 的状态更新与诊断写入；抽取 `adminBase()`、`payloadHashFor()`，统一 `retentionCutoff()`；`institution-failure-diagnostics.ts` 复用系统错误码正则常量；`recovery.ts` 合并过期与配置漂移两条分支。
+- **前端（阶段三）**：删除 `progressiveMessages.ts` 的 `TextReveal`/`MessageReveal` 逐字动画与 rAF 时钟驱动，SSE 分片与快照合并后直接渲染；删除 `DirectChat.tsx` 每次消息更新对完整消息列表做 `JSON.stringify` 的 `progressSignature`，改为固定数量轻量字段的 `progressKey`；轮询按 SSE 连接状态降频为「在线 6s/20s、离线 2.5s/8s」，SSE `requests` 事件仍即时触发状态校验；删除无用 `createdSession` ref；`InstitutionTaskManagementPage.tsx` 统一 `refresh()`/`selectTask()`/`handleAccessError()`，自动刷新仅驱动列表与未结束任务详情，已结束任务不再每 5 秒重复请求详情与日志；删除已废弃的 `BUSINESS_OUTCOME_SAMPLING` 文案标签。
+
+### 14.3 取消的复杂兼容规则及影响
+
+- 取消任意 token 搜索 Python 脚本名、PowerShell 复杂过滤器与低频参数兼容白名单。影响：注释、普通参数及历史文件输出中的脚本名不再被误认；无法明确证明查询执行及结果来源的命令一律返回证据不足（`QUERY_COMMAND_OUTPUT_AMBIGUOUS` / `UNPROVEN`），不扩大工具权限。
+- 取消 `BUSINESS_OUTCOME_SAMPLING` 新旧规则并行采样。影响：不再产出该诊断事件，业务结果判定唯一入口保持不变；已同步移除对应测试断言与前端标签。
+- 取消逐字动画与整表 `JSON.stringify` 进度签名。影响：流式内容即时显示，长会话不再因逐字重绘与序列化开销掉帧；`stuck` 15 秒无输出提示仍由轻量 `progressKey` 准确驱动。
+- 明确取消的测试项同步调整：`tests/api/institution-query-evidence-phase7.test.ts` 中已取消低频过滤器断言；`tests/ui/progressive-messages.test.ts` 中逐字动画相关 3 项替换为「即时渲染」断言，其余 SSE 分片合并、重叠补齐与工具进度锚定用例全部保留。
+
+### 14.4 核心能力回归结果（最终代码 Commit `500a17e5`）
+
+- 稳定性专项 `npm run test:stability`：**189 通过 / 0 失败 / 0 跳过**。
+- API 目录全量 `node --experimental-strip-types --test tests/api/*.test.ts`：**259 通过 / 0 失败 / 1 历史 Windows 专项跳过**。
+- R2 延迟失败事件连续 20 次：`R2_CONSECUTIVE pass=20 fail=0`。
+- UI 流式与生命周期专项 `tests/ui/progressive-messages.test.ts`、`embedded-stream.test.ts`、`execution-lifecycle.test.ts`：**11 通过 / 0 失败**。
+- `typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+- B 平台请求/响应契约、任务幂等与重复提交保护、Prompt 禁止盲目重放、并发控制与背压、超时/中断/异常恢复、Session 归属与场景目录隔离、原生失败事件优先级、查询证据不足禁止成功、数据脱敏、内网 Skill/Python 脚本与 Windows 离线部署兼容性均未削弱。
+
+### 14.5 Windows 离线部署包与 CI 排障
+
+- 首次 CI（Run `52270603298`，Commit `e0be15bb`）在步骤 7「Verify standalone configuration in Windows Chromium」失败：在线 SSE 降频轮询后缺少终态权威快照校验，浏览器用例等待最终结论超时。补充 Commit `500a17e5` 后在 `chatStream.ts` 生命周期事件触发一次状态校验，并在 `DirectChat.tsx` 活跃轮询判定中纳入 `pendingExecution`，Run `52272272246` 步骤 7 与步骤 8（PowerShell/CMD CRLF 语义）均通过。
+- 离线包必需文件清单已纳入阶段二新增的共用模块 `apps/server/src/institution/snapshot-reader.ts`。
+
+（待最终 CI 完成后补全 Run ID、Artifact ID、字节数与 SHA256。）
