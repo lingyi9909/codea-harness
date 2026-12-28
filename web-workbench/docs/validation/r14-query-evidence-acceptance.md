@@ -540,4 +540,8 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 
 ### 12.3 Windows 离线包
 
-（待本轮 Commit 触发 Windows CI 后补全 Run ID、Artifact ID、文件大小与 SHA256。）
+- 本轮整改 Commit `a77a845e86a5c9da290aebcdde1021bb7a57d88e`（Tree `01efc55f1ccc9ceea1fc89b284f8a1a3d82c1ea9`）对应 Windows CI Run `52232502618` **Success**，12 个正式步骤全部 `success`（含 Windows Chromium 与真实 CMD 离线包启动冒烟）：
+  https://github.com/lingyi9909/codea-harness/actions/runs/52232502618
+- 离线包下载（Artifact `18025471019`，`codea-workbench-windows-offline`，24,061,018 字节，SHA256 `2c90b7e4dd6025a55379b86e3edd78711e053f71e5b27a20aff64c6df97da61d`）：
+  https://github.com/lingyi9909/codea-harness/actions/runs/52232502618/artifacts/18025471019
+- 部署方式不变：`启动工作台.cmd "D:\teamai"`；不新增环境变量、不改 Skill、不强制升级现有 Python 脚本；旧脚本兼容范围与推荐输出契约同第 10.3 节。
