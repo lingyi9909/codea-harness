@@ -69,7 +69,7 @@ jobs:
           writeFileSync(join(dir, 'cleanup.mjs'),
             "import {appendFileSync} from 'node:fs';\nappendFileSync('markers.log','CLEANUP\\n');\nconsole.log('{\"success\":true}');\n");
           const text = 'node query.mjs\r\nnode cleanup.mjs\r\n';
-          writeFileSync(join(dir, 'crlf.cmd'), text, 'ascii');
+          writeFileSync(join(dir, 'crlf.cmd'), '@echo off\r\n' + text, 'ascii');
           const expected = '{"success":false}\n{"success":true}';
           const expectedMarkers = 'QUERY\nCLEANUP';
           for (const [name, args] of [
