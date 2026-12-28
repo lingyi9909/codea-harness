@@ -8,15 +8,19 @@
  *   归属到具体命令段，绝不把其他独立脚本或 echo 的成功输出分配给查询脚本。
  *
  * 复合命令保守原则（R14-6.1，不实现完整 Shell 解释器）：
- * 1. 含 `||` 统一判分支不确定；`&&` 后段只有整条上游条件链均为纯目录切换/环境赋值且必然执行时才确认执行；
- * 2. 单一查询脚本（含 `cd ... && python ...`、脚本内部重试、管道只读过滤器）输出归属明确，按最终契约判断；
- * 3. 多个独立可输出命令段（如 `python query_message.py; python cleanup.py`）无法凭合并 stdout 确认
- *    成功结果属于哪个脚本时，保守返回 QUERY_COMMAND_OUTPUT_AMBIGUOUS；明确失败诊断优先保留；
- * 4. 命令 token 与 stdout 仅在内存短暂用于判定，绝不写入诊断字段。
+ * 1. 「执行确定性」与「输出归属」是两项独立判断：前者沿条件链推断查询脚本是否必然执行；
+ *    后者考察所有可能产生业务结果的命令段（含 && / ; 后段）是否污染合并 stdout；
+ * 2. 含 `||` 统一判分支不确定；`&&` 后段只有整条上游条件链均为纯目录切换/环境赋值且必然执行时才确认执行；
+ * 3. 单一查询脚本（含 `cd ... && python ...`、脚本内部重试、中性回显、管道只读过滤器）输出归属明确，按最终契约判断；
+ * 4. 多个独立可输出命令段（如 `python query_message.py && python cleanup.py`）或携带业务语义的
+ *    echo/Write-Output 无法凭合并 stdout 确认结果来源时，返回 QUERY_COMMAND_OUTPUT_AMBIGUOUS；
+ *    明确失败诊断优先保留；
+ * 5. 命令 token 与 stdout 仅在内存短暂用于判定，绝不写入诊断字段。
  */
 import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
 import {
   assessScriptOutput,
+  isNeutralEchoText,
   outputHasNonZeroExit,
   type ScriptOutputAssessment,
   type ScriptOutputKind,
@@ -57,6 +61,9 @@ const READ_ONLY_SHELL_COMMAND = new Set([
 
 /** 纯目录切换命令：在 `cd dir && python ...` 中作为常规包装段。 */
 const DIRECTORY_NAV_COMMAND = new Set(['cd', 'chdir', 'set-location', 'pushd']);
+
+/** Shell 条件守卫内建命令：只以退出码控制分支，从不向 stdout 输出业务内容。 */
+const NO_OUTPUT_GUARD_COMMAND = new Set(['true', 'false', ':']);
 
 const QUERY_SCRIPT_WORDS = new Set([
   'query', 'search', 'fetch', 'inspect', 'trace', 'lookup',
@@ -327,38 +334,88 @@ function classifySegment(
 }
 
 /**
- * 纯文本回显命令（如 `echo done`）：参数不含任何结构化 JSON 特征，
- * 不会产生可误认的成功契约，其输出可安全忽略并把 JSON 契约归属给查询脚本。
+ * 结构性包装段：目录切换、环境赋值、管道下游只读过滤器，本身不产生业务结果。
+ * 注意 Python 解释器调用即使带环境变量前缀也不算包装，需保留参与归属分析。
  */
-function isBenignTextEcho(tokens: readonly string[]): boolean {
+function isOutputNeutralWrapper(
+  segment: CommandSegment,
+  segments: readonly CommandSegment[],
+  index: number,
+): boolean {
+  const first = normalizeCommandWord(segment.tokens[0] ?? '');
+  if (NO_OUTPUT_GUARD_COMMAND.has(first)) {
+    return true;
+  }
+  if (isDirectoryOrEnvSegment(segment.tokens) && !segment.tokens.some(isPythonExecutable)) {
+    return true;
+  }
+  return index > 0 && segments[index - 1].opAfter === '|' &&
+    READ_ONLY_SHELL_COMMAND.has(first);
+}
+
+/** 纯文本回显命令（echo / Write-Output / Write-Host）：仅中性回显可安全忽略。 */
+function isNeutralTextEcho(tokens: readonly string[]): boolean {
   const first = normalizeCommandWord(tokens[0] ?? '');
   if (first !== 'echo' && first !== 'write-output' && first !== 'write-host') {
     return false;
   }
-  const args = tokens.slice(1).join(' ');
-  return !/[{}\[\]]/.test(args) && !/\b(?:success|true|records)\b/i.test(args);
+  return isNeutralEchoText(tokens.slice(1).join(' '));
 }
 
 /**
- * 复合命令 stdout 归属判断（R14-6.1）：
- * 只有在「恰有一个可识别查询脚本 + 其余必然执行段均不可能产出结构化结果」时，
- * 才允许把合并 stdout 的 JSON 契约归属给该查询脚本；
- * 多个独立脚本、`echo '{"success":true}'` 等均返回归属不可确认。
+ * 职责一：命令执行确定性分析。
+ * 只回答「查询脚本是否必然执行」，与 stdout 输出归属完全解耦，避免把不保证执行的其他段
+ * 从输出污染分析中错误排除。
  */
-function outputAttributionUncertain(
-  guaranteedNonWrapper: ReadonlyArray<{segment: CommandSegment; index: number}>,
+function analyzeCommandExecution(
+  segments: readonly CommandSegment[],
   policy: ShellScriptPolicy,
-): boolean {
-  const querySegments = guaranteedNonWrapper.filter(item =>
+): {guaranteedExec: boolean[]; uncertainBranch: boolean; conditionalQuerySegmentFound: boolean} {
+  const uncertainBranch = segments.some(segment => segment.opAfter === '||');
+  const guaranteedExec: boolean[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    if (i === 0) {
+      guaranteedExec.push(true);
+      continue;
+    }
+    const prev = segments[i - 1];
+    if (prev.opAfter === '&&') {
+      guaranteedExec.push(guaranteedExec[i - 1] && isDirectoryOrEnvSegment(prev.tokens));
+    } else if (prev.opAfter === '||') {
+      guaranteedExec.push(false);
+    } else {
+      guaranteedExec.push(true);
+    }
+  }
+  const conditionalQuerySegmentFound = segments.some((segment, i) =>
+    !guaranteedExec[i] && !isDirectoryOrEnvSegment(segment.tokens) &&
+    isRecognizedScriptSegment(segment.tokens, policy));
+  return {guaranteedExec, uncertainBranch, conditionalQuerySegmentFound};
+}
+
+/**
+ * 职责二：复合命令输出归属分析（R14-6.1）。
+ * 所有可能产生结果的命令段（包括 `&&`、`;` 后续段）都参与归属判断，无论其是否保证执行：
+ * 「查询是否执行」与「其他命令是否污染合并 stdout」是两个独立问题。
+ * 恰有一个可识别查询脚本且其余段只可能是中性回显/结构包装时，归属才明确；
+ * 多个独立脚本或带业务语义的 echo 均返回归属不可确认。
+ */
+function analyzeOutputAttribution(
+  segments: readonly CommandSegment[],
+  policy: ShellScriptPolicy,
+): {ambiguous: boolean} {
+  const candidates = segments
+    .map((segment, index) => ({segment, index}))
+    .filter(item => !isOutputNeutralWrapper(item.segment, segments, item.index));
+  const querySegments = candidates.filter(item =>
     isRecognizedScriptSegment(item.segment.tokens, policy));
-  if (querySegments.length > 1) {
-    return true;
+  if (querySegments.length !== 1) {
+    return {ambiguous: querySegments.length > 1};
   }
-  if (querySegments.length === 0) {
-    return false;
-  }
-  return guaranteedNonWrapper.some(item =>
-    !isRecognizedScriptSegment(item.segment.tokens, policy) && !isBenignTextEcho(item.segment.tokens));
+  const ambiguous = candidates.some(item =>
+    !isRecognizedScriptSegment(item.segment.tokens, policy) &&
+    !isNeutralTextEcho(item.segment.tokens));
+  return {ambiguous};
 }
 
 /** 输出未采纳原因优先级：具体脚本契约/执行原因优先于笼统未识别，便于现场直接定位。 */
@@ -394,53 +451,16 @@ export function classifyShellQueryCommand(
   }
 
   const segments = splitShellSegments(command);
+  const execution = analyzeCommandExecution(segments, policy);
   // 2. 任何含 `||` 的命令：查询脚本可能被前段成功短路，或失败被兜底命令掩盖 -> 分支不确定。
-  if (segments.some(segment => segment.opAfter === '||')) {
+  if (execution.uncertainBranch) {
     return {succeeded: true, isQuery: false,
       reason: SHELL_COMMAND_TYPE.QUERY_COMMAND_BRANCH_UNCERTAIN};
   }
 
-  // 3. 沿完整命令链递推每段是否「必然被执行」（guaranteedExec）：
-  //    - 首段总是执行；
-  //    - 以 `;` 或 `|` 连接的下一段总是执行（不受前段退出码约束）；
-  //    - 以 `&&` 连接的下一段，只有「前段本身必然执行」且「前段是纯目录切换/环境赋值」时才保证执行。
-  //    因此 false && cd scripts && python q.py 中的 cd 与 python 均 guaranteedExec=false。
-  const guaranteedExec: boolean[] = [];
-  for (let i = 0; i < segments.length; i++) {
-    if (i === 0) {
-      guaranteedExec.push(true);
-      continue;
-    }
-    const prev = segments[i - 1];
-    if (prev.opAfter === '&&') {
-      guaranteedExec.push(guaranteedExec[i - 1] && isDirectoryOrEnvSegment(prev.tokens));
-    } else if (prev.opAfter === '||') {
-      guaranteedExec.push(false);
-    } else {
-      guaranteedExec.push(true);
-    }
-  }
-
-  let conditionalQuerySegmentFound = false;
-  for (let i = 0; i < segments.length; i++) {
-    if (!guaranteedExec[i] && !isDirectoryOrEnvSegment(segments[i].tokens) &&
-      isRecognizedScriptSegment(segments[i].tokens, policy)) {
-      conditionalQuerySegmentFound = true;
-      break;
-    }
-  }
-
-  // 4. 优先评估必然执行的命令段（管道下游的 head/Select-Object 只作过滤器，不算业务查询）。
-  const guaranteedNonWrapper = segments
-    .map((segment, index) => ({segment, index}))
-    .filter(item => guaranteedExec[item.index] &&
-      !(isDirectoryOrEnvSegment(item.segment.tokens) && !item.segment.tokens.some(isPythonExecutable)) &&
-      !(item.index > 0 && segments[item.index - 1].opAfter === '|' &&
-        READ_ONLY_SHELL_COMMAND.has(normalizeCommandWord(item.segment.tokens[0] ?? ''))));
-
-  // 4. 输出归属门（R14-6.1）：先把合并 stdout 归属到具体脚本，再决定是否采纳 L3 契约；
-  //    绝不允许查询脚本失败后，由 cleanup.py 或 echo 的成功 JSON 把任务翻转成 SUCCEEDED。
-  if (outputAttributionUncertain(guaranteedNonWrapper, policy)) {
+  // 3. 输出归属门（R14-6.1）：独立于 guaranteedExec，覆盖所有可能产生业务结果的命令段；
+  //    绝不允许查询脚本失败后由 cleanup.py、echo 成功 JSON/中文结果或计数把任务翻转成 SUCCEEDED。
+  if (analyzeOutputAttribution(segments, policy).ambiguous) {
     if (output.hasExplicitFailure &&
       (output.lastFailureStart ?? -1) > (output.lastPositiveStart ?? -1)) {
       return {succeeded: false, isQuery: false,
@@ -449,6 +469,12 @@ export function classifyShellQueryCommand(
     return {succeeded: true, isQuery: false,
       reason: SHELL_COMMAND_TYPE.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
   }
+
+  // 4. 评估必然执行且非结构包装的命令段（管道下游过滤器不算业务查询）。
+  const guaranteedNonWrapper = segments
+    .map((segment, index) => ({segment, index}))
+    .filter(item => execution.guaranteedExec[item.index] &&
+      !isOutputNeutralWrapper(item.segment, segments, item.index));
 
   const results = guaranteedNonWrapper.map(item =>
     classifySegment(item.segment.tokens, policy, output));
@@ -459,7 +485,7 @@ export function classifyShellQueryCommand(
   }
 
   // 5. 未确认任何必然执行的查询成功：若存在因条件链而未保证执行的查询脚本，明确报分支不确定。
-  if (conditionalQuerySegmentFound) {
+  if (execution.conditionalQuerySegmentFound) {
     return {succeeded: true, isQuery: false,
       reason: SHELL_COMMAND_TYPE.QUERY_COMMAND_BRANCH_UNCERTAIN};
   }

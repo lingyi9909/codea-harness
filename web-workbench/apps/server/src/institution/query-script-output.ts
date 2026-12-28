@@ -365,6 +365,10 @@ function classifyBusinessDataObject(obj: Record<string, unknown>): ScriptOutputK
   return null;
 }
 
+/** 结果语义词汇：仅用于回显等外部文本的风险兜底，业务结果本身统一复用 L3 契约判定。 */
+const RESULT_SEMANTIC_WORDS =
+  /查询|检索|匹配|成功|失败|记录|数据|结果|报文|条|\b(?:success|failure|failed|result|record|data|count|found)\b/i;
+
 function assessPlainTextOutput(text: string): ScriptOutputKind {
   const nonEmptyLines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   // 1. 正向结果语义：明确的查询计数或明确的「未查询到/无匹配」结论（排除纯日志前缀行）。
@@ -389,6 +393,72 @@ function assessPlainTextOutput(text: string): ScriptOutputKind {
 }
 
 /**
+ * 判断任意文本是否命中正向 L3 契约（复用评估器，避免业务结果正则在多处重复实现）。
+ * 供复合命令的 echo / Write-Output 输出安全性判断使用。
+ */
+export function hasPositiveResultContract(text: string): boolean {
+  const kind = assessScriptOutput(text).kind;
+  return kind === 'EXPLICIT_SUCCESS' ||
+    kind === 'VERIFIED_BUSINESS_DATA' ||
+    kind === 'VERIFIED_EMPTY_RESULT';
+}
+
+/**
+ * 判断回显命令参数是否只可能是无业务语义的普通提示（如 `echo done`）。
+ * 先复用 L3 正向契约判定排除 JSON、中文计数与明确无数据结果，再用通用结果语义词汇兜底
+ * 自然语言结果描述（如「查询成功」）与结构化符号；不针对具体测试字符串设特判。
+ */
+export function isNeutralEchoText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || /[{}\[\]]/.test(trimmed) || hasPositiveResultContract(trimmed)) {
+    return false;
+  }
+  return !RESULT_SEMANTIC_WORDS.test(trimmed);
+}
+
+export type TruncationAssessment = {
+  /** OpenCode 元数据显式声明输出被截断。 */
+  declaredTruncated: boolean;
+  /** 输出文本中出现截断标记。 */
+  markerTruncated: boolean;
+  /** 仅因内部头尾有界读取而省略了中间文本（本身不代表外部截断）。 */
+  internalBoundedRead: boolean;
+  /** 末尾存在未闭合的新契约，或截断之后仍可能存在未被读取的最终结果。 */
+  finalResultUnverifiable: boolean;
+};
+
+/**
+ * 独立判断输出截断风险（R14-4.2）：
+ * 业务原则是「只看最终有效结果是否完整可核验」，绝不因为历史上曾解析出成功契约而放过截断。
+ * - OpenCode 显式截断：截断后可能还有更晚的失败/重试结果，历史成功不可回退采纳；
+ * - 文本截断标记位于最终结果之后（或最终结果之后仍有进度/重试日志）：最终结果不可核验；
+ * - 末尾未闭合括号：新的执行契约未读取完整；
+ * - 内部头尾有界读取保留完整尾部契约：不视为截断风险。
+ */
+export function assessOutputTruncation(
+  outputText: string,
+  options: {truncated?: boolean},
+  lastRegion: OutputRegion,
+  lastCompleteEndInRegion: number,
+  internalBoundedRead: boolean,
+): TruncationAssessment {
+  const declaredTruncated = Boolean(options.truncated);
+  const marker = TRUNCATION_MARKER.exec(outputText);
+  const markerTruncated = Boolean(marker);
+  const trailingIncomplete = hasUnmatchedOpenBracket(lastRegion.text, lastCompleteEndInRegion + 1);
+  const trailingActivity = lastRegion.text.slice(lastCompleteEndInRegion + 1).trim().length > 0;
+  // 标记出现在最后完整结果之后，或最后结果后仍有新日志而输出又被截断，均不能采纳历史成功。
+  const markerAfterFinal = markerTruncated &&
+    (marker!.index > lastRegion.offset + lastCompleteEndInRegion || trailingActivity);
+  return {
+    declaredTruncated,
+    markerTruncated,
+    internalBoundedRead,
+    finalResultUnverifiable: declaredTruncated || trailingIncomplete || markerAfterFinal,
+  };
+}
+
+/**
  * 评估脚本输出契约（L3 正向证据判定）。
  * 输入：outputText（内存中的工具输出文本）与可选 OpenCode 显式截断标记；
  * 输出：ScriptOutputKind；只有 EXPLICIT_SUCCESS / VERIFIED_BUSINESS_DATA / VERIFIED_EMPTY_RESULT 可作为 L3 证据。
@@ -400,17 +470,13 @@ export function assessScriptOutput(
   if (!outputText || !outputText.trim()) {
     return {kind: 'NO_OUTPUT'};
   }
-  const {regions} = buildOutputRegions(outputText);
+  const {regions, headCut} = buildOutputRegions(outputText);
   const regionCandidates = regions.map(extractRegionCandidates);
   const items = regionCandidates.flat().sort((a, b) => a.start - b.start).slice(-MAX_ROOT_CANDIDATES);
   const lastRegion = regions[regions.length - 1];
   const lastRegionItems = regionCandidates[regionCandidates.length - 1];
   const lastCompleteEnd = lastRegionItems.reduce(
     (max, item) => Math.max(max, item.end - lastRegion.offset), -1);
-  // 末尾残留未闭合括号 = 存在新的、未完整读取的结果契约。
-  const trailingIncomplete = hasUnmatchedOpenBracket(lastRegion.text, lastCompleteEnd + 1);
-  // OpenCode 显式声明截断或文本含截断标记，与内部头尾有界读取严格区分。
-  const declaredTruncated = Boolean(options.truncated) || TRUNCATION_MARKER.test(outputText);
 
   let lastEnvelope: {start: number; verdict: EnvelopeVerdict} | null = null;
   let lastBusiness: {start: number; kind: ScriptOutputKind} | null = null;
@@ -483,14 +549,12 @@ export function assessScriptOutput(
     finalKind = lastBusiness.kind;
   }
 
-  // 截断与历史成功冲突时，以「最后结果是否可核验」为准：
-  // 1. 末尾存在未闭合的新契约 -> 无论前面成功与否一律不可核验（明确失败诊断除外）；
-  // 2. OpenCode 声明截断且末尾没有完整可验证契约 -> 证据不足；
-  // 3. 内部头尾有界读取仍保留完整尾部契约 -> 按可验证的最终契约判断。
+  // 明确失败诊断优先保留；其余情况先看截断是否使最终结果不可核验，再采纳最终契约。
   if (finalKind === 'EXPLICIT_FAILURE') {
     return {kind: finalKind, ...meta};
   }
-  if (trailingIncomplete || (declaredTruncated && !finalKind)) {
+  const truncation = assessOutputTruncation(outputText, options, lastRegion, lastCompleteEnd, headCut);
+  if (truncation.finalResultUnverifiable) {
     return {kind: 'TRUNCATED_UNVERIFIED', ...meta};
   }
   if (finalKind) {

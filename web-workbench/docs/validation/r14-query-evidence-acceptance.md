@@ -483,3 +483,30 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - 兼容：`{"success":true}`/`{"ok":true}`/`{"status":"success"}` 等旧信封；`{"records":[...]}`/`{"data":[...]}`/`{"rows":[...]}` 等业务数组负载；`recordCount:0`/`total:0`/空业务数组；完整独立输出为 `[]`；独立业务记录数组 `[{"...":...}]`；非日志行的明确计数/无数据文本；脚本内部失败后重试最终成功。
 - 不再视为证据：日志行内嵌的 `[1]`、`[]`、`[1,2,3]` 等片段；`{"success":false}` 后仅跟 `INFO retry [2]` 等过程日志；末尾出现未闭合新契约或 OpenCode 声明截断且最终结果不可核验；多独立脚本复合命令中输出归属不可确认。
 - **推荐输出契约（仅针对输出契约不合规的个别脚本）**：脚本末尾单独一行输出紧凑 JSON，例如 `{"success":true,"queryExecuted":true,"recordCount":N,"data":[...]}`（无数据用 `data:[]`），失败输出 `{"success":false,"error":"..."}`；避免把结构化成功提示通过 `echo` 或清理脚本打印。
+
+## 11. R14 第四轮专项整改（审核基线 `6284c764`，最新权威规则）
+
+本轮仅定向修复 R14-6.1 与 R14-4.2 的剩余边界；R1～R13、R14-5、R14-7、R14-8 维持已关闭/已验收结论，不扩大研发范围。
+
+### 11.1 根因与最终实现
+
+1. **R14-6.1（P0）复合命令输出归属与执行确定性耦合**
+   - 根因：`classifyShellQueryCommand()` 先用 `guaranteedExec` 过滤命令段，再只把「必然执行」的段传给输出归属分析。被条件链排除的 `&& cleanup.py`、`echo '{"success":true}'` 等段因此不参与 stdout 污染分析；且旧 `isBenignTextEcho` 仅检查粗粒度 JSON 特征，无法覆盖中文查询结果、查询计数与明确无数据等正向证据类型。
+   - 实现：拆分为 `analyzeCommandExecution()`（只回答查询脚本是否必然执行，保留完整 `&&` 条件链与 `||` 保守拒绝）和 `analyzeOutputAttribution()`（考察所有可能产生业务结果的段，包括 `&&`/`;` 后续段，无论是否保证执行）。结构性包装段（目录切换、纯环境赋值、无输出条件守卫 `true`/`false`/`:`、管道只读过滤器）不参与污染分析；回显安全性统一复用 `query-script-output.ts` 的 `isNeutralEchoText()`（内部调用 `hasPositiveResultContract()` 复用 L3 契约判定，并以通用结果语义词汇兜底自然语言结果描述），覆盖 JSON、中文查询结果、查询计数、明确无数据与 `Write-Output`/`Write-Host`。多独立脚本或业务回显导致归属不明时返回 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`，明确失败诊断优先保留 `QUERY_SCRIPT_EXECUTION_FAILED`。不实现完整 Shell 解释器。
+   - 业务原则：「查询脚本是否执行」与「其他命令是否可能向同一 stdout 写入可误认结果」是两个正交问题，不能因为某段不保证执行就把它从污染分析中排除。
+
+2. **R14-4.2（P0）截断判定被历史成功结果短路**
+   - 根因：旧实现以 `declaredTruncated && !finalKind` 判定截断风险；一旦历史成功契约使 `finalKind` 存在，后续 `INFO retrying` + 截断标记或 OpenCode 显式 `truncated` 就被放过。独立空数组也需要与完整、未截断的输出边界绑定。
+   - 实现：提取独立函数 `assessOutputTruncation()`，只判断「最终有效结果是否完整可核验」，与是否曾解析出历史成功无关。区分 OpenCode 显式截断（`truncated` 元数据）、输出文本截断标记、内部头尾有界读取三类：显式截断一律拦截回退历史成功；截断标记位于最后完整结果之后或最后结果后仍有进度/重试日志时拦截；末尾未闭合新契约一律拦截；内部头尾有界读取保留完整尾部契约时不拦截。明确失败诊断始终优先；独立 `[]` 仅在完整输出且未截断时判 `VERIFIED_EMPTY_RESULT`。
+
+### 11.2 测试与回归结果
+
+- 新增 `tests/api/institution-query-evidence-phase4.test.ts`：A01–A10、B01–B08 共 18 项逐一覆盖分类器单测、两种 OpenCode 输出结构（`state.output` 与 `state.content[].text`）一致性、真实 `InstitutionIntegration` + `InstitutionTaskStore` + SQLite 落库（断言任务状态、错误码、`evidenceCount`、`ignoredTools.reason`、七字段完整性、禁止重投 Prompt、诊断原始事件零 stdout/命令参数泄漏），以及真实 Python 子进程与真实 Bash 复合命令执行（A01–A10 均由真实进程 stdout 驱动）。
+- 稳定性专项：**169/169 通过**（原 162 项全保留 + 新增 7 组），0 失败、0 跳过。
+- 完整 API 回归（16 套件）：**321 通过 / 0 失败 / 1 历史 Windows 专项跳过**（除 `test:stability` 外，其余 15 套件 152 过 / 0 败 / 1 跳过）。
+- R2 延迟失败事件连续 20 次：`pass=20 fail=0`；`typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+- PowerShell 实机边界：本机无 `pwsh`，`Write-Output`/`Write-Host` 仅做工具分类与集成验证，未伪称真实 `pwsh` 进程执行；Windows CI 的 `pwsh` 打包与 Chromium/CMD 冒烟由实机覆盖。
+
+### 11.3 Windows 离线包
+
+<!-- R4_CI_PLACEHOLDER -->
