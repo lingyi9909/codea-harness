@@ -15,7 +15,7 @@
  *   同理，「交易未完成」「交易状态待核验」「业务未结束」属于被查询业务数据状态，
  *   与 Agent 执行状态、排查完成状态必须严格区分（R1 第五轮）。
  *
- * 设计说明（Java 阅读提示，可类比有序 RuleChain + 新旧判定并行采样）：
+ * 设计说明（有序规则链，按负向优先于正向的顺序逐层判定）：
  * - 第 1 层：结构化契约显式声明负向状态 -> 直接生效；
  * - 第 2 层：明确指向「排查动作本身」的阻断/证据不足/执行失败信号 -> 按冲突仲裁；
  *   对显式正向结构化契约只采用窄口径冲突信号，避免宽泛业务故障词翻盘；
@@ -25,7 +25,6 @@
  *   独立于是否出现数据级错误报告关键词，且优先于任何正向状态声明；
  * - 第 4 层：完整成功（结构化正向契约 + 载荷 + 查询证据，或完整排查/确定性业务事实报告）；
  * - 第 5 层：仅有局部数据级错误报告 -> PARTIAL；载荷为空、缺查询证据、阶段性回复或未知；
- * - 另提供 legacyBusinessOutcome() 供状态机做新旧判定并行采样与差异记录。
  */
 /** 结构化结果中的业务状态枚举（Skill 输出契约）。 */
 export const STRUCTURED_BUSINESS_STATUS = {
@@ -138,10 +137,6 @@ const CONCLUSIVE_DATA_REPORT = /原因为|原因[:：]|建议(?:联系|检查|�
 /** 阶段性回复特征：只表示过程，不能作为排查结论。 */
 const STAGE_ONLY_REPLY =
   /正在(?:查询|排查|检索|执行|加载|分析)|(?:查询|排查|检索)中[，。！!…]*|请稍候|稍等(?:片刻|一下)|等待(?:下一|进一步|用户|人工)|需要(?:继续|确认|授权|补充输入)|是否继续|下一步(?:将|需要)/;
-
-/** 旧版判定口径（并行采样对照）：仅按粗粒度关键词与查询证据判断。 */
-const LEGACY_BLOCKED_RE = /查询权限不足|权限不足|未能完成排查|需要人工|需要授权|认证失败|凭证失效|无权限访问/;
-const LEGACY_FAILED_RE = /查询失败|排查失败|数据源不可用|数据库连接失败|服务不可用|调用失败/;
 
 function extractJsonCandidates(answer: string): string[] {
   const candidates: string[] = [];
@@ -258,25 +253,6 @@ export function parseBusinessContract(answer: string): BusinessContract | null {
     return {status, structured, outcome, hasEffectivePayload};
   }
   return null;
-}
-
-/** 兼容旧调用方：是否存在可识别的结构化业务结果。 */
-export function hasStructuredBusinessResult(answer: string): boolean {
-  return parseBusinessContract(answer) !== null;
-}
-
-/**
- * 旧版判定口径：供新旧判定并行采样，记录宽泛关键词规则与新契约的差异（P0-5）。
- * 仅用于观测诊断，不参与最终状态判定。
- */
-export function legacyBusinessOutcome(answer: string, hasQueryEvidence: boolean): BusinessOutcome {
-  if (LEGACY_BLOCKED_RE.test(answer)) {
-    return BUSINESS_OUTCOME.BLOCKED;
-  }
-  if (LEGACY_FAILED_RE.test(answer) || INSUFFICIENT_SIGNAL.test(answer)) {
-    return BUSINESS_OUTCOME.FAILED;
-  }
-  return hasQueryEvidence ? BUSINESS_OUTCOME.SUCCESS : BUSINESS_OUTCOME.UNKNOWN;
 }
 
 /**

@@ -12,24 +12,13 @@
  * - 只读取原生消息与事件的固定结构字段，不持久化工具参数、SQL、报文内容或模型推理。
  * - 业务状态与冲突仲裁已拆分至 business-contract.ts，本文件专注查询证据与消息归属。
  */
-import {DIAGNOSTIC_EVENT} from './constants.ts';
 import {
   type BusinessContract,
   isStageOnlyReply,
   investigationNarrative,
   parseBusinessContract,
 } from './business-contract.ts';
-import {
-  type QueryEvidenceDiagnostics,
-  type QueryEvidencePolicy,
-  ToolEvidenceAccumulator,
-  classifyToolObservation,
-  defaultQueryEvidencePolicy,
-} from './query-evidence.ts';
-
-export {BUSINESS_OUTCOME, detectBusinessOutcome, hasStructuredBusinessResult,
-  isStageOnlyReply, type BusinessOutcome} from './business-contract.ts';
-export {type QueryEvidenceDiagnostics, type QueryEvidencePolicy} from './query-evidence.ts';
+import type {QueryEvidenceDiagnostics} from './query-evidence.ts';
 
 /**
  * 只读快照中的消息结构（只声明本模块实际使用的字段，兼容不同 OpenCode 版本）。
@@ -79,41 +68,6 @@ export type BusinessEvidence = {
 /** 明确表示无匹配报文的结论；必须同时有查询证据才允许判定为无数据成功。 */
 const NO_MATCH_REPLY =
   /未(?:查询|查到|找到|检索到)(?:到)?(?:任何)?(?:匹配|相关|对应)?(?:的)?(?:报文|记录|数据)|无(?:匹配|相关|对应)(?:的)?(?:报文|记录|数据)|没有(?:匹配|相关|对应)(?:的)?(?:报文|记录|数据)|共\s*0\s*条|总计\s*0\s*条/;
-
-/** 兼容旧调用方：返回解析后的结构化业务对象。 */
-export function parseStructuredResult(answer: string): Record<string, unknown> | null {
-  return parseBusinessContract(answer)?.structured ?? null;
-}
-
-/**
- * 仅按工具名称判断其是否属于业务查询名称（不含 Shell 命令上下文）。
- * Shell 脚本是否属于查询需要结合 input.command 由 classifyToolObservation 判定。
- */
-export function isQueryTool(toolName: unknown): boolean {
-  return classifyToolObservation({name: toolName, status: 'completed', source: 'EVENT'},
-    defaultQueryEvidencePolicy()).isQuery;
-}
-
-/**
- * 从本轮消息中提取已完成的业务查询证据（统一走 query-evidence 识别器）。
- * 兼容真实 OpenCode 的 part.name / part.id / completed 以及历史夹具的 tool / callID / success。
- */
-export function collectQueryEvidence(
-  messages: readonly SnapshotMessage[],
-  baselineMessageIds: ReadonlySet<string>,
-  policy: QueryEvidencePolicy = defaultQueryEvidencePolicy(),
-): BusinessEvidence {
-  const accumulator = new ToolEvidenceAccumulator(policy);
-  accumulator.recordSnapshot(messages, baselineMessageIds);
-  const summary = accumulator.summarize();
-  return {
-    hasCompletedQueryTool: summary.hasCompletedQueryTool,
-    queryToolNames: summary.queryToolNames,
-    hasStructuredResult: false,
-    noMatchConfirmed: false,
-    queryEvidence: summary.diagnostics,
-  };
-}
 
 /**
  * 结合最终结论补全证据判定；结构化声明不替代业务查询工具记录。
@@ -193,11 +147,3 @@ export function findRoundIdleOutcome(
   }
   return undefined;
 }
-
-/** 诊断事件名集中引用，避免各模块硬编码字符串。 */
-export const RESULT_DIAGNOSTIC_EVENTS = {
-  EVIDENCE_RECHECK: DIAGNOSTIC_EVENT.RESULT_EVIDENCE_RECHECK,
-  EVIDENCE_MISSING: DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING,
-  RESULT_TRUNCATED: DIAGNOSTIC_EVENT.RESULT_TRUNCATED,
-  LEGACY_TERMINAL_FALLBACK: DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK,
-} as const;

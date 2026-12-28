@@ -612,20 +612,14 @@ test('P0-4 正常执行超时且业务结论不可确认时统一落 UNKNOWN', {
   }
 });
 
-test('P0-5 合法业务根因与旧 Skill 确定性报告不被误杀，并记录新旧判定并行采样', {timeout: 30000}, async () => {
+test('合法业务根因与旧 Skill 确定性报告不被误杀', {timeout: 30000}, async () => {
   const legacyReport = await runScenario('legacy-conclusive-business-report');
   assert.equal(legacyReport.final?.status, 'SUCCEEDED');
   assert.match(legacyReport.final?.result?.summary ?? '', /机构证书过期/);
-  assert.ok(legacyReport.events.some(event =>
-    event.eventType === 'BUSINESS_OUTCOME_SAMPLING' && String(event.detail ?? '').includes('"current":"SUCCESS"')));
 
   const authFailure = await runScenario('structured-found-target-auth-failure');
   assert.equal(authFailure.final?.status, 'SUCCEEDED');
   assert.match(authFailure.final?.result?.summary ?? '', /认证失败/);
-  // 旧版关键词规则会把「认证失败/凭证失效」误判 BLOCKED，新契约判 SUCCESS，差异被采样记录。
-  assert.ok(authFailure.events.some(event =>
-    event.eventType === 'BUSINESS_OUTCOME_SAMPLING' &&
-    String(event.detail ?? '').includes('"diverged":true')));
 
   const dbFailure = await runScenario('structured-found-target-db-failure');
   assert.equal(dbFailure.final?.status, 'SUCCEEDED');

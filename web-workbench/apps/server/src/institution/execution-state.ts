@@ -25,10 +25,13 @@ import {
 import {
   BUSINESS_OUTCOME,
   detectBusinessOutcome,
+  isStageOnlyReply,
+  parseBusinessContract,
+} from './business-contract.ts';
+import {
   finalizeEvidence,
   findRoundFinalAnswer,
   findRoundIdleOutcome,
-  isStageOnlyReply,
   type BusinessEvidence,
   type SnapshotMessage,
 } from './result-evidence.ts';
@@ -39,11 +42,7 @@ import {
   defaultQueryEvidencePolicy,
   observationFromNativeEvent,
 } from './query-evidence.ts';
-import {
-  type BusinessContract,
-  legacyBusinessOutcome,
-  parseBusinessContract,
-} from './business-contract.ts';
+import type {BusinessContract} from './business-contract.ts';
 import {isWithinSceneDirectory} from './child-session-reader.ts';
 import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
 
@@ -132,13 +131,6 @@ export type OutcomeAssessment = {
   /** 使用旧版快照兜底时标记，供诊断日志区分证据来源。 */
   legacyFallback?: boolean;
   reason?: string;
-  /** P0-5：新旧判定并行采样结果，仅含分类与原因码，不含回答正文。 */
-  sampling?: {
-    legacy: string;
-    current: string;
-    diverged: boolean;
-    reason: string;
-  };
 };
 
 /** 投递前事件的时间容差：原生事件时钟与工作台时钟可能有秒级偏差。 */
@@ -158,7 +150,6 @@ type TerminalDecision = {
   answer?: string;
   evidence?: BusinessEvidence;
   legacyFallback?: boolean;
-  sampling?: OutcomeAssessment['sampling'];
 };
 
 /** 结果判定状态机：只依赖输入事实，可直接单元测试。 */
@@ -179,9 +170,6 @@ export class InstitutionExecutionState {
   private permissionRequired = false;
   private formBlockCode: string | undefined;
   private interruptRequired = false;
-  /** 每个轮次只记录一次新旧判定并行采样，避免轮询重复写诊断。 */
-  private samplingRecorded = false;
-
   /** 在投递 Prompt 之前绑定基线；旧事件与旧消息不会影响本轮。 */
   beginRound(baseline: RoundBaseline, options: {queryPolicy?: QueryEvidencePolicy} = {}): void {
     this.baseline = baseline;
@@ -201,7 +189,6 @@ export class InstitutionExecutionState {
     this.permissionRequired = false;
     this.formBlockCode = undefined;
     this.interruptRequired = false;
-    this.samplingRecorded = false;
   }
 
   /**
@@ -603,33 +590,6 @@ export class InstitutionExecutionState {
     return undefined;
   }
 
-  /**
-   * P0-5：对新契约判定与旧版关键词判定做并行采样，记录差异分类与原因码。
-   * 只记录枚举分类，不记录回答正文、报文或凭证。
-   */
-  private buildSampling(
-    answer: string,
-    hasQueryEvidence: boolean,
-    verdict: string,
-    errorCode: string | undefined,
-    reason: string,
-  ): OutcomeAssessment['sampling'] {
-    const legacy = legacyBusinessOutcome(answer, hasQueryEvidence);
-    let current: string = BUSINESS_OUTCOME.UNKNOWN;
-    if (verdict === EXECUTION_VERDICT.SUCCEEDED) {
-      current = BUSINESS_OUTCOME.SUCCESS;
-    } else if (errorCode === INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED ||
-      errorCode === INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED ||
-      errorCode === INSTITUTION_ERROR_CODE.FORM_REQUIRED) {
-      current = BUSINESS_OUTCOME.BLOCKED;
-    } else if (verdict === EXECUTION_VERDICT.FAILED) {
-      current = BUSINESS_OUTCOME.FAILED;
-    } else if (errorCode === INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED) {
-      current = reason === 'PARTIAL_EVIDENCE' ? BUSINESS_OUTCOME.PARTIAL : BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE;
-    }
-    return {legacy, current, diverged: legacy !== current, reason};
-  }
-
   private decide(input: {
     verdict: 'FAILED' | 'UNKNOWN' | 'SUCCEEDED';
     errorCode?: string;
@@ -638,13 +598,6 @@ export class InstitutionExecutionState {
     evidence?: BusinessEvidence;
     legacyFallback?: boolean;
   }): OutcomeAssessment {
-    const sampling = input.answer !== undefined && !this.samplingRecorded
-      ? this.buildSampling(input.answer, Boolean(input.evidence?.hasCompletedQueryTool),
-        input.verdict, input.errorCode, input.reason ?? '')
-      : undefined;
-    if (sampling) {
-      this.samplingRecorded = true;
-    }
     const decision: TerminalDecision = {
       verdict: input.verdict,
       errorCode: input.errorCode ?? null,
@@ -652,7 +605,6 @@ export class InstitutionExecutionState {
       ...(input.answer !== undefined ? {answer: input.answer} : {}),
       ...(input.evidence ? {evidence: input.evidence} : {}),
       ...(input.legacyFallback ? {legacyFallback: true} : {}),
-      ...(sampling ? {sampling} : {}),
     };
     // 只有确定成功或确定失败会锁定状态机；UNKNOWN 是暂定判定，
     // 可能被随后到达的本轮原生失败/中断事件覆盖（满足事件与快照乱序回放要求）。
@@ -672,7 +624,6 @@ export class InstitutionExecutionState {
       ...(decision.answer !== undefined ? {answer: decision.answer} : {}),
       ...(decision.evidence ? {evidence: decision.evidence} : {}),
       ...(decision.legacyFallback ? {legacyFallback: true} : {}),
-      ...(decision.sampling ? {sampling: decision.sampling} : {}),
       interruptRequired: decision.verdict === 'FAILED' && this.interruptRequired,
     };
   }
@@ -700,6 +651,5 @@ export class InstitutionExecutionState {
     this.permissionRequired = false;
     this.formBlockCode = undefined;
     this.interruptRequired = false;
-    this.samplingRecorded = false;
   }
 }

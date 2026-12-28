@@ -256,7 +256,6 @@ async function waitForOutcome(
   const end = Date.now() + INSTITUTION_LIMITS.EXECUTION_TIMEOUT_MS;
   let consecutivePollErrors = 0;
   let evidenceRechecks = 0;
-  let samplingReported = false;
   let lastQueryEvidenceLogText = '';
   const logQueryEvidenceDiagnostic = (
     diagnostics: Parameters<typeof serializeQueryEvidenceDiagnostics>[0],
@@ -322,12 +321,6 @@ async function waitForOutcome(
       childRejections: snapshot.childRejections ?? [],
     };
     const assessment = state.observeSnapshot(facts);
-    // P0-5：新旧判定并行采样只写一次诊断；差异以 WARN 标记，便于持续校准业务契约。
-    if (assessment.sampling && !samplingReported) {
-      samplingReported = true;
-      host.note(task.id, DIAGNOSTIC_EVENT.BUSINESS_OUTCOME_SAMPLING,
-        assessment.sampling.diverged ? 'WARN' : 'INFO', JSON.stringify(assessment.sampling));
-    }
 
     if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
       logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
