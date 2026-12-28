@@ -587,4 +587,9 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 
 ### 13.3 Windows 离线包
 
-（待本轮 Commit 触发 Windows CI 后补全 Run ID、Artifact ID、文件大小与 SHA256。）
+- 本轮运行代码 Commit `199af4c8f0be4c64fd1ca4cf79582e192cd1a7a3`（Tree `242883b79bb2a746174e7ee32c579d3f2e74d545`）；最终远程 Commit `32a6958564e86b11154fc9e8bce61065992f44b9`（Tree `73511cd22397490edbf9d599e31cb722164804c5`）对应 Windows CI Run `52257960555` **Success**，13 个正式步骤全部 `success`（含 Windows Chromium、真实 PowerShell/CMD CRLF 换行语义与解压后 CMD 启动冒烟）：
+  https://github.com/lingyi9909/codea-harness/actions/runs/52257960555
+- 离线包下载（Artifact `18034467596`，`codea-workbench-windows-offline`，24,077,644 字节，SHA256 `537110f5ee03a6a5794293fefba6b8c8c0dfffefac6f22b639008f904195fc8d`）：
+  https://github.com/lingyi9909/codea-harness/actions/runs/52257960555/artifacts/18034467596
+- 其中 Windows CRLF 语义实测步骤由 Node 校验器调用真实 `powershell.exe -NoProfile -Command` 与 `cmd.exe /d /s /c`，通过独立执行标记文件、stderr 为空及 stdout/markers 严格比对，验证两条 CRLF 分隔命令按 `QUERY → CLEANUP` 顺序实际执行；CMD 脚本首行 `@echo off` 仅用于关闭命令行回显噪声，不改变 CRLF 分隔语义。
+- 部署方式不变：`启动工作台.cmd "D:\teamai"`；不新增环境变量、不改 Skill、不强制升级现有 Python 脚本；旧脚本兼容范围与推荐输出契约同第 10.3 节。
