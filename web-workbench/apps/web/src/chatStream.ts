@@ -96,6 +96,8 @@ export function useChatStream(session:string){
       try{value=JSON.parse(event.data) as ChatLifecycle;}catch{return;}
       if(!['started','succeeded','failed','interrupted'].includes(value.status))return;
       current={...current,lifecycle:value};publish();
+      // 终态事件到达时触发一次权威快照校验，避免在线降频轮询延迟呈现最终结论。
+      refreshRequests(n=>n+1);
     });
     source.onerror=()=>{
       connected();setConnectionState('disconnected');
