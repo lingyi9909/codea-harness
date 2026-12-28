@@ -606,8 +606,10 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 | 阶段一 | `d1fe9ae6edd12ccd65c579e11d5d92c93a22d77d` | `80f133fef1602ec433a9d9e266bf41bbbc33a34c` | 查询识别、输出契约、业务结果、执行状态机 | 10 文件 +770 / -1131（净 -361） |
 | 阶段二 | `51abe23f0e120866ffe50b64adf8486bd3c984df` | `95ad2ce613875a2cb10c463e64b2c8d2c0abde06` | 接口调度、异常恢复、存储、诊断 | 9 文件 +323 / -346（净 -23，另抽取共用快照读取 90 行） |
 | 阶段三 | `e0be15bb73692008bfa7b7df1a52b40abe4972b5` | `d55a42e24326e7964d185b5879186095dafc58d6` | 前端消息处理、状态管理、重复刷新及全局注释清理 | 20 文件 +104 / -274（净 -170） |
-| 阶段三补充 | `500a17e51de832bbd3c0748ea630d7da7d7e0bef` | `a57caae08ac2946a49ba8b47bf3b937a9164567a` | 在线 SSE 终态触发权威快照校验并修正活跃轮询判定 | 2 文件 +5 / -2 |
-| 合计 | `3b7cf9e6..500a17e5` | — | 34 文件 | **+1202 / -1753（净 -551 行）** |
+| 阶段三补充（终态校验） | `500a17e51de832bbd3c0748ea630d7da7d7e0bef` | `a57caae08ac2946a49ba8b47bf3b937a9164567a` | 在线 SSE 终态触发权威快照校验并修正活跃轮询判定 | 2 文件 +5 / -2 |
+| 交付补充（离线包清单） | `8ac7d2de35511995dc7795a94bbb1c2dfcbeca51` | `db64b782b81a99b2e235b483f359b65b89184bb5` | 离线 ZIP 必需文件清单纳入共用快照读取模块并补全交付记录 | 代码 +1 行，文档 +66 行 |
+| 交付补充（轮询收敛） | `8c17e745fb339b7c763f10d3e36edf03b692f086` | `6f63e62779e0a0dc3f52a39dd6d906148273b88c` | 收敛轮询降频区间并确保浏览器终态断言窗口 | 代码 +4 / -3，文档 +1 行 |
+| 合计（按 Git Tree 对比） | `3b7cf9e6..8c17e745` | — | 36 个代码/测试/配置文件，另交付文档 +67 行 | 代码 **+1202 / -1751（净 -549 行）** |
 
 核心查询识别三文件行数对比（`query-command-source.ts` + `query-script-evidence.ts` + `query-script-output.ts`）：**1424 → 853 行（-571 行，-40.1%）**，且未通过压缩格式、删除必要业务注释或把逻辑转移到其他文件制造下降；`query-evidence-policy.ts` 维持 370 行不变。
 
@@ -635,7 +637,7 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - **业务结果与状态机（阶段一）**：建立唯一业务结果入口，删除 `legacyBusinessOutcome`、`BUSINESS_OUTCOME_SAMPLING`、`samplingRecorded`、`sampling` 字段及诊断事件，清理 `parseStructuredResult`、`isQueryTool`、`collectQueryEvidence`、`hasStructuredBusinessResult`、`RESULT_DIAGNOSTIC_EVENTS` 等无调用方的兼容导出。
 - **正常执行与恢复（阶段二）**：新增 `institution/snapshot-reader.ts` 统一并行读取活跃状态、收件箱、消息、权限、表单与已归属子会话；删除 `InstitutionIntegration.readNativeForms()` 与 `recovery.readOptionalForms()` 两份重复表单读取；`native-stop.ts` 新增 `interruptWithUnconfirmedReport()`，统一中断确认、停止不可确认诊断与并发占位登记，消除 `task-runner.ts` 与 `recovery.ts` 两条路径分叉；`task-runner.ts` 删除本地重复 `Snapshot` 类型与冗余 `runTask()` 包装。
 - **存储与诊断（阶段二）**：`institution-task-store.ts` 用统一 `transaction()` 收敛 4 处 BEGIN/COMMIT/ROLLBACK；`finalizeRecovery()` 合并 `failRecovery()`/`markUnknownRecovery()` 的状态更新与诊断写入；抽取 `adminBase()`、`payloadHashFor()`，统一 `retentionCutoff()`；`institution-failure-diagnostics.ts` 复用系统错误码正则常量；`recovery.ts` 合并过期与配置漂移两条分支。
-- **前端（阶段三）**：删除 `progressiveMessages.ts` 的 `TextReveal`/`MessageReveal` 逐字动画与 rAF 时钟驱动，SSE 分片与快照合并后直接渲染；删除 `DirectChat.tsx` 每次消息更新对完整消息列表做 `JSON.stringify` 的 `progressSignature`，改为固定数量轻量字段的 `progressKey`；轮询按 SSE 连接状态降频为「在线 6s/20s、离线 2.5s/8s」，SSE `requests` 事件仍即时触发状态校验；删除无用 `createdSession` ref；`InstitutionTaskManagementPage.tsx` 统一 `refresh()`/`selectTask()`/`handleAccessError()`，自动刷新仅驱动列表与未结束任务详情，已结束任务不再每 5 秒重复请求详情与日志；删除已废弃的 `BUSINESS_OUTCOME_SAMPLING` 文案标签。
+- **前端（阶段三）**：删除 `progressiveMessages.ts` 的 `TextReveal`/`MessageReveal` 逐字动画与 rAF 时钟驱动，SSE 分片与快照合并后直接渲染；删除 `DirectChat.tsx` 每次消息更新对完整消息列表做 `JSON.stringify` 的 `progressSignature`，改为固定数量轻量字段的 `progressKey`；轮询按 SSE 连接状态降频（阶段三初始为「在线 6s/20s、离线 2.5s/8s」，最终收敛为「活跃 2.5s、在线空闲 8s、断线恢复 5s」），SSE `requests` 与生命周期终态事件即时触发权威状态校验；删除无用 `createdSession` ref；`InstitutionTaskManagementPage.tsx` 统一 `refresh()`/`selectTask()`/`handleAccessError()`，自动刷新仅驱动列表与未结束任务详情，已结束任务不再每 5 秒重复请求详情与日志；删除已废弃的 `BUSINESS_OUTCOME_SAMPLING` 文案标签。
 
 ### 14.3 取消的复杂兼容规则及影响
 
@@ -644,7 +646,7 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - 取消逐字动画与整表 `JSON.stringify` 进度签名。影响：流式内容即时显示，长会话不再因逐字重绘与序列化开销掉帧；`stuck` 15 秒无输出提示仍由轻量 `progressKey` 准确驱动。
 - 明确取消的测试项同步调整：`tests/api/institution-query-evidence-phase7.test.ts` 中已取消低频过滤器断言；`tests/ui/progressive-messages.test.ts` 中逐字动画相关 3 项替换为「即时渲染」断言，其余 SSE 分片合并、重叠补齐与工具进度锚定用例全部保留。
 
-### 14.4 核心能力回归结果（最终代码 Commit `500a17e5`）
+### 14.4 核心能力回归结果（最终代码 Commit `8c17e745`）
 
 - 稳定性专项 `npm run test:stability`：**189 通过 / 0 失败 / 0 跳过**。
 - API 目录全量 `node --experimental-strip-types --test tests/api/*.test.ts`：**259 通过 / 0 失败 / 1 历史 Windows 专项跳过**。
@@ -659,4 +661,12 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - Run `52274362154`（Commit `8ac7d2de`）步骤 7 再次偶发失败：若 SSE 在终态事件前未就绪，在线空闲 20s 轮询间隔会错过 5s 浏览器断言窗口。进一步将轮询降频收敛为「活跃 2.5s、在线空闲 8s、断线恢复 5s」（仍较原 0.9s/1.8s 明确降频），由 SSE 生命周期事件触发单次即时校验。
 - 离线包必需文件清单已纳入阶段二新增的共用模块 `apps/server/src/institution/snapshot-reader.ts`。
 
-（待最终 CI 完成后补全 Run ID、Artifact ID、字节数与 SHA256。）
+- **最终 CI 通过**：Run `52276909654`（Job `161667310113`），Commit `8c17e745fb339b7c763f10d3e36edf03b692f086`，Workflow `Workbench Windows Offline Download` 结论 `success`。关键步骤全部通过：步骤 6「Verify source and standalone contracts」、步骤 7「Verify standalone configuration in Windows Chromium」、步骤 8「Verify PowerShell and CMD CRLF command separator semantics」、步骤 11「Package and verify every extracted file」（逐个校验 `OFFLINE-MANIFEST.json` 中的文件字节数与 SHA256，包含新增共用模块 `snapshot-reader.ts`）、步骤 12「Smoke actual CMD launcher from extracted offline ZIP」（单 CMD 启动、三页面、HTML/JS、SQLite、无需 npm install/build/MySQL）、步骤 13「Upload ready-to-run offline ZIP」。
+- **Windows 离线部署包**：
+  - Artifact 名称：`codea-workbench-windows-offline`
+  - Artifact ID：`18041219217`
+  - Run / 下载页：`https://github.com/lingyi9909/codea-harness/actions/runs/52276909654/artifacts/18041219217`
+  - 大小：`24071372` 字节（约 22.96 MiB）
+  - SHA256（Artifact ZIP）：`b73a92c903787e95bd119da0b448ee5b532c9fe52aa62bb52c2260552d1a3707`
+  - 保留至：`2027-01-11T10:41:53Z`
+  - 解压后进入 `web-workbench`，运行 `.\启动工作台.cmd "D:\teamai"`；包内 `OFFLINE-MANIFEST.json` 记录逐文件字节数与 SHA256，且已由步骤 11 全量核验。
