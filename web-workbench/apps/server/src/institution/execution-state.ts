@@ -1,5 +1,5 @@
 /**
- * 统一 Agent 执行状态模型与事件归属（AG01）。
+ * 统一 Agent 执行状态模型与事件归属。
  *
  * 业务背景：
  * - 同一 OpenCode Session 中可能存在上一轮遗留事件、延迟返回的快照、重复事件和乱序事件。
@@ -90,14 +90,14 @@ export type SnapshotFacts = {
   permissions: readonly PendingPermission[];
   forms: readonly PendingForm[];
   /**
-   * 原生事件流能力状态（R2）：仅 UNSUPPORTED/UNAVAILABLE 允许旧版快照推断；
+   * 原生事件流能力状态：仅 UNSUPPORTED/UNAVAILABLE 允许旧版快照推断；
    * CONNECTING（首条事件尚未到达）与 ONLINE 必须等待真实整轮终态事件。
    */
   eventCapability?: NativeEventCapability;
   /** 表单读取接口失败时不得凭快照认定成功（恢复阶段交互状态读取失败的安全兜底）。 */
   formCheckUnavailable?: boolean;
   /**
-   * R14-2：由宿主按 parentID 链与目录归属预先核验的子会话消息快照。
+   * 由宿主按 parentID 链与目录归属预先核验的子会话消息快照。
    * 状态机还会按本轮 submittedAt 做二次时间过滤，防止跨轮或跨会话复用查询证据。
    */
   childSessions?: ReadonlyArray<{
@@ -139,7 +139,7 @@ const SENSITIVE_FORM_FIELD =
   /password|passwd|secret|token|credential|otp|verification.?code|sms.?code|one.?time|验证码|校验码|动态码|密码|口令/i;
 
 /**
- * 锁定终态时同时保存完整结论与证据（P0-1）：
+ * 锁定终态时同时保存完整结论与证据：
  * 快照可能多次重复调用 observeSnapshot()，只保存 verdict 会导致第二次调用返回
  * answer=undefined，使上层在表单读取瞬断恢复后死等到执行超时。
  */
@@ -192,7 +192,7 @@ export class InstitutionExecutionState {
   }
 
   /**
-   * 记录属于本轮的原生事件（R2/R3）。
+   * 记录属于本轮的原生事件。
    * 已锁定的 FAILED 不可改写；但延迟到达的本轮失败/中断事件允许覆盖先前的
    * SUCCEEDED（失败优先级始终高于成功证据），避免快照或早到事件误判成功。
    */
@@ -399,7 +399,7 @@ export class InstitutionExecutionState {
     }
 
     const final = findRoundFinalAnswer(roundMessages, baselineIds);
-    // R1 第六轮：同一快照只解析一次结构化契约，证据核验、业务仲裁、部分取证与阶段性回复
+    // 同一快照只解析一次结构化契约，证据核验、业务仲裁、部分取证与阶段性回复
     // 统一复用 business-contract 的业务叙述文本；final.answer 原文始终保留用于最终展示。
     const parsedContract = final ? parseBusinessContract(final.answer) : null;
     const evidence = finalizeEvidence({
@@ -409,7 +409,7 @@ export class InstitutionExecutionState {
       noMatchConfirmed: false,
       queryEvidence: toolSummary.diagnostics,
     }, final?.answer ?? '', parsedContract);
-    // R1：业务结果仲裁以「已完成的业务查询工具证据」为前提，
+    // 业务结果仲裁以「已完成的业务查询工具证据」为前提，
     // 结构化 status 仅声明业务结论，不能代替真实查询记录。
     const business = final
       ? detectBusinessOutcome(final.answer, evidence.hasCompletedQueryTool, parsedContract)
@@ -420,7 +420,7 @@ export class InstitutionExecutionState {
     }
 
     // 1. 失败判定始终高于成功证据：即使此前已得到 SUCCEEDED，本轮新出现的
-    //    原生失败、阻断或明确业务失败也必须升级为 FAILED（R2/R3）。
+    //    原生失败、阻断或明确业务失败也必须升级为 FAILED。
     const failure = this.detectFailure(business?.outcome);
     if (failure) {
       return this.decide(failure);
@@ -439,7 +439,7 @@ export class InstitutionExecutionState {
         final.answer, evidence, false, business?.outcome, parsedContract);
     }
 
-    // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底（R2）：
+    // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底：
     //    仅当事件能力明确为 UNSUPPORTED 或 UNAVAILABLE 时允许；
     //    CONNECTING（首条事件未到达）和 ONLINE 禁止用快照推断提前确认成功。
     const capability = facts.eventCapability ?? NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
@@ -530,7 +530,7 @@ export class InstitutionExecutionState {
     }
     if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE ||
       businessOutcome === BUSINESS_OUTCOME.PARTIAL) {
-      // R1：明确部分取证（含结构化正向状态包裹的未闭环摘要）与证据不足均不得对外报成功。
+      // 明确部分取证（含结构化正向状态包裹的未闭环摘要）与证据不足均不得对外报成功。
       // 部分取证由 business-contract 统一仲裁，不依赖是否命中数据级错误报告关键词；
       // 明确执行失败与权限阻断已在 detectFailure 中优先落 FAILED。
       return this.decide({
@@ -542,7 +542,7 @@ export class InstitutionExecutionState {
       });
     }
     if (!evidence.hasCompletedQueryTool) {
-      // R1：结构化结果只是业务声明，必须同时存在已完成的业务查询工具记录。
+      // 结构化结果只是业务声明，必须同时存在已完成的业务查询工具记录。
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,

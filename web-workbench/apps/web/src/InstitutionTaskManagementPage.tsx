@@ -80,7 +80,6 @@ const diagnosticLabels:Record<string,string>={
   FINAL_RESULT_RECEIVED:'收到最终结论',EXECUTION_TIMEOUT:'原生执行等待超时',
   RESULT_EVIDENCE_MISSING:'业务查询证据缺失',RESULT_EVIDENCE_RECHECK:'业务查询证据复核',
   QUERY_EVIDENCE_DIAGNOSTIC:'业务查询证据识别诊断',
-  BUSINESS_OUTCOME_SAMPLING:'业务结果判定并行采样',
   TASK_SUCCEEDED:'任务完成',TASK_FAILED:'任务失败',TASK_UNKNOWN:'执行结果待核验',
   TASK_RESTARTED:'服务重启时任务未完成',TASK_STOPPED:'服务关闭时任务未完成',
 };
@@ -138,7 +137,7 @@ function ToolNameTags({names,emptyText}:{names:string[];emptyText:string}){
   return <span className="institution-evidence-tags">{names.map(name=><code key={name}>{name}</code>)}</span>;
 }
 /**
- * R14-3 查询证据诊断面板：把七个诊断字段与未采纳原因翻译成中文，
+ * 查询证据诊断面板：把七个诊断字段与未采纳原因翻译成中文，
  * 让现场人员直接区分「没有调用工具」「工具失败」「脚本未被识别」与「子会话未归属」。
  */
 function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiagnostics;compact?:boolean}){
@@ -267,8 +266,22 @@ export function InstitutionTaskManagementPage(){
   const [logPage,setLogPage]=useState<InstitutionTaskLogPage|null>(null);
   const [logError,setLogError]=useState('');
 
-  // 父页面的刷新计数器；值本身没有业务含义，只是触发 useEffect 的重新执行。
-  const [refresh,setRefresh]=useState(0);
+  // 自动刷新只驱动列表与未完成任务的详情；手动刷新统一刷新当前视图的全部数据。
+  const [autoRefresh,setAutoRefresh]=useState(0);
+  const [manualRefresh,setManualRefresh]=useState(0);
+  const refresh=()=>setManualRefresh(n=>n+1);
+  const selectedActive=!detail||active(detail.status);
+  const detailRefresh=selectedActive?autoRefresh:0;
+  const selectTask=(id:string)=>{
+    setSelectedId(id);setDetail(null);setDetailError('');
+    setLogOffset(0);setLogPage(null);setLogError('');
+  };
+  const handleAccessError=(e:unknown)=>{
+    if(e instanceof ApiError&&(e.status===401||e.status===403)){
+      setMode(e.status===403?'denied':'profile');return true;
+    }
+    return false;
+  };
 
   // 1. 页面首次加载：复用工作台已有的登录会话，获取 CSRF Token。
   // 注意：bootstrap 成功只代表有登录态，不代表天然有管理员权限。
@@ -287,17 +300,16 @@ export function InstitutionTaskManagementPage(){
     return()=>{live=false;};
   },[]);
 
-  // 2. 自动刷新：每 5 秒变化一次 refresh；浏览器标签页隐藏时暂不刷新。
-  // 只查询已存在的任务，不会新建任务、重新投递 Prompt 或改变执行状态。
+  // 自动刷新：每 5 秒变化一次计数；标签页隐藏时不刷新，不触发 Prompt 重投。
   useEffect(()=>{
     if(mode!=='ready')return;
     const timer=window.setInterval(()=>{
-      if(!document.hidden)setRefresh(n=>n+1);
+      if(!document.hidden)setAutoRefresh(n=>n+1);
     },5000);
     return()=>window.clearInterval(timer);
   },[mode]);
 
-  // 3. 任务列表：仅默认视图请求；切换状态/查询/页码或 refresh 时重查。
+  // 任务列表：仅默认视图请求；切换筛选/分页或刷新时重查。
   useEffect(()=>{
     if(mode!=='ready'||accessView||usersView)return;
     let live=true;
@@ -308,27 +320,24 @@ export function InstitutionTaskManagementPage(){
         setPage(data);setListError('');setJump(String(Math.floor(offset/pageSize)+1));
       }
     }).catch(e=>{
-      if(!live)return;
-      if(e instanceof ApiError&&e.status===403){setMode('denied');return;}
-      if(e instanceof ApiError&&e.status===401){setMode('profile');return;}
+      if(!live||handleAccessError(e))return;
       setListError(errorText(e));
     }).finally(()=>{if(live)setLoading(false);});
     return()=>{live=false;};
-  },[mode,filter,appliedQuery,offset,pageSize,refresh]);
+  },[mode,filter,appliedQuery,offset,pageSize,autoRefresh,manualRefresh]);
 
-  // 4. 单任务详情：通过 taskId 读最终 result.summary，成功后显示 Markdown。
+  // 任务详情与诊断日志：仅未结束任务随自动刷新更新，已结束任务只在手动刷新时重读。
   useEffect(()=>{
     if(mode!=='ready'||accessView||usersView||!selectedId)return;
     let live=true;
     api.institutionTask(selectedId).then(data=>{
       if(live){setDetail(data);setDetailError('');}
     }).catch(e=>{
-      if(!live)return;
-      if(e instanceof ApiError&&e.status===403){setMode('denied');return;}
+      if(!live||handleAccessError(e))return;
       setDetailError(errorText(e));
     });
     return()=>{live=false;};
-  },[mode,selectedId,refresh]);
+  },[mode,selectedId,detailRefresh,manualRefresh]);
 
   useEffect(()=>{
     if(mode!=='ready'||accessView||usersView||!selectedId)return;
@@ -340,15 +349,18 @@ export function InstitutionTaskManagementPage(){
         }
         setLogPage(data);setLogError('');
       }
-    }).catch(e=>{if(live)setLogError(errorText(e));});
+    }).catch(e=>{
+      if(!live||handleAccessError(e))return;
+      setLogError(errorText(e));
+    });
     return()=>{live=false;};
-  },[mode,selectedId,logOffset,logLimit,refresh]);
+  },[mode,selectedId,logOffset,logLimit,detailRefresh,manualRefresh]);
   const logPages=Math.max(1,Math.ceil((logPage?.total??0)/logLimit));
   const totalPages=Math.max(1,Math.ceil((page?.total??0)/pageSize));
   function moveTo(index:number){
     if(!Number.isSafeInteger(index)||index<0||index>=totalPages||index*pageSize>1000000)return;
     setOffset(index*pageSize);setJump(String(index+1));
-    setSelectedId('');setDetail(null);setDetailError('');setLogOffset(0);setLogPage(null);
+    selectTask('');
   }
   // 以下 JSX 是按 mode 分支返回的视图，类似 Java Controller 选择不同页面模板。
   if(mode==='profile')return <ProfileLogin onLogin={async(name)=>{
@@ -385,11 +397,11 @@ export function InstitutionTaskManagementPage(){
         className={usersView?'selected':''}>按业务用户聚合</a>
       <a href="/institution-tasks?view=access" aria-current={accessView?'page':undefined}
         className={accessView?'selected':''}>接口接入情况</a>
-      <button type="button" onClick={()=>setRefresh(n=>n+1)}>刷新</button>
+      <button type="button" onClick={refresh}>刷新</button>
     </div>
-    {accessView?<AccessOverviewView refresh={refresh} onForbidden={()=>setMode('denied')}/>:<>
-      <InstitutionConcurrencyControl refresh={refresh} onForbidden={()=>setMode('denied')}/>
-      {usersView?<InstitutionUserGroupsView refresh={refresh} onForbidden={()=>setMode('denied')}/>:<>
+    {accessView?<AccessOverviewView refresh={autoRefresh+manualRefresh} onForbidden={()=>setMode('denied')}/>:<>
+      <InstitutionConcurrencyControl refresh={autoRefresh+manualRefresh} onForbidden={()=>setMode('denied')}/>
+      {usersView?<InstitutionUserGroupsView refresh={autoRefresh+manualRefresh} onForbidden={()=>setMode('denied')}/>:<>
     <div className="institution-tasks-toolbar">
       <form onSubmit={e=>{e.preventDefault();setAppliedQuery(query.trim());setOffset(0);}}>
         <label htmlFor="institution-task-search">任务 ID / 请求号 / 业务用户标识</label>
@@ -405,7 +417,7 @@ export function InstitutionTaskManagementPage(){
           setFilter(e.target.value as InstitutionTaskStatus|'ALL');setOffset(0);
         }}>{statuses.map(s=><option key={s} value={s}>{s==='ALL'?'全部状态':statusLabels[s]}</option>)}</select>
       </label>
-      <button type="button" className="institution-tasks-secondary" onClick={()=>setRefresh(n=>n+1)}>刷新</button>
+      <button type="button" className="institution-tasks-secondary" onClick={refresh}>刷新</button>
     </div>
     <div className="institution-tasks-meta">
       <span>当前结果：{page?.total??'—'} 条</span>
@@ -428,9 +440,9 @@ export function InstitutionTaskManagementPage(){
                 </small>}</td>
               <td>{formatTime(task.createdAt)}</td>
               <td><button type="button" className="institution-tasks-open" aria-label={'查看任务 '+task.taskId}
-                onClick={()=>{setSelectedId(task.taskId);setDetail(null);setDetailError('');setLogOffset(0);setLogPage(null);}}>详情</button>
+                onClick={()=>selectTask(task.taskId)}>详情</button>
                 <button type="button" className="institution-tasks-open" aria-label={'诊断任务 '+task.taskId}
-                  onClick={()=>{setSelectedId(task.taskId);setDetail(null);setDetailError('');setLogOffset(0);setLogPage(null);}}>诊断</button></td>
+                  onClick={()=>selectTask(task.taskId)}>诊断</button></td>
             </tr>)}</tbody></table>
         </div>
         {!page&&!listError&&<p className="institution-tasks-empty">正在读取任务…</p>}
@@ -439,7 +451,7 @@ export function InstitutionTaskManagementPage(){
           <label htmlFor="institution-page-size">每页
             <select id="institution-page-size" value={pageSize} onChange={e=>{
               setPageSize(Number(e.target.value) as 20|50|100);setOffset(0);setJump('1');
-              setSelectedId('');setDetail(null);
+              selectTask('');
             }}><option value={20}>20 条</option><option value={50}>50 条</option><option value={100}>100 条</option></select>
           </label>
           <button type="button" disabled={offset===0} onClick={()=>moveTo(Math.floor(offset/pageSize)-1)}>上一页</button>
@@ -456,7 +468,7 @@ export function InstitutionTaskManagementPage(){
       <section className="institution-tasks-detail" aria-label="任务执行详情">
         {!selectedId?<div className="institution-tasks-empty">选择左侧任务，查看执行状态与最终返回结果。</div>:<>
           <header><h2>任务详情</h2><button type="button" className="institution-tasks-secondary"
-            onClick={()=>setRefresh(n=>n+1)}>更新状态</button></header>
+            onClick={refresh}>更新状态</button></header>
           {detailError&&<p role="alert" className="institution-tasks-error">{detailError}</p>}
           {!detail&&!detailError?<p className="institution-tasks-empty">正在加载任务详情…</p>:detail&&<>
             <div className="institution-tasks-fields">

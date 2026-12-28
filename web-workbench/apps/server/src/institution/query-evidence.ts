@@ -1,5 +1,5 @@
 /**
- * 业务查询证据识别统一导出入口（R14-8 拆分后的兼容导出桶）。
+ * 业务查询证据识别统一导出入口。
  *
  * 原 898 行单文件已按职责拆分为四个独立模块，外部模块继续从本文件导入即可，避免改动扩散：
  * - query-evidence-policy.ts：工具分类与证据策略（QueryEvidencePolicy / classifyToolObservation 等）；

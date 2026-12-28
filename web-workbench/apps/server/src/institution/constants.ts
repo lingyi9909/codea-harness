@@ -32,7 +32,7 @@ export const EXECUTION_VERDICT = {
 export type ExecutionVerdict = (typeof EXECUTION_VERDICT)[keyof typeof EXECUTION_VERDICT];
 
 /**
- * 原生事件流能力状态（R2）。
+ * 原生事件流能力状态。
  * - UNSUPPORTED：原生接口不提供事件订阅，允许旧版快照等价终态推断；
  * - CONNECTING：具备订阅能力但首条事件/活动尚未到达，禁止用快照推断提前成功；
  * - ONLINE：订阅已建立且活跃，必须等待真实整轮终态事件；
@@ -157,7 +157,7 @@ export const DIAGNOSTIC_NATIVE_EVENTS: Record<
   'session.tool.success': {label: DIAGNOSTIC_EVENT.NATIVE_TOOL_SUCCEEDED, level: 'INFO', wake: false},
   'session.tool.failed': {label: DIAGNOSTIC_EVENT.NATIVE_TOOL_FAILED, level: 'WARN', wake: true},
   'permission.asked': {label: DIAGNOSTIC_EVENT.PERMISSION_REQUIRED, level: 'WARN', wake: true},
-  // P0-3：原生 form.created 的会话 ID 位于 data.form.sessionID，必须唤醒表单快照复核。
+  // 原生 form.created 的会话 ID 位于 data.form.sessionID，必须唤醒表单快照复核。
   'form.created': {label: DIAGNOSTIC_EVENT.FORM_CREATED, level: 'WARN', wake: true},
 };
 

@@ -1,5 +1,5 @@
 /**
- * B 平台对外两条路由（POST 创建 / GET 查询）与受限端口准入控制（OM02）。
+ * B 平台对外两条路由（POST 创建 / GET 查询）与受限端口准入控制。
  *
  * 设计原因：
  * - 兼容模式与独立受限端口必须复用同一份路由实现，才能共用同一个任务管理器、
@@ -40,7 +40,7 @@ function matchesServiceToken(headerValue: string | undefined, expected: string):
 }
 
 /**
- * R8：判定请求是否经 HTTPS 到达。
+ * 判定请求是否经 HTTPS 到达。
  * - 原生 TLS 连接（req.protocol === 'https'）直接认可；
  * - 经 TLS 终止代理时，仅当真实 TCP 对端在 tlsProxyIps 且 X-Forwarded-Proto 为 https
  *   才认可；绝不信任任意调用方自报的转发头。

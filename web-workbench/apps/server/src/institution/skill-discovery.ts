@@ -1,5 +1,5 @@
 /**
- * 统一 Skill 发现机制（AG06）。
+ * 统一 Skill 发现机制。
  *
  * 业务背景：
  * - 公管排查（logs）、报文排查（message）、机构独立页面（institution-message）
@@ -71,7 +71,7 @@ export type SkillDiscoveryNote = (
 ) => void;
 
 /**
- * 各入口的错误码映射（R7）。
+ * 各入口的错误码映射。
  * 区分“不存在 / 匹配歧义 / 标识非法 / 目录不符 / 目录不可用”，
  * 避免页面把所有 Skill 异常笼统显示为“未发现”或“列表无效”。
  */
@@ -239,7 +239,7 @@ export async function resolveSceneSkill(
       }
       throw new SkillLookupFailure(SKILL_DISCOVERY_CLASS.NOT_FOUND, true);
     } catch (error) {
-      // P1-2：取消信号必须向上透传，不能被末次尝试的 catch 转成目录不可用错误码。
+      // 取消信号必须向上透传，不能被末次尝试的 catch 转成目录不可用错误码。
       if (error instanceof Error && error.name === 'AbortError') {
         throw error;
       }
@@ -303,7 +303,7 @@ export function effectiveSceneBinding(
       source = BINDING_SOURCE.DEFAULT;
     }
   }
-  // P1-2：与 scene-config.ts binding() 保持同一路径规范化口径，避免软链或
+  // 与 scene-config.ts binding() 保持同一路径规范化口径，避免软链或
   // 非规范大小写路径在 OpenCode 目录比对时误报 INSTITUTION_SKILL_DIRECTORY_MISMATCH。
   try {
     const directory = realpathSync.native(binding.directory);

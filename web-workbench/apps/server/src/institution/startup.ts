@@ -1,5 +1,5 @@
 /**
- * 启动阶段数据库租约检查、模块健康检查与异常隔离（API07）。
+ * 启动阶段数据库租约检查、模块健康检查与异常隔离。
  *
  * 业务背景：
  * - 旧实现通过 getManager() 在首个 HTTP 请求时才懒加载机构模块；
@@ -109,7 +109,7 @@ export function checkInstitutionPrerequisites(
 }
 
 /**
- * P1-3：按异常来源选择健康检查项名称，避免把 OpenCode/Skill/模型不可用误标为 sqlite-lease。
+ * 按异常来源选择健康检查项名称，避免把 OpenCode/Skill/模型不可用误标为 sqlite-lease。
  * 只有 SQLite 租约或数据库路径异常才归入 sqlite-lease，其余归入 execution-config / startup。
  */
 export function startupFailureCheckName(code: string): string {

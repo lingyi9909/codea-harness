@@ -276,7 +276,7 @@ export async function registerChat(app:FastifyInstance,auth:RequestAuth,options:
     if(binding.executor.type==='command'&&binding.executor.name==='models')return {kind:'direct'};
     const native=await client();
     if(binding.executor.type==='skill'){
-      // 与机构 API 共用 Skill 发现、有限重查与错误分类逻辑（AG06）。
+      // 与机构 API 共用 Skill 发现、有限重查与错误分类逻辑。
       const resolved=await resolveSceneSkill(native,dir,binding.executor.name,{profile:'scene'});
       return {kind:'skill',skills:[{id:resolved.id}]};
     }
@@ -297,7 +297,7 @@ export async function registerChat(app:FastifyInstance,auth:RequestAuth,options:
   }
   async function logQuerySkill(dir:string){
     const native=await client();
-    // 公管排查沿用统一的 log-query Skill 发现与错误分类（AG06）。
+    // 公管排查沿用统一的 log-query Skill 发现与错误分类。
     const resolved=await resolveSceneSkill(native,dir,'log-query',{profile:'log-query'});
     return {id:resolved.id};
   }

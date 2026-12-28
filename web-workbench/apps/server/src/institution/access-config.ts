@@ -1,5 +1,5 @@
 /**
- * 机构 B 平台接口访问边界配置（OM02）。
+ * 机构 B 平台接口访问边界配置。
  *
  * 业务背景（已确认现状）：
  * - B 后端目前直接访问 Windows 工作台所在电脑的 IP 和网页端口；
@@ -124,7 +124,7 @@ export function institutionAccessConfig(env: NodeJS.ProcessEnv = process.env): I
   if (rawSources.length !== allowedSources.length) {
     throw new Error('INSTITUTION_API_ALLOWED_IPS_INVALID');
   }
-  // R8：服务令牌通过 Authorization: Bearer 传输，必须处于 HTTPS 之下；
+  // 服务令牌通过 Authorization: Bearer 传输，必须处于 HTTPS 之下；
   // 也允许无令牌场景显式开启 HARNESS_INSTITUTION_API_REQUIRE_HTTPS=1。
   const httpsFlag = (env.HARNESS_INSTITUTION_API_REQUIRE_HTTPS ?? '').trim();
   if (httpsFlag && httpsFlag !== '0' && httpsFlag !== '1') {

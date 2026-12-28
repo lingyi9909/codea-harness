@@ -1,12 +1,12 @@
 /**
- * 查询工具分类与证据策略（R14-1 / R14-5 / R14-8 拆分：工具分类及证据策略模块）。
+ * 查询工具分类与证据策略：按配置识别查询脚本与 MCP 工具。
  *
  * 职责：
  * - 从场景执行上下文与环境变量组装查询证据策略（QueryEvidencePolicy）；
  * - 把快照工具 part 或原生工具事件统一转换为 ToolObservation；
  * - 按「执行状态 → 工具类型（准备/Shell/DBHub/自定义 MCP）」顺序做单次工具分类。
  *
- * R14-5 自定义 MCP 原则：
+ * 自定义 MCP 原则：
  * - 明确区分业务查询、知识/文档检索、元数据查询与普通工具；
  * - 自定义 MCP 只认显式场景配置（HARNESS_INSTITUTION_QUERY_MCP_TOOLS 或策略入参），
  *   禁止仅凭 query/search/fetch 等通用动词认定为业务查询；
@@ -265,7 +265,7 @@ export function classifyToolObservation(
       reason: kind === 'METADATA' ? TOOL_IGNORE_REASON.METADATA_LOOKUP_ONLY : TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY};
   }
 
-  // 4. 自定义 MCP / 外部工具（R14-5）：只认明确的业务场景配置，不凭 query/search/fetch 通用动词放行。
+  // 4. 自定义 MCP / 外部工具：只认明确的业务场景配置，不凭 query/search/fetch 通用动词放行。
   if (!succeeded) {
     return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
   }

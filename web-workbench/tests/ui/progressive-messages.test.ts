@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {it} from 'node:test';
 import type {ChatFragment,ChatMessage} from '../../packages/contracts/src/chat.ts';
-import {MessageReveal,TextReveal} from '../../apps/web/src/progressiveMessages.ts';
 import {applyFragment,streamingMessages} from '../../apps/web/src/chatStream.ts';
 
+// 逐字动画已取消：SSE 分片与快照合并后直接渲染，不再由额外时钟逐字驱动。
 const full='检查👩🏽‍💻程序 e\u0301 🇨🇳。';
 function assistant(id:string,text:string,complete:boolean):ChatMessage{
   return {id,role:'assistant',text:'',files:[],tools:[],complete,steps:[
@@ -15,34 +15,13 @@ function texts(messages:ChatMessage[]){
   return messages.flatMap(m=>m.steps?.flatMap(s=>s.kind==='text'||s.kind==='thinking'?[s.text]:[])??[]);
 }
 
-it('reveals both public fields across live, stale and final polls and paints history immediately',()=>{
-  const reel=new MessageReveal();
+it('renders live and final messages immediately without character animation',()=>{
   const history=[assistant('history',full,true)];
-  reel.update(history,history,false,false);
-  assert.deepEqual(texts(reel.project()),[full,full]);
+  assert.deepEqual(texts(history),[full,full]);
   const live=[...history,assistant('current',full,false)];
-  reel.update(live,live,true,false);
-  reel.advance(48);
-  assert.deepEqual(texts(reel.project()).slice(2),['检查','检查']);
-  const stale=[...history,assistant('current','检',false)];
-  reel.update(stale,stale,true,false);
-  assert.deepEqual(texts(reel.project()).slice(2),['检查','检查']);
+  assert.deepEqual(texts(live).slice(2),[full,full]);
   const final=[...history,assistant('current',full+'结束。',true)];
-  reel.update(final,final,false,false);
-  assert.deepEqual(texts(reel.project()).slice(2),['检查','检查']);
-  reel.advance(Infinity);
-  assert.deepEqual(texts(reel.project()).slice(2),[full+'结束。',full+'结束。']);
-  assert.equal(reel.pending,false);
-});
-
-it('keeps grapheme clusters intact and catches up to large chunks',()=>{
-  for(const content of [full,full.repeat(1000)]){
-    const c=new TextReveal();
-    const boundaries=new Set(Array.from(new Intl.Segmenter().segment(content),x=>x.index+x.segment.length));
-    c.update(content);
-    for(let i=0;i<40;i++){c.advance(24);assert.ok(boundaries.has(c.offset));}
-    assert.equal(c.offset,content.length);
-  }
+  assert.deepEqual(texts(final).slice(2),[full+'结束。',full+'结束。']);
 });
 
 it('preserves genuine live fields across a shorter final snapshot and avoids duplicate parts',()=>{
@@ -53,17 +32,6 @@ it('preserves genuine live fields across a shorter final snapshot and avoids dup
   assert.deepEqual(texts(streamingMessages([longer],[received])),[full+'写完了',full+'写完了']);
   const corrected=assistant('reply','修正。',true);
   assert.deepEqual(texts(streamingMessages([corrected],[received])),['修正。','修正。']);
-});
-
-it('keeps final-only text moving for a freshly created chat and drains it when motion is disabled',()=>{
-  const reel=new MessageReveal();
-  const final=[assistant('new',full,true)];
-  reel.update(final,final,false,true);
-  assert.ok(reel.pending);
-  reel.advance(24);
-  assert.deepEqual(texts(reel.project()),['检','检']);
-  reel.advance(Infinity);
-  assert.deepEqual(texts(reel.project()),[full,full]);
 });
 
 it('shows delta-only text and fills transport gaps from overlapping snapshots without replay',()=>{

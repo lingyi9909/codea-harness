@@ -11,7 +11,6 @@ import {localStorage,sessionStorage} from './userStorage.ts';
 import {useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {streamingMessages,useChatStream} from './chatStream.ts';
-import {useProgressiveMessages} from './progressiveMessages.ts';
 import {completeOnNativeIdle,lacksTerminalEvidence,visibleToolEvidence,type PendingExecution} from './executionLifecycle.ts';
 import {ChatHistoryPanel} from './ChatHistoryPanel.tsx';
 import {activateChat,displayChatTitle,summarizeFirstInput,uniqueChatTitle,draftKey,readDraft,readHistory,rememberChat,savedChat,type SceneKey} from './chatHistory.ts';
@@ -136,7 +135,6 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
   const composerKey=draftKey(sessionKey,directory,id);
   const [initialDraft]=useState(()=>readDraft(composerKey));
   const stream=useChatStream(id);
-  const createdSession=useRef('');
   const [state,update]=useState<ChatStatus|null>(null),[draft,write]=useState(initialDraft.text),[refs,attach]=useState(initialDraft.files);
   const [showFiles,toggleFiles]=useState(Boolean(initialDraft.files)),[busy,wait]=useState(false),[error,fail]=useState(''),[refresh,bump]=useState(0);
   // A queued OpenCode prompt can briefly appear idle in session.active().
@@ -152,7 +150,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
     if(next===id)return;
     const saved=readDraft(draftKey(sessionKey,directory,next));
     setCachedTitle(readHistory(localStorage,sessionKey,directory).find(row=>row.id===next)?.title??'');
-    select(next);update(null);setPendingExecution(null);createdSession.current='';write(saved.text);attach(saved.files);toggleFiles(Boolean(saved.files));
+    select(next);update(null);setPendingExecution(null);write(saved.text);attach(saved.files);toggleFiles(Boolean(saved.files));
     fail('');migrating.current=false;restoreContext.current=true;
     activateChat(localStorage,sessionStorage,sessionKey,directory,next);
     window.dispatchEvent(new Event('harness:chat-history'));
@@ -170,10 +168,12 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       return;
     }
     let live=true;let timer:ReturnType<typeof setTimeout>;
-    const poll=async()=>{let interval=1800;try{
+    // SSE 为实时消息主通道；轮询仅做状态校验与断线恢复，连接在线时显著降低频率。
+    const connected=stream.connectionState==='connected';
+    const poll=async()=>{let interval=connected?(state?.active?6000:20000):(state?.active?2500:8000);try{
       const value=await api.chat(id);
       if(!live)return;
-      if(value.active)interval=900;
+      interval=connected?(value.active?6000:20000):(value.active?2500:8000);
       if(restoreContext.current){
         if(migrating.current&&value.directory!==directory){
           rememberChat(localStorage,sessionKey,value.directory,{id,title:displayChatTitle(value.title,summarizeFirstInput(value.messages.find(m=>m.role==='user')?.text,Boolean(investigationRef.current))),updated:Date.now()});
@@ -198,7 +198,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       else fail(explain(e));
     }finally{if(live)timer=setTimeout(poll,interval);}};
     void poll();return()=>{live=false;clearTimeout(timer);};
-  },[id,refresh,sessionKey,directory,stream.requestsVersion]);
+  },[id,refresh,sessionKey,directory,stream.requestsVersion,stream.connectionState]);
   async function run(fn:()=>Promise<void>){if(busy)return false;wait(true);fail('');try{await fn();bump(n=>n+1);return true;}catch(e){fail(explain(e));return false;}finally{wait(false);}}
   const currentTitle=id?displayChatTitle(state?.id===id?state.title:undefined,cachedTitle):'';
   const input=useRef<HTMLTextAreaElement>(null);
@@ -256,7 +256,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
       const title=uniqueChatTitle(summarizeFirstInput(investigation?text:draft.trim(),Boolean(investigation)),
         readHistory(localStorage,sessionKey,directory));
       const s=await api.newChat(directory||undefined,globalModel,scenario==='direct-chat'?undefined:scenario,title);
-      session=s.id;createdSession.current=session;setCachedTitle(s.title||title);
+      session=s.id;setCachedTitle(s.title||title);
       rememberChat(localStorage,sessionKey,directory,{id:session,title:s.title||title,updated:Date.now()});
       activateChat(localStorage,sessionStorage,sessionKey,directory,session);
       restoreContext.current=false;sessionStorage.removeItem(composerKey);select(session);
@@ -302,15 +302,16 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
   const statusVisible=Boolean(embedded&&id&&(active||pending||unconfirmed)&&!lifecycleFinished);
   const [clock,setClock]=useState(()=>Date.now());
   const [lastProgressAt,setLastProgressAt]=useState(()=>Date.now());
-  const progressSignature=useMemo(()=>JSON.stringify([
-    id,
-    snapshot?.messages.map(m=>[m.id,m.idleOutcome,m.complete,m.text,
-      m.steps?.map(s=>[s.kind,s.ordinal,s.kind==='tool'?s.status:s.text])]),
-    stream.parts.map(p=>[p.message,p.ordinal,p.text,p.ended]),
-    stream.tools.map(t=>[t.id,t.text]),
-    lifecycle&&[lifecycle.id,lifecycle.status]
-  ]),[id,snapshot?.messages,stream.parts,stream.tools,lifecycle]);
-  useEffect(()=>{setLastProgressAt(Date.now());},[progressSignature]);
+  // 用固定数量的轻量字段识别「有新输出」，避免每次消息更新序列化整份消息列表。
+  const lastMessage=snapshot?.messages.at(-1);
+  const lastStep=lastMessage?.steps?.at(-1);
+  const lastPart=stream.parts.at(-1);
+  const progressKey=[
+    id,snapshot?.messages.length,lastMessage?.id,lastMessage?.complete,lastMessage?.idleOutcome,
+    lastStep&&'text' in lastStep?lastStep.text?.length:0,stream.parts.length,lastPart?.text?.length,lastPart?.ended,
+    stream.tools.length,stream.tools.at(-1)?.id,lifecycle?.id,lifecycle?.status,
+  ].join('|');
+  useEffect(()=>{setLastProgressAt(Date.now());},[progressKey]);
   useEffect(()=>{
     if(!statusVisible)return;
     setClock(Date.now());
@@ -330,7 +331,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
   const missingTools=Boolean(embedded&&snapshot&&!unconfirmed&&!snapshot.active&&
     (latestIdle||lifecycle?.status==='succeeded')&&!visibleToolEvidence(snapshot));
   const merged=useMemo(()=>streamingMessages(snapshot?.messages??[],stream.parts,embedded?stream.tools:[]),[snapshot,stream.parts,stream.tools,embedded]);
-  const messages=useProgressiveMessages(id,merged,snapshot?.messages,Boolean(snapshot?.active),createdSession.current===id);
+  const messages=merged;
   useLayoutEffect(()=>{
     follow.current=true;
     lastFeedHeight.current=0;
@@ -340,10 +341,7 @@ function ChatWorkspace({investigation,directory,settings,navigation,sceneId,mode
     if(!node)return;
     const nextHeight=node.scrollHeight;
     const bottom=Math.max(0,nextHeight-node.clientHeight);
-    // The progressive character reveal can repaint on every animation frame.
-    // Only move the feed if actual content height grew and the user still
-    // follows the bottom. Unconditional scrollTop assignments conflict with
-    // browser scroll anchoring and make the whole workbench appear to jitter.
+    // 仅在内容高度增长且用户仍停留在底部时滚动，避免与浏览器滚动锚定冲突造成抖动。
     if(follow.current&&bottom>1&&
       (nextHeight>lastFeedHeight.current||lastFeedHeight.current===0)&&
       bottom-node.scrollTop>1)node.scrollTop=bottom;
