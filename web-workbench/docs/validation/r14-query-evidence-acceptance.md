@@ -689,4 +689,12 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 ### 15.3 自动化验证与交付
 
 - 新增 `tests/ui/refresh-control.test.ts`（4 项）：断言三档轮询间隔、idle 快照后无 SSE 事件时的精确请求时间序列、不重建定时器读取实时引用的请求序列，以及详情首次打开/运行中/终态/手动刷新的请求次数；已纳入 `npm run test:chat` 与 Windows CI 步骤 6。
-- （待本轮回归与 Windows CI 完成后补全 Commit、Tree、回归结果与离线包下载地址。）
+- **最新 Commit / Git Tree**：`9b09634fe1c34f088e9ce16fa7f7665c591456d6` / `9d6fe1e4a14b2c5d23cd519febf0ec8c8bfd1a4c`。
+- **回归结果（Commit `9b09634f`）**：
+  - `typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+  - `tests/ui/refresh-control.test.ts` 新增 4 项全部通过；UI 流式与生命周期专项共 **15 通过 / 0 失败**；`npm run test:chat` **29 通过 / 0 失败 / 1 历史跳过**。
+  - `npm run test:stability`：**189 通过 / 0 失败**；API 目录全量：**259 通过 / 0 失败 / 1 历史 Windows 专项跳过**；R2 连续 20 次：`R2_CONSECUTIVE pass=20 fail=0`。
+- **Windows 离线包 CI**：Run `52284564829`（Job `161692751829`），结论 `success`，步骤 1～13 全部通过（含新增轮询与刷新控制自动化测试、Windows Chromium 配置校验、离线包逐文件哈希校验与 CMD 启动冒烟）。
+  - Artifact：`codea-workbench-windows-offline`，ID `18044314125`
+  - 下载地址：`https://github.com/lingyi9909/codea-harness/actions/runs/52284564829/artifacts/18044314125`
+  - 大小：`24078059` 字节（约 22.96 MiB），SHA256（Artifact ZIP）：`b0602a912ff88fda59c7f1ef20b7ab1a6bed716808d4fce8d67135ea26545e45`
