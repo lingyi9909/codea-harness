@@ -514,3 +514,30 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
 - 离线包下载（Artifact `18020986040`，`codea-workbench-windows-offline`，24,057,154 字节，SHA256 `73a210e9beebb7097a62fa0f6ef6c771046cdd72bd839adba8a0288ba5efb51c`）：
   https://github.com/lingyi9909/codea-harness/actions/runs/52221362820/artifacts/18020986040
 - 部署方式不变：`启动工作台.cmd "D:\teamai"`；不新增环境变量、不改 Skill、不强制升级现有 Python 脚本；旧脚本兼容范围与推荐输出契约同第 10.3 节。
+
+## 12. R14 第五轮专项整改（审核基线 `1da4ac18`，最新权威规则）
+
+本轮仅定向修复 R14-6.1 与 R14-4.2 的剩余边界；R1～R13、R14-5、R14-7、R14-8 维持已关闭/已验收结论，不扩大研发范围。
+
+### 12.1 根因与最终实现
+
+1. **R14-6.1（P0）统一复合命令输出归属判定**
+   - **换行命令遗漏**：旧 `splitShellSegments()` 只识别 `;`、`&&`、`||`、`|`，引号外 LF/CRLF 独立命令未产生分段，导致 `python3 query_message.py\npython3 cleanup.py` 的清理脚本成功输出被误归属给查询脚本。现由 `parseShellCommand()` 统一切分顶层分隔符：引号外 LF/CRLF（含 CRLF）作为与 `;` 同义的串行命令边界；引号内换行保留在参数内；Bash `\` + 换行、PowerShell `` ` `` + 换行、CMD `^` + 换行视为合法续行，条件符/管道符后的换行不产生独立命令；未闭合引号、here-doc（`<<`）、Shell 控制流块与子 Shell 等无法可靠解析的语法标记 `reliable=false`，由输出归属门保守返回 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`。不引入完整 Shell 解释器。
+   - **管道下游无条件信任**：旧 `isOutputNeutralWrapper()` 将所有 `READ_ONLY_SHELL_COMMAND` 的管道下游段视作中性，导致 `cat previous.json`、`head -n 1 previous.json`、`echo 未查询到匹配报文`、`Get-Content previous.json` 等独立文件/回显内容被误采纳。现将「文件只读属性」与「输出来源可信性」拆分：`READ_ONLY_SHELL_COMMAND` 仅用于单段只读命令分类；新增 `isPureStdinFilter()` 与 `isNeutralPipeSegment()` 统一来源规则——只有管道链从可识别查询脚本开始、且下游每一段都是纯 stdin 过滤器（仅接受纯选项、安全选项值或筛选模式，拒绝独立文件操作数、业务回显、变量/表达式/重定向/命令替换）时，才作为中性管道段。保留 `python query.py | head -20`、`Select-Object -First 20`、`grep msgSn` 等正常场景；`echo`/`Write-Output`/`Get-Content` 及来源不明的管道段一律返回 `QUERY_COMMAND_OUTPUT_AMBIGUOUS`，明确失败诊断仍优先保留 `QUERY_SCRIPT_EXECUTION_FAILED`。
+   - 保留 `analyzeCommandExecution()` / `analyzeOutputAttribution()` 职责拆分；所有分段（含 `&&`、`;`、换行后段）仍统一参与输出归属分析。
+
+2. **R14-4.2（P0）截断结果语义边界**
+   - **根因**：旧 `lastCompleteEnd` 按所有语法完整 JSON 候选计算，日志中的 `[2]`、`[]` 等 `EMBEDDED_FRAGMENT` 与普通步骤 JSON 都能把「最后完整位置」推进到截断标记之后，从而恢复历史成功。
+   - **实现**：明确区分「最后一个语法完整的 JSON 片段（`JsonCandidate`）」「最后一个有效执行契约或业务结果（`EffectiveResult`）」「最后一次截断标记及其后的执行活动」。新增 `EffectiveResult` 语义类型与 `findLastTruncationMarker()`：`assessScriptOutput()` 仅将独占整行且命中脚本信封或业务负载的候选计入 `effectiveResults`，并以 `lastEffectiveEnd` 作为截断判定的结果边界；`assessOutputTruncation()` 按**最后一次**截断标记与最后有效结果的位置关系判断，要求截断标记之后存在可独立核验的有效最终结果才允许认定查询成功。保留 OpenCode 显式 `truncated` 的保守判断、内部头尾有界读取的完整尾部契约兼容性、明确失败诊断优先级与真实重试成功兼容性；不针对具体日志文本增加特判。
+
+### 12.2 测试与回归结果
+
+- 新增 `tests/api/institution-query-evidence-phase5.test.ts`：C01–C10、D01–D08 全部覆盖分类器单测、两种 OpenCode 输出结构（`state.output` 与 `state.content[].text`）一致性、真实 `InstitutionIntegration` + `InstitutionTaskStore` + SQLite 落库（断言任务状态、错误码、`evidenceCount`、`ignoredTools.reason`、七字段完整性、禁止重投 Prompt、诊断原始事件零 stdout/命令参数泄漏），以及真实 Python 子进程与真实 Bash 复合命令执行（LF/CRLF 换行、历史文件管道、中文回显管道均由真实进程 stdout 驱动）。另覆盖引号内换行、三类续行、here-doc/控制流保守拒绝与多次截断标记。
+- 稳定性专项：**178/178 通过**（原 169 项全保留 + 新增 9 组），0 失败、0 跳过。
+- 完整非浏览器 API 回归（16 套件）：**330 通过 / 0 失败 / 1 历史 Windows 专项跳过**（其中 `test:stability` 178 项；其余 15 套件 152 过 / 0 败 / 1 跳过）。
+- R2 延迟失败事件连续 20 次：`R2_CONSECUTIVE pass=20 fail=0`；`typecheck`、`web:typecheck`、`web:build`、`smoke:local` 全部通过。
+- PowerShell 实机边界：本机无 `pwsh`，`Get-Content`/`Write-Output`/`Select-Object` 仅做工具分类与集成验证，未伪称实机执行；Windows CI 的 `pwsh` 打包与 Chromium/CMD 冒烟由实机覆盖。
+
+### 12.3 Windows 离线包
+
+（待本轮 Commit 触发 Windows CI 后补全 Run ID、Artifact ID、文件大小与 SHA256。）

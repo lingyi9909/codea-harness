@@ -1,19 +1,18 @@
 /**
- * 脚本 stdout 结构化输出解析与 L3 业务结果契约（R14-4.1 / R14-4.2 第三轮专项整改）。
+ * 脚本 stdout 结构化输出解析与 L3 业务结果契约（R14-4.1 / R14-4.2 第五轮专项整改）。
  *
  * 与复合命令归属判断（query-script-evidence.ts）职责分离：
  * - 本模块只回答「这一段脚本输出里，最后可核验的执行契约/业务结果是什么」；
  * - 绝不关心命令由哪些段组成，也不读取文件或 SQLite。
  *
  * 核心原则（对应任务书 R14-4.1 / R14-4.2）：
- * 1. JSON 候选带来源与边界信息：只有独占整行/完整输出的 STANDALONE_JSON 才可能构成
- *    脚本级成功契约或业务数据集合；嵌在普通日志行中的 [1]、[]、[1,2,3] 等片段一律是
- *    EMBEDDED_FRAGMENT（运行日志片段），不得覆盖此前的明确失败契约。
+ * 1. 区分「语法完整的 JSON 候选（JsonCandidate）」与「具备执行契约或业务结果语义的有效结果
+ *    （EffectiveResult）」：只有独占整行/完整输出的 STANDALONE_JSON 且命中脚本信封或业务负载，
+ *    才构成有效结果；日志内嵌片段、普通步骤 JSON 等不得更新有效结果边界。
  * 2. 空数组需要完整输出边界：独立 `[]` 仅在它本身就是完整输出且未截断时才表示明确无数据；
  *    `INFO parameters: []` 之类只是日志参数。
- * 3. 截断优先于历史成功：末尾出现未闭合的新 JSON 契约、或 OpenCode 明确声明输出截断且
- *    最终结果无法核验时，返回 TRUNCATED_UNVERIFIED，绝不回退采纳前面的历史成功结果；
- *    已确认的明确失败诊断优先保留。
+ * 3. 截断优先于历史成功：截断判断只看最后一个有效结果是否完整可核验，以及最后一次截断标记
+ *    之后是否存在可独立核验的有效最终结果；绝不因历史成功短路；已确认的明确失败诊断优先保留。
  * 4. 头尾有界窗口按独立区域解析，不在头部与尾部之间拼接字符串，避免凭空造出不存在的完整 JSON；
  *    单次线性栈扫描保证 O(n) 有界耗时。
  */
@@ -48,6 +47,14 @@ export type JsonCandidate = {
   value: unknown;
   standalone: boolean;
   source: JsonCandidateSource;
+};
+
+/** 有效结果：语法完整且具备脚本执行契约或业务结果语义的 JSON 候选（非普通日志/步骤对象）。 */
+type EffectiveResult = {
+  start: number;
+  end: number;
+  verdict?: EnvelopeVerdict;
+  businessKind?: ScriptOutputKind;
 };
 
 type OutputRegion = {text: string; offset: number};
@@ -427,11 +434,26 @@ export type TruncationAssessment = {
   finalResultUnverifiable: boolean;
 };
 
+/** 查找最后一次出现的截断标记位置；多次截断时以最后一次为准。 */
+function findLastTruncationMarker(text: string): number {
+  const regex = new RegExp(TRUNCATION_MARKER.source, 'gi');
+  let last = -1;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    last = match.index;
+    if (match[0].length === 0) {
+      regex.lastIndex++;
+    }
+  }
+  return last;
+}
+
 /**
  * 独立判断输出截断风险（R14-4.2）：
- * 业务原则是「只看最终有效结果是否完整可核验」，绝不因为历史上曾解析出成功契约而放过截断。
+ * 业务原则是「只看最后一个有效业务结果/执行契约是否完整可核验」，绝不因为历史上曾解析出成功契约
+ * 或语法完整的普通日志 JSON 而放过截断。
  * - OpenCode 显式截断：截断后可能还有更晚的失败/重试结果，历史成功不可回退采纳；
- * - 文本截断标记位于最终结果之后（或最终结果之后仍有进度/重试日志）：最终结果不可核验；
+ * - 最后一次截断标记之后必须存在可独立核验的有效最终结果，否则最终结果不可核验；
  * - 末尾未闭合括号：新的执行契约未读取完整；
  * - 内部头尾有界读取保留完整尾部契约：不视为截断风险。
  */
@@ -439,17 +461,18 @@ export function assessOutputTruncation(
   outputText: string,
   options: {truncated?: boolean},
   lastRegion: OutputRegion,
-  lastCompleteEndInRegion: number,
+  lastEffectiveEndInRegion: number,
   internalBoundedRead: boolean,
 ): TruncationAssessment {
   const declaredTruncated = Boolean(options.truncated);
-  const marker = TRUNCATION_MARKER.exec(outputText);
-  const markerTruncated = Boolean(marker);
-  const trailingIncomplete = hasUnmatchedOpenBracket(lastRegion.text, lastCompleteEndInRegion + 1);
-  const trailingActivity = lastRegion.text.slice(lastCompleteEndInRegion + 1).trim().length > 0;
-  // 标记出现在最后完整结果之后，或最后结果后仍有新日志而输出又被截断，均不能采纳历史成功。
+  const lastMarkerIndex = findLastTruncationMarker(outputText);
+  const markerTruncated = lastMarkerIndex >= 0;
+  const trailingIncomplete = hasUnmatchedOpenBracket(lastRegion.text, lastEffectiveEndInRegion + 1);
+  const trailingActivity = lastRegion.text.slice(lastEffectiveEndInRegion + 1).trim().length > 0;
+  // 最后一次截断标记出现在最后有效结果之后，或最后有效结果后仍有新日志且输出发生过截断，
+  // 均说明最终结果不可核验；普通日志 JSON 不更新 lastEffectiveEndInRegion。
   const markerAfterFinal = markerTruncated &&
-    (marker!.index > lastRegion.offset + lastCompleteEndInRegion || trailingActivity);
+    (lastMarkerIndex > lastRegion.offset + lastEffectiveEndInRegion || trailingActivity);
   return {
     declaredTruncated,
     markerTruncated,
@@ -472,32 +495,30 @@ export function assessScriptOutput(
   }
   const {regions, headCut} = buildOutputRegions(outputText);
   const regionCandidates = regions.map(extractRegionCandidates);
-  const items = regionCandidates.flat().sort((a, b) => a.start - b.start).slice(-MAX_ROOT_CANDIDATES);
+  const syntaxCandidates = regionCandidates.flat()
+    .sort((a, b) => a.start - b.start).slice(-MAX_ROOT_CANDIDATES);
   const lastRegion = regions[regions.length - 1];
-  const lastRegionItems = regionCandidates[regionCandidates.length - 1];
-  const lastCompleteEnd = lastRegionItems.reduce(
-    (max, item) => Math.max(max, item.end - lastRegion.offset), -1);
-
-  let lastEnvelope: {start: number; verdict: EnvelopeVerdict} | null = null;
-  let lastBusiness: {start: number; kind: ScriptOutputKind} | null = null;
+  const effectiveResults: EffectiveResult[] = [];
   let hasExplicitFailure = false;
   let lastFailureStart = -1;
 
-  for (const item of items) {
+  for (const item of syntaxCandidates) {
     if (isRecord(item.value)) {
       const verdict = envelopeVerdict(item.value);
       if (verdict === 'FAILURE') {
         // 明确失败契约（含日志内嵌失败信封）始终保留用于诊断，但绝不用于放行成功。
         hasExplicitFailure = true;
         lastFailureStart = item.start;
-        lastEnvelope = {start: item.start, verdict};
-      } else if (verdict && item.standalone) {
-        // 只有独占整行/完整输出的信封才算脚本级契约，防止把日志里的任意 JSON 片段当结果。
-        lastEnvelope = {start: item.start, verdict};
-      } else if (!verdict && item.standalone) {
-        const businessKind = classifyBusinessDataObject(item.value);
-        if (businessKind) {
-          lastBusiness = {start: item.start, kind: businessKind};
+      }
+      if (item.standalone) {
+        if (verdict) {
+          // 只有独占整行/完整输出的信封才算脚本级契约，防止把日志里的任意 JSON 片段当结果。
+          effectiveResults.push({start: item.start, end: item.end, verdict});
+        } else {
+          const businessKind = classifyBusinessDataObject(item.value);
+          if (businessKind) {
+            effectiveResults.push({start: item.start, end: item.end, businessKind});
+          }
         }
       }
       continue;
@@ -506,17 +527,23 @@ export function assessScriptOutput(
       const wholeOutput = outputText.slice(item.start, item.end + 1).trim() === outputText.trim();
       const businessKind = classifyBusinessArray(item.value, wholeOutput);
       if (businessKind) {
-        lastBusiness = {start: item.start, kind: businessKind};
+        effectiveResults.push({start: item.start, end: item.end, businessKind});
       }
     }
   }
 
+  const lastEnvelope = [...effectiveResults].reverse().find(item => item.verdict !== undefined);
+  const lastBusiness = [...effectiveResults].reverse().find(item => item.businessKind !== undefined);
   const envelopeStart = lastEnvelope?.start ?? -1;
   const businessStart = lastBusiness?.start ?? -1;
   const lastPositiveStart = Math.max(
     lastEnvelope?.verdict === 'SUCCESS' ? lastEnvelope.start : -1,
     businessStart,
   );
+  // 截断判定只依据最后一个有效执行契约/业务结果的结束位置；普通日志 JSON 与步骤对象不参与。
+  const lastEffectiveEnd = effectiveResults.reduce((max, item) => Math.max(max, item.end), -1);
+  const lastEffectiveEndInRegion = lastEffectiveEnd >= lastRegion.offset
+    ? lastEffectiveEnd - lastRegion.offset : -1;
   const meta = {hasExplicitFailure, lastFailureStart, lastPositiveStart};
 
   const lastTracebackIndex = outputText.lastIndexOf(TRACEBACK_MARKER);
@@ -530,7 +557,7 @@ export function assessScriptOutput(
   }
 
   let finalKind: ScriptOutputKind | null = null;
-  if (envelopeStart >= 0 && envelopeStart >= businessStart && lastEnvelope) {
+  if (envelopeStart >= 0 && envelopeStart >= businessStart && lastEnvelope?.verdict) {
     switch (lastEnvelope.verdict) {
       case 'FAILURE':
         finalKind = 'EXPLICIT_FAILURE';
@@ -545,15 +572,16 @@ export function assessScriptOutput(
         finalKind = 'PROGRESS_ONLY';
         break;
     }
-  } else if (businessStart > envelopeStart && lastBusiness) {
-    finalKind = lastBusiness.kind;
+  } else if (businessStart > envelopeStart && lastBusiness?.businessKind) {
+    finalKind = lastBusiness.businessKind;
   }
 
   // 明确失败诊断优先保留；其余情况先看截断是否使最终结果不可核验，再采纳最终契约。
   if (finalKind === 'EXPLICIT_FAILURE') {
     return {kind: finalKind, ...meta};
   }
-  const truncation = assessOutputTruncation(outputText, options, lastRegion, lastCompleteEnd, headCut);
+  const truncation = assessOutputTruncation(
+    outputText, options, lastRegion, lastEffectiveEndInRegion, headCut);
   if (truncation.finalResultUnverifiable) {
     return {kind: 'TRUNCATED_UNVERIFIED', ...meta};
   }
