@@ -563,8 +563,8 @@ test('证据聚合单测：同源去重、跨源来源合并、失败与后续�
   assert.ok(summary.diagnostics.ignoredTools.some(item =>
     item.name === 'child_session' && item.reason === 'CHILD_SESSION_DIRECTORY_MISMATCH'));
   assert.equal(summary.diagnostics.rejectionReason, 'NONE');
-  // 七字段严格固定，不多不少。
-  assert.deepEqual(Object.keys(summary.diagnostics).sort(), [
+  // 七核心字段严格固定（R16-5 允许附带可选 callRecords 按调用明细，禁止其他未知字段）。
+  assert.deepEqual(Object.keys(summary.diagnostics).filter(key => key !== 'callRecords').sort(), [
     'evidenceCount', 'evidenceSource', 'ignoredTools', 'observedTools',
     'recognizedQueryTools', 'rejectionReason', 'successfulTools',
   ]);

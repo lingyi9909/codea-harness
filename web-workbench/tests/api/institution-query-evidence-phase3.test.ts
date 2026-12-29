@@ -60,7 +60,7 @@ function assertUnknown(result: FullScenarioResult, expectedReason?: string) {
   assert.equal(result.promptCount, 1, '证据不足不得重投 Prompt');
   assert.equal(result.diag?.evidenceCount, 0);
   assert.equal(result.diag?.rejectionReason, 'QUERY_EVIDENCE_MISSING');
-  assert.deepEqual(Object.keys(result.diag ?? {}).sort(), [
+  assert.deepEqual(Object.keys(result.diag ?? {}).filter(key => key !== 'callRecords').sort(), [
     'evidenceCount', 'evidenceSource', 'ignoredTools', 'observedTools',
     'recognizedQueryTools', 'rejectionReason', 'successfulTools',
   ]);
