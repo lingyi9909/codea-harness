@@ -26,7 +26,15 @@ export type InstitutionAdminTask={
   hasResult?:boolean;createdAt:string;updatedAt:string;
 };
 // 交叉类型 A & B：在列表 DTO 的基础上增加 detail 独有字段，类似 Java DTO 继承/组合。
-/** R14-3：查询证据识别诊断（后端只写入工具标识与原因码，不含脚本参数或报文）。 */
+/** R16-5：单次工具调用的脱敏诊断明细（序号、工具名、执行状态、查询识别、证据判定）。 */
+export type ToolCallDiagnostic={
+  seq:number;
+  tool:string;
+  status:'SUCCEEDED'|'FAILED'|'INCOMPLETE';
+  queryRecognized:'YES'|'NO'|'UNKNOWN';
+  verdict:string;
+};
+/** R14-3 / R16-5：查询证据识别诊断（后端只写入工具标识与原因码，不含脚本参数或报文）。 */
 export type QueryEvidenceDiagnostics={
   observedTools:string[];
   successfulTools:string[];
@@ -35,6 +43,7 @@ export type QueryEvidenceDiagnostics={
   evidenceSource:string[];
   evidenceCount:number;
   rejectionReason:string;
+  callRecords?:ToolCallDiagnostic[];
 };
 export type InstitutionAdminTaskDetail=InstitutionAdminTask&{
   result:{summary:string}|null;

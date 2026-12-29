@@ -135,4 +135,8 @@
 .institution-evidence-ignored code{color:#3a4c63;background:#eef2f7;padding:1px 5px;border-radius:4px}
 .institution-evidence-ignored small{color:#7b8794;font-size:10px}
 .institution-evidence-code{display:inline-block;margin-left:6px;color:#8a4b2a;font-size:11px}
+.institution-evidence-calls{width:100%;border-collapse:collapse;font-size:12px;margin-top:4px;background:#fff;border:1px solid #e2e8f0;border-radius:6px}
+.institution-evidence-calls th,.institution-evidence-calls td{padding:5px 8px;text-align:left;border-bottom:1px solid #eef2f6;vertical-align:top}
+.institution-evidence-calls th{background:#f8fafc;color:#475569;font-weight:600;white-space:nowrap}
+.institution-evidence-calls tr:last-child td{border-bottom:none}
 .institution-evidence-hint{margin:10px 0 0;font-size:11px;color:#677589;line-height:1.7}

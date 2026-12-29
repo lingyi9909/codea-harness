@@ -129,7 +129,14 @@ const rejectionReasonLabels:Record<string,string>={
   NONE:'已通过业务查询证据校验',
   QUERY_EVIDENCE_MISSING:'缺少已识别且执行成功的业务查询工具记录',
 };
+const callStatusLabels:Record<string,string>={
+  SUCCEEDED:'成功',FAILED:'失败',INCOMPLETE:'未完成',
+};
+const queryRecognizedLabels:Record<string,string>={
+  YES:'是',NO:'否',UNKNOWN:'未确认',
+};
 function describeIgnoredReason(reason:string):string{
+  if(reason==='QUERY_RECOGNIZED')return '有效查询证据';
   return ignoredToolReasonLabels[reason]??'其他原因未采纳（请结合工具名称核对执行记录）';
 }
 function ToolNameTags({names,emptyText}:{names:string[];emptyText:string}){
@@ -163,12 +170,25 @@ function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiag
     <dt>证据校验未通过原因</dt>
     <dd>{rejectionReasonLabels[evidence.rejectionReason]??evidence.rejectionReason}
       {evidence.rejectionReason!=='NONE'&&<code className="institution-evidence-code">{evidence.rejectionReason}</code>}</dd>
+    {evidence.callRecords&&evidence.callRecords.length>0&&<>
+      <dt>按调用诊断明细</dt>
+      <dd><table className="institution-evidence-calls">
+        <thead><tr><th>调用</th><th>工具</th><th>执行状态</th><th>查询脚本识别</th><th>证据判定</th></tr></thead>
+        <tbody>{evidence.callRecords.map(row=><tr key={`${row.seq}:${row.tool}:${row.verdict}`}>
+          <td>{row.seq}</td>
+          <td><code>{row.tool}</code></td>
+          <td>{callStatusLabels[row.status]??row.status}</td>
+          <td>{queryRecognizedLabels[row.queryRecognized]??row.queryRecognized}</td>
+          <td>{describeIgnoredReason(row.verdict)}</td>
+        </tr>)}</tbody>
+      </table></dd>
+    </>}
   </dl>;
   if(compact){
     return <section className="institution-evidence-card" aria-label="最新查询证据诊断">
       <h3>业务查询证据识别结果</h3>
       {body}
-      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（脚本名或路径，逗号分隔），自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
+      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别或返回既有 JSON 字段，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（支持纯脚本名或“脚本名=字段名:类型”，如 query.py=count:nonneg-int，多个用逗号分隔），自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
     </section>;
   }
   return <details className="institution-evidence-detail" open>

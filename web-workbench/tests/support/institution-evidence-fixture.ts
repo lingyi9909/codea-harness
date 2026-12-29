@@ -324,9 +324,10 @@ export async function runFullScenario(input: FullScenarioInput): Promise<FullSce
   }
 }
 
-/** 供调用方做基础断言（与共享夹具解耦，不需要在夹具模块注册测试）。 */
+/** 供调用方做基础断言（兼容 R16-5 可选 callRecords 按调用明细，禁止出现其他未知字段）。 */
 export function assertSevenDiagnosticFields(value: unknown): void {
-  assert.deepEqual(Object.keys(value as object).sort(), [
+  const keys = Object.keys(value as object).filter(key => key !== 'callRecords').sort();
+  assert.deepEqual(keys, [
     'evidenceCount', 'evidenceSource', 'ignoredTools', 'observedTools',
     'recognizedQueryTools', 'rejectionReason', 'successfulTools',
   ]);
