@@ -86,8 +86,12 @@ export type ChildSpec = {
 
 export type FullScenarioInput = {
   name: string;
-  /** 主会话工具 parts */
+  /** 主会话工具 parts（单条 assistant 工具消息） */
   parts?: ToolSpec[];
+  /** R16-11：多条 assistant 工具消息（支持按真实 order:'desc' 降序返回模拟 OpenCode 跨消息重试） */
+  toolMessages?: Array<{id: string; createdOffsetMs: number; parts: ToolSpec[]}>;
+  /** 控制模拟 message.list 返回的消息顺序（默认与旧用例兼容；传 'desc' 模拟真实 OpenCode 降序快照） */
+  messageOrder?: 'desc' | 'asc';
   answer: string;
   children?: ChildSpec[];
   /** 根 Session 的实际 location.directory（默认等于机构场景目录） */
@@ -225,15 +229,25 @@ export async function runFullScenario(input: FullScenarioInput): Promise<FullSce
       if (sessionID === rootSessionID) {
         const created = submittedAt || Date.now();
         const messages: SnapshotMessage[] = [];
-        if (input.parts?.length) {
+        if (input.toolMessages?.length) {
+          for (const msg of input.toolMessages) {
+            messages.push({
+              id: msg.id, type: 'assistant', finish: 'tool-calls',
+              time: {created: created + msg.createdOffsetMs, completed: created + msg.createdOffsetMs + 5},
+              content: msg.parts.map(toToolPart) as SnapshotMessage['content'],
+            } as SnapshotMessage);
+          }
+        } else if (input.parts?.length) {
           messages.push({
             id: 'root-tools', type: 'assistant', finish: 'tool-calls',
             time: {created, completed: created + 15},
             content: input.parts.map(toToolPart) as SnapshotMessage['content'],
           } as SnapshotMessage);
         }
-        messages.push(assistantMsg('root-final', input.answer, [], created + 40));
-        return {data: messages};
+        const finalOffset = input.toolMessages?.length
+          ? Math.max(...input.toolMessages.map(m => m.createdOffsetMs)) + 20 : 40;
+        messages.push(assistantMsg('root-final', input.answer, [], created + finalOffset));
+        return {data: input.messageOrder === 'desc' ? [...messages].reverse() : messages};
       }
       return {data: []};
     }},

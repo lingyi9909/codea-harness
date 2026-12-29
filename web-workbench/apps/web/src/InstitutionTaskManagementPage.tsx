@@ -117,6 +117,7 @@ const ignoredToolReasonLabels:Record<string,string>={
   TOOL_FAILED:'工具或命令执行失败（工具状态为失败，或进程返回非零退出码）',
   TOOL_NOT_COMPLETED:'工具已调用但尚未完成执行',
   REQUIRED_STEP_FAILED:'显式配置的后续必要步骤脚本执行失败且未成功恢复',
+  REQUIRED_STEP_MISSING:'显式配置的后续必要步骤脚本在本轮未找到调用记录（非无数据提前结束场景）',
   MCP_TOOL_NOT_QUERY:'未在业务场景配置的自定义 MCP/工具；仅凭 query、search、fetch 等通用动词不再认定为业务查询',
   MCP_KNOWLEDGE_RETRIEVAL:'文档或知识库检索类 MCP（如 mcp__docs__search），属于知识检索而非机构业务数据查询',
   METADATA_LOOKUP_ONLY:'仅检索数据库表结构或元数据，未查询业务数据',
@@ -130,6 +131,7 @@ const rejectionReasonLabels:Record<string,string>={
   NONE:'已通过业务查询证据校验',
   QUERY_EVIDENCE_MISSING:'缺少已识别且执行成功的业务查询工具记录',
   REQUIRED_STEP_FAILED:'后续必要步骤执行失败且未恢复，禁止按成功结束任务',
+  REQUIRED_STEP_MISSING:'显式配置的必要步骤未执行，结论待核验（仅明确无匹配数据时允许提前结束）',
 };
 const callStatusLabels:Record<string,string>={
   SUCCEEDED:'成功',FAILED:'失败',INCOMPLETE:'未完成',OMITTED:'已省略',
