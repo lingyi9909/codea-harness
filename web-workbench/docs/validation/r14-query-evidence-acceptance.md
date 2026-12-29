@@ -40,7 +40,7 @@
 
 新增 `apps/server/src/institution/query-evidence.ts`（纯内存、无副作用，不访问数据库/文件系统/网络）：
 
-- **统一工具分类 `classifyToolObservation`**：先判执行状态（`executed !== false`、状态为 `completed`/`success`、无进程非零退出码），再判业务语义：
+- **统一工具分类 `classifyToolObservation`**：先判执行状态（状态为 `completed`/`success`、无进程非零退出码；OpenCode `executed` 来源于 `providerExecuted`，不作为执行状态依据），再判业务语义：
   - 准备/写文件/编排类（`skill`、`read`、`glob`、`grep`、`write`、`edit`、`task` 等）一律不作为查询证据；
   - Shell（`bash`/`shell`/`powershell`/`pwsh`/`cmd` 等）：
     - 普通目录/文件/环境查看命令（`ls`、`dir`、`pwd`、`cat`、`Get-ChildItem`、`Get-Content`、`echo` 等）判 `DIRECTORY_OR_FILE_READ`；
@@ -65,7 +65,7 @@
   - 主会话快照同时按 `baselineMessageIds` 和 `submittedAt - 2000ms` 时间下界过滤，防止跨轮旧消息复用；拒绝未核验子会话和外部 Session 事件；
   - 子会话非工具类事件（如子会话自身 `session.execution.succeeded`）不会触发主会话 `roundSucceeded`；只有主会话自身整轮成功信号或满足严格兜底条件的快照终态才能进入完成评估。
 - `apps/server/src/institution-integration.ts`：
-  - 维护 `nativeToolIndex`（Session -> callId -> `{name, input}`，上限 500 条淘汰最旧项，工具终态/整轮终态清理），把解析后的 `toolCallId`/`toolInput`/`toolOutputText`/`exitCode`/`executed` 仅传入内存状态机；写日志的 `detail` 仍只有固定工具名或脱敏失败摘要。
+  - 维护 `nativeToolIndex`（Session -> callId -> `{name, input}`，上限 500 条淘汰最旧项，工具终态/整轮终态清理），把解析后的 `toolCallId`/`toolInput`/`toolOutputText`/`exitCode` 仅传入内存状态机；写日志的 `detail` 仍只有固定工具名或脱敏失败摘要。
   - 事件订阅器对非根会话的 `session.tool.*` 事件，仅在该子会话已被某活跃主会话状态机核验归属（`acceptsChildSession`）时路由到主会话状态机，并唤醒主会话快照轮询；子会话终态不写入主会话 `recentNativeTerminal`。
   - `readStatusSnapshot` 并行读取 `readVerifiedChildMessages`（带工作目录范围校验）。
 - `apps/server/src/institution/child-session-reader.ts`（新增）：
@@ -150,7 +150,7 @@
 1. **替换离线包**：解压新的 Windows 离线 ZIP（`OFFLINE-MANIFEST.json` 的 `commit` 应等于本次最新提交 SHA），按原流程进入 `web-workbench` 运行 `启动工作台.cmd <业务工作目录>`。
 2. **确认查询脚本权限（仅配置核对，代码未改权限）**：
    - 若内网 Python 查询通过 `bash`/`shell`/`powershell` 执行，需确认现场启动时已按既有流程开启「机构 Shell 受限/开放」中的允许项，或 OpenCode 权限允许对应命令执行。
-   - 若工具因权限未执行，诊断面板中该工具 `ignoredTools.reason` 会出现 `TOOL_NOT_EXECUTED` 或伴随 `PERMISSION_REQUIRED` 失败，此时应走现场权限审批，不要通过放宽证据规则解决。
+   - 若工具因权限被拦截，应以 `permission.asked` / `PERMISSION_REQUIRED` 显式事件与失败诊断为准，不得仅凭 `executed:false` 推断权限拦截；此时应走现场权限审批，不要通过放宽证据规则解决。
 3. **（按需）配置自定义标识**：若现场 Python 脚本文件名不含 `query/search/fetch/inspect/trace/lookup` 词（如 `collect_info.py`），或自定义 MCP 工具名不含查询动词（如 `biz_rpc_01`），在启动 C 服务前设置环境变量后重启：
    - `HARNESS_INSTITUTION_QUERY_SCRIPTS=collect_info.py`（多个用英文逗号分隔，支持写文件名或 `scripts/xxx.py` 路径后缀）
    - `HARNESS_INSTITUTION_QUERY_MCP_TOOLS=biz_rpc_01` 或 `mcp__institution__biz_rpc_01`
@@ -187,7 +187,6 @@
 
 ### 5.3 常见 `ignoredTools.reason` 速查
 
-- `TOOL_NOT_EXECUTED`：OpenCode 权限/规则拦截未实际执行（检查权限，不是识别规则问题）。
 - `TOOL_FAILED`：工具状态为 `error/failed` 或进程非零退出码（修脚本或命令本身问题）。
 - `QUERY_SCRIPT_EXECUTION_FAILED`：进程退出码 0 但脚本输出 Traceback 或 `success:false`/`status:'error'`（修脚本内部异常，不能用假成功过关）。
 - `QUERY_SCRIPT_NOT_RECOGNIZED`：Shell 命令没有命中查询脚本命名/配置或 `HARNESS_INSTITUTION_QUERY_COMMANDS`（配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS` 后重启 C 服务再发新任务复测）。
@@ -300,7 +299,7 @@
 
 | 层次 | 含义 | 判定位置与依据 | 典型拒绝原因码 |
 | --- | --- | --- | --- |
-| L1 工具调用完成 | OpenCode 工具调用本身已完成且未报错 | `query-evidence-policy.ts` 检查 part/事件 `state.status` 为 `completed/success`、`executed !== false` | `TOOL_FAILED`、`TOOL_NOT_COMPLETED`、`TOOL_NOT_EXECUTED` |
+| L1 工具调用完成 | OpenCode 工具调用本身已完成且未报错 | `query-evidence-policy.ts` 检查 `session.tool.success` 事件或 part `state.status` 为 `completed/success`、进程无非零退出码（不采用 `executed`） | `TOOL_FAILED`、`TOOL_NOT_COMPLETED` |
 | L2 查询脚本实际执行成功 | 查询分支确实被执行、进程未非零退出、脚本自身未声明执行失败 | `query-script-evidence.ts` 的 `guaranteedExec` 条件链递推、`exitCode` / `Exit code: N` 检查、`envelopeVerdict` 失败信封/Traceback 判定 | `TOOL_FAILED`（进程非零退出）、`QUERY_SCRIPT_EXECUTION_FAILED`（输出 `success:false` / `status:failed` / Traceback 等）、`QUERY_COMMAND_BRANCH_UNCERTAIN` |
 | L3 业务查询取得有效证据 | 输出具有可正向验证的查询结果、明确无数据结果或明确成功契约 | `assessScriptOutput` 九类 `ScriptOutputKind` 中仅 `EXPLICIT_SUCCESS`、`VERIFIED_BUSINESS_DATA`、`VERIFIED_EMPTY_RESULT` 三类返回 `isQuery=true`；自定义 MCP 仅认 `HARNESS_INSTITUTION_QUERY_MCP_TOOLS`（R14-5 不变） | `QUERY_SCRIPT_NO_OUTPUT`、`QUERY_SCRIPT_PROGRESS_ONLY`、`QUERY_SCRIPT_OUTPUT_UNVERIFIED`、`QUERY_OUTPUT_TRUNCATED` |
 | L4 排查任务完整结束 | Agent 形成完整结论且存在当前任务归属的 L3 证据 | `execution-state.ts` 仲裁：无有效查询证据时即使模型自述「已完成排查」也落 `UNKNOWN` + `INSTITUTION_RESULT_UNVERIFIED`，绝不自动重投 Prompt | 顶层 `rejectionReason` 保持 `NONE` 或 `QUERY_EVIDENCE_MISSING` |
@@ -698,3 +697,27 @@ CI 工作流 `.github/workflows/workbench-offline-windows.yml` 的 `$required` �
   - Artifact：`codea-workbench-windows-offline`，ID `18044314125`
   - 下载地址：`https://github.com/lingyi9909/codea-harness/actions/runs/52284564829/artifacts/18044314125`
   - 大小：`24078059` 字节（约 22.96 MiB），SHA256（Artifact ZIP）：`b0602a912ff88fda59c7f1ef20b7ab1a6bed716808d4fce8d67135ea26545e45`
+
+## 16. P0 定向整改：修正 OpenCode `executed` 字段语义误判
+
+### 16.1 根因与修复
+
+OpenCode 2.4.2 的 `executed` 来源于 `providerExecuted`（是否由模型提供方执行），本地正常执行成功的工具同样可能返回 `executed:false`。原实现在 `query-evidence-policy.ts` 中以 `executed === false` 直接判 `TOOL_NOT_EXECUTED`，导致内网机构报文排查所有工具均被判未执行，最终 `QUERY_EVIDENCE_MISSING` / `INSTITUTION_RESULT_UNVERIFIED`。
+
+按「仅删除错误判断、简化代码」原则完成：
+
+- 删除 `classifyToolObservation()` 中 `executed === false` 判断，删除 `ToolObservation`、`NativeEventInput`、`SnapshotMessage`、事件解析与观测转换中不再需要的 `executed` 字段传递；同步删除 `TOOL_IGNORE_REASON.TOOL_NOT_EXECUTED` 与前端对应错误文案。
+- 工具执行状态统一依据 `session.tool.success` / `session.tool.failed` 事件与 `state.status`（`completed`/`success`/`error`/`failed`/`running`）；保留进程退出码、业务查询工具识别与脚本输出契约校验，不放宽执行权限。
+- 事件流（`observationFromNativeEvent`）、主会话快照与子会话快照（`observationFromToolPart`）三条路径共用同一分类入口，语义一致；权限拦截只依据 `permission.asked` / `PERMISSION_REQUIRED` 显式事件，不再从 `executed` 推断。
+
+### 16.2 回归测试与验证
+
+- 修正 `tests/api/institution-query-evidence.test.ts`、`tests/api/institution-query-evidence-audit.test.ts` 中依赖 `executed` 的错误预期与类型字段。
+- 新增 `tests/api/institution-executed-field-p0.test.ts`（5 项，自动纳入 `test:stability` 与 API 全量回归）：
+  1. `executed:false + completed + 有效查询结果`：事件流、主会话快照、子会话快照三条路径均通过；
+  2. `executed:false + error`：工具判 `TOOL_FAILED`，不得作为成功查询证据；
+  3. `executed:false + running`：判 `TOOL_NOT_COMPLETED`，不得判定完成；
+  4. 查询脚本非零退出或明确执行失败（含 `{"success":false}` / Traceback）：仍不得通过；
+  5. 仅执行 `read` / `write` 等非查询操作：仍不得作为业务查询证据。
+
+（待本轮 Windows CI 完成后补全 Commit、Tree、回归结果与离线包下载地址。）

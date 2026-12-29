@@ -53,7 +53,6 @@ export type ToolObservation = {
   /** 原生工具 metadata 或 OpenCode 截断标记：截断且无完整末尾契约时按 QUERY_OUTPUT_TRUNCATED 处理。 */
   outputTruncated?: boolean;
   exitCode?: number | null;
-  executed?: boolean;
   source: EvidenceSource;
 };
 
@@ -210,9 +209,8 @@ export function classifyToolObservation(
     return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_NAME_UNKNOWN};
   }
 
-  if (observation.executed === false) {
-    return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_NOT_EXECUTED};
-  }
+  // OpenCode 的 executed 来源于 providerExecuted（是否由模型提供方执行），
+  // 本地正常执行的工具同样可能为 false，不能作为「未执行」依据；执行状态只看成功/失败事件与 state.status。
   if (isFailedToolStatus(observation.status)) {
     return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
   }
@@ -318,8 +316,6 @@ export function observationFromToolPart(
   const outputText = extractContentText(state.content) ?? rawOutputText;
   const exitCode = extractExitCode(metadata) ??
     (typeof raw.exitCode === 'number' ? raw.exitCode : undefined);
-  const executed = typeof raw.executed === 'boolean' ? raw.executed :
-    typeof state.executed === 'boolean' ? state.executed : undefined;
   return {
     callId: typeof raw.callID === 'string' ? raw.callID :
       typeof raw.id === 'string' ? raw.id : undefined,
@@ -332,7 +328,6 @@ export function observationFromToolPart(
     // 尾部完整契约仍可按最终结果判断。
     outputTruncated: readOutputTruncatedFlag(metadata, state, raw),
     exitCode,
-    executed,
     source,
   };
 }
@@ -348,7 +343,6 @@ export function observationFromNativeEvent(event: {
   toolOutputText?: string;
   outputTruncated?: boolean;
   exitCode?: number | null;
-  executed?: boolean;
   status: string;
 }, source: EvidenceSource = 'EVENT'): ToolObservation {
   return {
@@ -359,7 +353,6 @@ export function observationFromNativeEvent(event: {
     outputText: event.toolOutputText,
     outputTruncated: event.outputTruncated,
     exitCode: event.exitCode ?? undefined,
-    executed: event.executed,
     source,
   };
 }

@@ -60,7 +60,6 @@ export type NativeEventInput = {
   /** 原生 metadata 携带的截断标记（供脚本输出契约区分截断不可核验）。 */
   outputTruncated?: boolean;
   exitCode?: number | null;
-  executed?: boolean;
   error?: unknown;
 };
 
@@ -320,7 +319,6 @@ export class InstitutionExecutionState {
       toolOutputText: event.toolOutputText,
       outputTruncated: event.outputTruncated,
       exitCode: event.exitCode,
-      executed: event.executed,
       status,
     }, source), scope);
     if (status !== 'running' && pendingKey) {

@@ -116,7 +116,6 @@ const ignoredToolReasonLabels:Record<string,string>={
   QUERY_COMMAND_OUTPUT_AMBIGUOUS:'复合命令包含多个独立执行步骤，无法确认查询结果所属脚本，禁止将其他脚本的成功输出归属给查询脚本',
   TOOL_FAILED:'工具或命令执行失败（工具状态为失败，或进程返回非零退出码）',
   TOOL_NOT_COMPLETED:'工具已调用但尚未完成执行',
-  TOOL_NOT_EXECUTED:'工具未实际执行（可能被执行权限规则拦截）',
   MCP_TOOL_NOT_QUERY:'未在业务场景配置的自定义 MCP/工具；仅凭 query、search、fetch 等通用动词不再认定为业务查询',
   MCP_KNOWLEDGE_RETRIEVAL:'文档或知识库检索类 MCP（如 mcp__docs__search），属于知识检索而非机构业务数据查询',
   METADATA_LOOKUP_ONLY:'仅检索数据库表结构或元数据，未查询业务数据',

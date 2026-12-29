@@ -262,7 +262,7 @@ test('审核场景 2：Python 返回 status=failed（退出码 0）-> 不得成�
     sessionID: 's-evt', toolCallId: 'tc-fail',
     toolInput: {command: 'python scripts/query_message.py --msgSn M200'}});
   state.observeNativeEvent({id: 'f3', type: 'session.tool.success', created: 10120,
-    sessionID: 's-evt', toolCallId: 'tc-fail', executed: true, toolOutputText: output});
+    sessionID: 's-evt', toolCallId: 'tc-fail', toolOutputText: output});
   const summary = state.queryDiagnostics();
   assert.equal(summary.evidenceCount, 0);
   assert.ok(!summary.successfulTools.includes('bash'));

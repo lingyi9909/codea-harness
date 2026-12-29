@@ -38,9 +38,10 @@ function nativeToolPart(input: {
   status?: string;
   input?: Record<string, unknown>;
   text?: string;
+  /** OpenCode 2.4.2 原生字段：来源于 providerExecuted，本地成功执行也可能为 false。 */
   executed?: boolean;
 }): ToolPart {
-  return {
+  const part: Record<string, unknown> = {
     type: 'tool',
     name: input.name,
     id: input.id,
@@ -53,6 +54,7 @@ function nativeToolPart(input: {
         ? {error: {type: 'ToolError', message: 'script failed'}} : {}),
     },
   };
+  return part as ToolPart;
 }
 
 function assistantWithParts(
@@ -100,7 +102,7 @@ test('R14-1 分类器：DBHub/Python/bash/shell/PowerShell/自定义 MCP 识别�
   }
 
   const ignoredCases: Array<{name: string; input?: Record<string, unknown>; status?: string;
-    exitCode?: number; outputText?: string; executed?: boolean; reason: string}> = [
+    exitCode?: number; outputText?: string; reason: string}> = [
     {name: 'skill', input: {name: 'institution-log-query'}, reason: 'PREPARATION_ONLY'},
     {name: 'read', input: {filePath: 'SKILL.md'}, reason: 'PREPARATION_ONLY'},
     {name: 'glob', input: {pattern: '*.md'}, reason: 'PREPARATION_ONLY'},
@@ -123,12 +125,11 @@ test('R14-1 分类器：DBHub/Python/bash/shell/PowerShell/自定义 MCP 识别�
     {name: 'mcp__ticket__create_ticket', reason: 'MCP_TOOL_NOT_QUERY'},
     {name: 'mcp__filesystem__read_text_file', reason: 'MCP_TOOL_NOT_QUERY'},
     {name: 'task', reason: 'ORCHESTRATION_WRAPPER_ONLY'},
-    {name: 'bash', input: {command: 'python query_msg.py'}, executed: false, reason: 'TOOL_NOT_EXECUTED'},
   ];
   for (const item of ignoredCases) {
     const result = classifyToolObservation({
       name: item.name, status: item.status ?? 'completed', input: item.input,
-      outputText: item.outputText, exitCode: item.exitCode, executed: item.executed, source: 'SNAPSHOT',
+      outputText: item.outputText, exitCode: item.exitCode, source: 'SNAPSHOT',
     }, policy);
     assert.equal(result.isQuery, false, `${item.name} 不应识别为业务查询`);
     assert.equal(result.reason, item.reason, item.name);
@@ -174,7 +175,7 @@ test('R14-2 事件流 success 无 name 时按 callId 关联工具名，快照补
     toolInput: {command: 'python scripts/query_message.py --msgSn M1'}});
   // success 事件刻意不带 toolName，且不含 input：完全依赖 callId 关联。
   state.observeNativeEvent({id: 'e3', type: 'session.tool.success', created: 10200,
-    sessionID: 'root-s', toolCallId: 'call-bash-1', executed: true,
+    sessionID: 'root-s', toolCallId: 'call-bash-1',
     toolOutputText: '{"records":[{"id":1}]}'});
 
   const afterEvent = state.observeSnapshot({
@@ -190,7 +191,7 @@ test('R14-2 事件流 success 无 name 时按 callId 关联工具名，快照补
   state2.observeNativeEvent({type: 'session.tool.input.started', created: 10100,
     sessionID: 'root-s', toolCallId: 'call-9', toolName: 'dbhub_execute_sql'});
   state2.observeNativeEvent({type: 'session.tool.success', created: 10200,
-    sessionID: 'root-s', toolCallId: 'call-9', executed: true});
+    sessionID: 'root-s', toolCallId: 'call-9'});
   state2.observeNativeEvent({type: 'session.execution.succeeded', created: 10300, sessionID: 'root-s'});
   const merged = state2.observeSnapshot({
     messages: [assistantWithParts('m2', '已完成排查，找到 2 条记录。', [
@@ -252,7 +253,7 @@ test('R14-2 子会话原生终态事件不提前结束主会话，子会话事�
     sessionID: 'child-1', toolCallId: 'shared-sub-call',
     toolInput: {command: 'python scripts/query_message.py'}});
   state.observeNativeEvent({type: 'session.tool.success', created: 10220,
-    sessionID: 'child-1', toolCallId: 'shared-sub-call', executed: true});
+    sessionID: 'child-1', toolCallId: 'shared-sub-call'});
   const merged = state.observeSnapshot({
     messages: [assistantWithParts('m-child', '已完成排查，找到 1 条记录。', [], 10250)],
     active: false, inboxCount: 0, permissions: [], forms: [], eventCapability: 'ONLINE',

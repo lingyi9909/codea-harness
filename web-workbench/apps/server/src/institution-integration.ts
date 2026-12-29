@@ -654,7 +654,6 @@ export class InstitutionIntegration {
             ...(toolName ? {toolName} : {}),
             ...(toolCallId ? {toolCallId} : {}),
             ...(toolInput !== undefined ? {toolInput} : {}),
-            ...(typeof data.executed === 'boolean' ? {executed: data.executed} : {}),
             ...(typeof exitCodeRaw === 'number' ? {exitCode: exitCodeRaw} : {}),
             ...((metadata?.truncated === true || metadata?.outputTruncated === true ||
               data.truncated === true) ? {outputTruncated: true} : {}),

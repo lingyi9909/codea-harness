@@ -39,7 +39,6 @@ export type SnapshotMessage = {
     tool?: string;
     callID?: string;
     id?: string;
-    executed?: boolean;
     state?: {
       status?: string;
       error?: unknown;
@@ -47,7 +46,6 @@ export type SnapshotMessage = {
       content?: unknown;
       metadata?: Record<string, unknown>;
       output?: unknown;
-      executed?: boolean;
     };
   }>;
 };
