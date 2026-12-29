@@ -30,7 +30,7 @@ export type InstitutionAdminTask={
 export type ToolCallDiagnostic={
   seq:number;
   tool:string;
-  status:'SUCCEEDED'|'FAILED'|'INCOMPLETE';
+  status:'SUCCEEDED'|'FAILED'|'INCOMPLETE'|'OMITTED';
   queryRecognized:'YES'|'NO'|'UNKNOWN';
   verdict:string;
 };
