@@ -274,7 +274,7 @@ test('真实 Python/Bash 子进程：E01–E07/E09/E10 来源区分与执行标�
       const proc: SpawnSyncReturns<string> = spawnSync(BASH_BIN!, ['-c', item.cmd], {
         encoding: 'utf8', cwd: root, env: {...process.env, ...(item.env ?? {})},
       });
-      const stdout = (proc.stdout ?? '').trim();
+      const stdout = (proc.stdout ?? '').replace(/\r\n/g, '\n').trim();
       assert.equal(proc.status, 0, `${item.id} 真实 Bash 进程退出码应为 0`);
       assert.equal(proc.stderr ?? '', '', `${item.id} 真实 Bash stderr 应为空`);
       assert.equal(stdout, item.expectedStdout, `${item.id} 实际 stdout 与预期不符`);

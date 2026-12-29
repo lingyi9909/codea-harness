@@ -361,7 +361,8 @@ test('真实 Bash 复合命令：C01/C03–C07/C10 换行命令与管道输出�
     const exec = (cmd: string) => {
       const proc = spawnSync(BASH_BIN!, ['-c', cmd], {encoding: 'utf8', cwd: root});
       return {
-        stdout: (proc.stdout ?? '').trim(),
+        // Windows Python 默认输出 CRLF；普通 stdout 文本比较统一规范化换行符，不掩盖真实执行内容。
+        stdout: (proc.stdout ?? '').replace(/\r\n/g, '\n').trim(),
         stderr: proc.stderr ?? '',
         exitCode: proc.status ?? -1,
       };
@@ -424,15 +425,22 @@ test('真实 Bash 原始 CRLF 语义核验：与 Windows PowerShell/CMD 换行�
       "open('markers.log','a').write('CLEANUP\\n')\nimport json\nprint(json.dumps({'success': True}))\n", 'utf8');
     const cmd = `${PYTHON_BIN} query_message.py\r\n${PYTHON_BIN} cleanup.py`;
     const proc = spawnSync(BASH_BIN!, ['-c', cmd], {encoding: 'utf8', cwd: root});
-    const stdout = (proc.stdout ?? '').trim();
+    const stdout = (proc.stdout ?? '').replace(/\r\n/g, '\n').trim();
     const stderr = proc.stderr ?? '';
     const markers = (await readFile(join(root, 'markers.log'), 'utf8')).trim().split(/\r?\n/);
-    // Bash -c 原始字符串中的 \r 属于文件名而非命令分隔符：第一个脚本未执行，退出码仍可能为 0。
-    // 因此不得将 C02 的 Bash 原始 CRLF 结果描述成 PowerShell/CMD 的真实执行结果。
     assert.equal(proc.status, 0);
-    assert.deepEqual(markers, ['CLEANUP'], '真实 Bash 原始 CRLF 下第一个脚本并未执行');
-    assert.notEqual(stderr, '', '真实 Bash 原始 CRLF 应产生 stderr 错误提示');
-    assert.equal(stdout, '{"success": true}');
+    if (process.platform === 'win32') {
+      // Windows Git Bash / MSYS2 会把原始 CRLF 视作行分隔，两个脚本均实际执行并合并输出。
+      assert.deepEqual(markers, ['QUERY', 'CLEANUP'], 'Windows Git Bash 原始 CRLF 下两个脚本均应执行');
+      assert.equal(stderr, '', 'Windows Git Bash 原始 CRLF 不应产生 stderr 报错');
+      assert.equal(stdout, '{"success": false}\n{"success": true}');
+    } else {
+      // POSIX Bash -c 原始字符串中的 \r 属于文件名而非命令分隔符：第一个脚本未执行，退出码仍可能为 0。
+      // 因此不得将 C02 的 POSIX Bash 原始 CRLF 结果描述成 PowerShell/CMD 的真实执行结果。
+      assert.deepEqual(markers, ['CLEANUP'], 'POSIX Bash 原始 CRLF 下第一个脚本并未执行');
+      assert.notEqual(stderr, '', 'POSIX Bash 原始 CRLF 应产生 stderr 错误提示');
+      assert.equal(stdout, '{"success": true}');
+    }
     assert.equal(classifyBothStructures(cmd, stdout).reason, AMBIGUOUS,
       '解析器按 CRLF 独立命令保守拒绝归属，不采纳仅来自 cleanup 的成功输出');
   } finally {

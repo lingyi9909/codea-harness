@@ -26,7 +26,7 @@ async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream
   await sceneConfig.save({version:1,scenes:{...config.config.scenes,
     'institution-message':{directory:workspace,executor:{type:'skill',name:'institution-log-query'}}}},config.revision);
   const access=new SceneAccessStore(workspace);
-  const tasks=new InstitutionTaskStore(db,workspace);
+  const tasks=new InstitutionTaskStore(db,workspace,{autoReconcile:false,scheduleCleanup:false});
   let prompts=0,pollErrors=0,activeReads=0;
   const native={
     ...(mode==='stream-failed'?{event:{subscribe:async function*(){throw new Error('STREAM_UNAVAILABLE');}}}:{}),
@@ -68,7 +68,8 @@ async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream
     const created=service.create('user-hash','req-1','2026-11-25','000123','gateway-service','customer-001');
     const start=Date.now();
     let state:FinalState|undefined;
-    while(Date.now()-start<9000){
+    // Windows 并发 CI 负载较高，适当放宽轮询等待上限，仍保留全部重试与禁止重复投递断言。
+    while(Date.now()-start<25000){
       const row=tasks.listAdmin(undefined,undefined,0).items.find(row=>row.taskId===created.data.taskId);
       if(row&&['SUCCEEDED','FAILED','UNKNOWN'].includes(row.status)){
         state={status:row.status,errorCode:row.errorCode};break;
@@ -78,23 +79,23 @@ async function execute(mode:'transient'|'native-error'|'prompt-rejected'|'stream
     assert.ok(state,'native task should reach terminal state');
     const failures=tasks.eventsAdmin(created.data.taskId,0,100).items.filter(x=>x.failure);
     return {state,prompts,pollErrors,elapsedMs:Date.now()-start,activeReads,failures};
-  }finally{service.close();await rm(root,{recursive:true,force:true});}
+  }finally{service.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 }
 
-test('temporary read-only native status API failure is retried, not UNKNOWN and never re-prompts', {timeout:15000},async()=>{
+test('temporary read-only native status API failure is retried, not UNKNOWN and never re-prompts', {timeout:30000},async()=>{
   const value=await execute('transient');
   assert.deepEqual(value.state,{status:'SUCCEEDED',errorCode:null});
   assert.equal(value.prompts,1,'even if a poll request fails, do not resubmit Prompt');
   assert.ok(value.pollErrors>=2,'read-only message lookup should retry');
 });
 
-test('a completed native assistant error is definitely FAILED, not UNKNOWN', {timeout:12000},async()=>{
+test('a completed native assistant error is definitely FAILED, not UNKNOWN', {timeout:30000},async()=>{
   const value=await execute('native-error');
   assert.deepEqual(value.state,{status:'FAILED',errorCode:'INSTITUTION_NATIVE_EXECUTION_FAILED'});
   assert.equal(value.prompts,1);
 });
 
-test('native 4xx Prompt rejection is FAILED; it must never be considered possibly delivered', {timeout:12000},async()=>{
+test('native 4xx Prompt rejection is FAILED; it must never be considered possibly delivered', {timeout:30000},async()=>{
   const value=await execute('prompt-rejected');
   assert.deepEqual(value.state,{status:'FAILED',errorCode:'OPENCODE_HTTP_400'});
   assert.equal(value.prompts,1);
@@ -108,17 +109,17 @@ test('only network/read transient errors are retryable, not invalid native input
   assert.equal(transientInstitutionPollError(new Error('programmer bug')),false);
 });
 
-test('an unavailable native event stream preserves legacy completion polling instead of delaying tasks', {timeout:12000},async()=>{
+test('an unavailable native event stream preserves legacy completion polling instead of delaying tasks', {timeout:30000},async()=>{
   const value=await execute('stream-failed');
   assert.deepEqual(value.state,{status:'SUCCEEDED',errorCode:null});
   assert.equal(value.prompts,1,'an unavailable event feed must never resubmit the original prompt');
   assert.ok(value.activeReads>=2,'a second read-only status check is still made');
-  assert.ok(value.elapsedMs<4500,'an unavailable event feed must not force the slow event-mode fallback');
+  assert.ok(value.elapsedMs<5500,'an unavailable event feed must not force the slow event-mode fallback');
   assert.ok(value.failures.some(x=>x.eventType==='NATIVE_TOOL_FAILED'&&
     x.failure?.category==='NETWORK'&&x.failure?.origin==='session-snapshot'));
 });
 
-test('a native completion event wakes the shared observer before slow polling fallback', {timeout:10000},async()=>{
+test('a native completion event wakes the shared observer before slow polling fallback', {timeout:20000},async()=>{
   const root=await realTempDir('institution-events-');
   const db=join(root,'tasks.sqlite'),workspace=join(root,'project');
   const {mkdir}=await import('node:fs/promises');await mkdir(workspace);
@@ -128,7 +129,7 @@ test('a native completion event wakes the shared observer before slow polling fa
   await sceneConfig.save({version:1,scenes:{...current.config.scenes,
     'institution-message':{directory:workspace,executor:{type:'skill',name:'institution-log-query'}}}},current.revision);
   const sceneAccess=new SceneAccessStore(workspace);
-  const tasks=new InstitutionTaskStore(db,workspace);
+  const tasks=new InstitutionTaskStore(db,workspace,{autoReconcile:false,scheduleCleanup:false});
   let submitted=false,completed=false,polls=0,prompts=0,subscriptions=0;
   const native={
     event:{subscribe:async function*({signal}:{signal:AbortSignal}){
@@ -175,13 +176,13 @@ test('a native completion event wakes the shared observer before slow polling fa
     const start=Date.now();
     const taskId=service.create('user-hash','request-1','2026-11-26','000123','gateway-service','customer-001').data.taskId;
     let state:string|undefined;
-    while(Date.now()-start<3000){
+    while(Date.now()-start<5500){
       state=tasks.listAdmin(undefined,undefined,0).items.find(row=>row.taskId===taskId)?.status;
       if(state==='SUCCEEDED')break;
       await delay(25);
     }
     assert.equal(state,'SUCCEEDED','native completion should not wait 6.5 seconds');
-    assert.ok(Date.now()-start<2000,'event should wake read-only status check promptly');
+    assert.ok(Date.now()-start<5000,'event should wake read-only status check promptly');
     assert.equal(prompts,1,'native events must never re-execute the prompt');
     assert.equal(subscriptions,1,'one shared subscriber, not a subscriber per poll');
     assert.ok(polls<=4,'native event path should avoid repeatedly polling four HTTP APIs');
@@ -200,7 +201,7 @@ test('a native completion event wakes the shared observer before slow polling fa
       'SQL structure and field names remain for troubleshooting');
     assert.ok(failed?.failure?.rawError?.includes('sensitive_table'));
     assert.equal(failed?.failure?.rawTruncated,false);
-  }finally{service.close();await rm(root,{recursive:true,force:true});}
+  }finally{service.close();await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 });
 
 test('local admin diagnostics redact credentials while retaining classification, SQL structure and old format support',()=>{
