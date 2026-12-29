@@ -505,7 +505,7 @@ test('R16 真实 Python 子进程验证：已配置查询脚本、非查询脚�
         env: CONFIGURED_ENV,
         answer: '已完成排查，查到 1 条记录。',
         parts: [{name: 'shell', id: 'py-neg', input: {command: proc.command},
-          text: proc.stdout, ...(item.exitCode !== 0 ? {exitCode: item.exitCode} : {})}],
+          text: proc.stdout, ...(proc.exitCode !== 0 ? {exitCode: proc.exitCode} : {})}],
       });
       assert.equal(res.status, 'UNKNOWN', `${item.script} ${item.args.join(' ')}`);
       assert.ok(res.diag?.ignoredTools.some(entry => entry.reason === item.expectedReason),
