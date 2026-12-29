@@ -720,4 +720,11 @@ OpenCode 2.4.2 的 `executed` 来源于 `providerExecuted`（是否由模型提�
   4. 查询脚本非零退出或明确执行失败（含 `{"success":false}` / Traceback）：仍不得通过；
   5. 仅执行 `read` / `write` 等非查询操作：仍不得作为业务查询证据。
 
-（待本轮 Windows CI 完成后补全 Commit、Tree、回归结果与离线包下载地址。）
+- **代码 Commit / Git Tree**：`a204dd7c8cefbc64e9662eba191fdb6c8f92b12c` / `daf2a0eb8bcddd1cbb9333d977d08b7caf8c0504`；CI 诊断注解补充 `9583a5a7bd3cc7d8d6ec1d7fdf21f3cf043e78e8` / `2f463dc2520d1939f359268617c8f300016879ef`（仅工作流阶段诊断输出，不改业务代码）。
+- **回归结果（Commit `a204dd7c`）**：
+  - `typecheck`、`web:typecheck`、`web:build`、`smoke:local`、`test:sqlite` 全部通过。
+  - 新增 `tests/api/institution-executed-field-p0.test.ts` 5 项全部通过；稳定性专项 `npm run test:stability` **194 通过 / 0 失败**，API 目录全量 **264 通过 / 0 失败 / 1 历史跳过**，UI 专项 **15 通过 / 0 失败**，R2 连续 20 次 `R2_CONSECUTIVE pass=20 fail=0`。
+- **Windows 离线包 CI**：Run `52433515185` 步骤 11 偶发失败（无法读取完整作业日志，仅 exit code 1；必需文件清单、类型检查、构建、浏览器与 pruned runtime 步骤均通过），在工作流步骤 11 增加 `::error::` 阶段诊断注解后，Run `52435124471`（Commit `9583a5a7`）全 16 步 `success`。
+  - Artifact：`codea-workbench-windows-offline`，ID `18107809455`
+  - 下载地址：`https://github.com/lingyi9909/codea-harness/actions/runs/52435124471/artifacts/18107809455`
+  - 大小：`24082208` 字节（约 22.97 MiB），SHA256（Artifact ZIP）：`040e4da292fb8aedbf416b6f1c748bb38b6aea3a2c3d0b40633244f4c6668ecc`
