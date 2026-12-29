@@ -53,6 +53,8 @@ export type SnapshotMessage = {
 export type BusinessEvidence = {
   /** 本轮存在已完成的业务查询工具调用。 */
   hasCompletedQueryTool: boolean;
+  /** R16-8：显式配置的必要步骤脚本执行失败且未在后续重试中恢复。 */
+  hasFailedRequiredStep?: boolean;
   /** 工具调用名称白名单摘要（仅固定标识，不含参数）。 */
   queryToolNames: string[];
   /** Skill 返回了可识别的结构化业务结果。 */

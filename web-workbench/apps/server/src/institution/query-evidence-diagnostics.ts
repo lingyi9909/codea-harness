@@ -19,8 +19,8 @@ export type IgnoredToolDiagnostic = {
   reason: string;
 };
 
-/** 单次工具调用的执行状态、查询识别状态与证据判定（R16-5）。 */
-export type ToolCallStatus = 'SUCCEEDED' | 'FAILED' | 'INCOMPLETE';
+/** 单次工具调用的执行状态、查询识别状态与证据判定（R16-5 / R16-10）。 */
+export type ToolCallStatus = 'SUCCEEDED' | 'FAILED' | 'INCOMPLETE' | 'OMITTED';
 export type QueryRecognitionStatus = 'YES' | 'NO' | 'UNKNOWN';
 export type ToolCallDiagnostic = {
   seq: number;
@@ -64,6 +64,8 @@ export const TOOL_IGNORE_REASON = {
   QUERY_COMMAND_OUTPUT_AMBIGUOUS: 'QUERY_COMMAND_OUTPUT_AMBIGUOUS',
   TOOL_FAILED: 'TOOL_FAILED',
   TOOL_NOT_COMPLETED: 'TOOL_NOT_COMPLETED',
+  /** 显式配置的后续必要步骤脚本执行失败且未成功恢复（R16-8）。 */
+  REQUIRED_STEP_FAILED: 'REQUIRED_STEP_FAILED',
   MCP_TOOL_NOT_QUERY: 'MCP_TOOL_NOT_QUERY',
   /** 文档/知识库/网页检索类 MCP 工具，不属于机构业务数据查询。 */
   MCP_KNOWLEDGE_RETRIEVAL: 'MCP_KNOWLEDGE_RETRIEVAL',
@@ -81,7 +83,7 @@ export const TOOL_IGNORE_REASON = {
 /** 子会话未通过归属核验时在 ignoredTools 中使用的固定标识（不计入 observed/recognized 工具）。 */
 export const CHILD_SESSION_DIAGNOSTIC_NAME = 'child_session';
 
-const CALL_STATUSES = new Set<ToolCallStatus>(['SUCCEEDED', 'FAILED', 'INCOMPLETE']);
+const CALL_STATUSES = new Set<ToolCallStatus>(['SUCCEEDED', 'FAILED', 'INCOMPLETE', 'OMITTED']);
 const RECOGNITION_STATUSES = new Set<QueryRecognitionStatus>(['YES', 'NO', 'UNKNOWN']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -144,6 +146,35 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
   }
 }
 
+function isKeyCallRecord(item: ToolCallDiagnostic): boolean {
+  return item.queryRecognized === 'YES' || item.status === 'FAILED' ||
+    item.verdict === 'QUERY_RECOGNIZED' || item.verdict === TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED;
+}
+
+/**
+ * R16-10：在长度预算内优先保留关键查询与失败记录，并显式写入省略条数提示，
+ * 避免前面大量文件读取记录把真正查询调用挤出诊断明细。
+ */
+function selectCallRecords(records: readonly ToolCallDiagnostic[], maxItems: number): ToolCallDiagnostic[] {
+  const clip = (item: ToolCallDiagnostic): ToolCallDiagnostic => ({
+    seq: item.seq, tool: item.tool.slice(0, 32), status: item.status,
+    queryRecognized: item.queryRecognized, verdict: item.verdict.slice(0, 36),
+  });
+  if (records.length <= maxItems) return records.map(clip);
+  const slots = Math.max(1, maxItems - 1);
+  const keyItems = records.filter(isKeyCallRecord);
+  const otherItems = records.filter(item => !isKeyCallRecord(item));
+  const chosen = keyItems.length >= slots
+    ? keyItems.slice(-slots)
+    : [...keyItems, ...otherItems.slice(-(slots - keyItems.length))];
+  chosen.sort((a, b) => a.seq - b.seq);
+  const omitted = records.length - chosen.length;
+  return [
+    {seq: 0, tool: 'omitted', status: 'OMITTED', queryRecognized: 'UNKNOWN', verdict: `OMITTED_CALLS:${omitted}`},
+    ...chosen.map(clip),
+  ];
+}
+
 /**
  * 序列化查询证据诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
  * 避免 appendEvent 的 1024 字符截断把诊断 JSON 切成半截。
@@ -152,6 +183,8 @@ export function serializeQueryEvidenceDiagnostics(
   diagnostics: QueryEvidenceDiagnostics,
   limit = 960,
 ): string {
+  const sourceCalls = diagnostics.callRecords ?? [];
+  let callCap = Math.min(sourceCalls.length, 12);
   const compact: QueryEvidenceDiagnostics = {
     observedTools: diagnostics.observedTools.slice(0, 20).map(name => name.slice(0, 48)),
     successfulTools: diagnostics.successfulTools.slice(0, 20).map(name => name.slice(0, 48)),
@@ -163,22 +196,13 @@ export function serializeQueryEvidenceDiagnostics(
     evidenceSource: diagnostics.evidenceSource,
     evidenceCount: diagnostics.evidenceCount,
     rejectionReason: diagnostics.rejectionReason,
-    ...(diagnostics.callRecords?.length
-      ? {
-        callRecords: diagnostics.callRecords.slice(0, 12).map(item => ({
-          seq: item.seq,
-          tool: item.tool.slice(0, 32),
-          status: item.status,
-          queryRecognized: item.queryRecognized,
-          verdict: item.verdict.slice(0, 36),
-        })),
-      }
-      : {}),
+    ...(callCap > 0 ? {callRecords: selectCallRecords(sourceCalls, callCap)} : {}),
   };
   let text = JSON.stringify(compact);
   while (text.length > limit) {
-    if (compact.callRecords && compact.callRecords.length > 4) {
-      compact.callRecords = compact.callRecords.slice(-Math.ceil(compact.callRecords.length / 2));
+    if (compact.callRecords && callCap > 2) {
+      callCap = Math.max(2, Math.floor(callCap / 2));
+      compact.callRecords = selectCallRecords(sourceCalls, callCap);
     } else if (compact.callRecords) {
       delete compact.callRecords;
     } else if (compact.ignoredTools.length > 4) {

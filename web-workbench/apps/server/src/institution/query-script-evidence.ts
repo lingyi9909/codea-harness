@@ -11,6 +11,7 @@ import {
   isDirectoryOrEnvSegment,
   isRecognizedScriptSegment,
   isStaticNeutralEcho,
+  matchRequiredScriptSegment,
   matchScriptSegment,
   type CommandSourceClass,
   type ConfiguredQueryScriptRule,
@@ -257,7 +258,7 @@ function classifyNonQueryReason(
   return TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED;
 }
 
-/** 快速判断命令是否包含已识别查询脚本（供失败调用的 R16-5 诊断准确区分查询脚本识别状态）。 */
+/** 判断命令是否包含已识别查询脚本（供失败调用的 R16-5 诊断）。 */
 export function shellCommandRecognizesQueryScript(
   command: string,
   policy: ShellScriptPolicy,
@@ -265,8 +266,22 @@ export function shellCommandRecognizesQueryScript(
   const trimmed = command.trim();
   if (!trimmed) return 'UNKNOWN';
   const {segments} = parseShellCommand(trimmed);
-  if (!segments.length) return 'UNKNOWN';
-  return segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'NO';
+  return segments.length
+    ? (segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'NO')
+    : 'UNKNOWN';
+}
+
+/** 识别命令中命中的显式配置必要步骤脚本标识（R16-8）。 */
+export function matchRequiredShellScript(
+  command: string,
+  requiredIdentifiers: readonly string[] | undefined,
+): string | undefined {
+  if (!requiredIdentifiers?.length || !command.trim()) return undefined;
+  for (const segment of parseShellCommand(command.trim()).segments) {
+    const hit = matchRequiredScriptSegment(segment.tokens, requiredIdentifiers);
+    if (hit) return hit;
+  }
+  return undefined;
 }
 
 export function classifyShellQueryCommand(
@@ -275,6 +290,16 @@ export function classifyShellQueryCommand(
 ): ShellClassification {
   const command = input.command.trim();
   if (!command) {
+    // R16-9：即使快照缺失命令入参，也必须先检查明确失败与截断否决，避免覆盖判断漏掉权威失败。
+    const output = assessScriptOutput(input.outputText, {truncated: input.outputTruncated});
+    if (output.kind === 'EXPLICIT_FAILURE') {
+      return {succeeded: false, isQuery: false, queryRecognized: 'UNKNOWN',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+    }
+    if (output.kind === 'TRUNCATED_UNVERIFIED') {
+      return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
+        reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
+    }
     return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
       reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED};
   }

@@ -130,16 +130,12 @@ function configuredFieldsKind(
   return null;
 }
 
-function envelopeVerdict(
-  obj: Record<string, unknown>,
-  contracts?: readonly ScriptFieldContract[],
-): Verdict | null {
+function envelopeVerdict(obj: Record<string, unknown>): Verdict | null {
   const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
-  const hasPayload = BUSINESS_KEYS.some(key => obj[key] !== undefined && obj[key] !== null) ||
-    configuredFieldsKind(obj, contracts) !== null;
+  // R16-6：顶层显式错误（非空字符串或非空对象）优先否决，不得被 total_logs:0 等配置字段覆盖。
   if (obj.success === false || obj.ok === false || FAIL_STATUS.has(status) ||
-    (typeof obj.error === 'string' && obj.error.trim() !== '' && !hasPayload) ||
-    (isRecord(obj.error) && Object.keys(obj.error).length > 0 && !hasPayload)) return 'FAILURE';
+    (typeof obj.error === 'string' && obj.error.trim() !== '') ||
+    (isRecord(obj.error) && Object.keys(obj.error).length > 0)) return 'FAILURE';
   if (obj.queryExecuted === false || obj.skipped === true || obj.querySkipped === true) return 'NOT_EXECUTED';
   if (PROGRESS_STATUS.has(status) && !businessArray(obj)?.length) return 'PROGRESS';
   if (obj.success === true || obj.ok === true || OK_STATUS.has(status)) return 'SUCCESS';
@@ -320,7 +316,9 @@ export function assessScriptOutput(
   outputText: string | undefined,
   options: {truncated?: boolean; resultFields?: readonly ScriptFieldContract[]} = {},
 ): ScriptOutputAssessment {
-  if (!outputText || !outputText.trim()) return {kind: 'NO_OUTPUT'};
+  if (!outputText || !outputText.trim()) {
+    return {kind: options.truncated ? 'TRUNCATED_UNVERIFIED' : 'NO_OUTPUT'};
+  }
   const {regions, headCut} = buildRegions(outputText);
   const lastRegion = regions[regions.length - 1];
   let lastEnvelope: EffectiveResult | undefined;
@@ -328,10 +326,14 @@ export function assessScriptOutput(
   let lastEffectiveEnd = -1;
   let hasExplicitFailure = false;
   let lastFailureStart = -1;
+  let jsonDeclaredTruncated = false;
 
   for (const item of extractJsonCandidates(outputText)) {
     if (isRecord(item.value)) {
-      const verdict = envelopeVerdict(item.value, options.resultFields);
+      if (item.standalone && (item.value.truncated === true || item.value.outputTruncated === true)) {
+        jsonDeclaredTruncated = true;
+      }
+      const verdict = envelopeVerdict(item.value);
       if (verdict === 'FAILURE') {
         hasExplicitFailure = true;
         lastFailureStart = item.start;
@@ -381,8 +383,13 @@ export function assessScriptOutput(
     finalKind = lastBusiness.businessKind ?? null;
   }
   if (finalKind === 'EXPLICIT_FAILURE') return {kind: finalKind, ...meta};
-  if (assessOutputTruncation(outputText, options, lastRegion, lastEffectiveEndInRegion, headCut)
-    .finalResultUnverifiable) {
+  if (assessOutputTruncation(
+    outputText,
+    {truncated: Boolean(options.truncated || jsonDeclaredTruncated)},
+    lastRegion,
+    lastEffectiveEndInRegion,
+    headCut,
+  ).finalResultUnverifiable) {
     return {kind: 'TRUNCATED_UNVERIFIED', ...meta};
   }
   return {kind: finalKind ?? assessPlainText(outputText), ...meta};

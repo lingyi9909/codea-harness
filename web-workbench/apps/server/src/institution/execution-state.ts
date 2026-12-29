@@ -402,6 +402,7 @@ export class InstitutionExecutionState {
     const parsedContract = final ? parseBusinessContract(final.answer) : null;
     const evidence = finalizeEvidence({
       hasCompletedQueryTool: toolSummary.hasCompletedQueryTool,
+      hasFailedRequiredStep: toolSummary.hasFailedRequiredStep,
       queryToolNames: toolSummary.queryToolNames,
       hasStructuredResult: false,
       noMatchConfirmed: false,
@@ -424,7 +425,15 @@ export class InstitutionExecutionState {
       return this.decide(failure);
     }
     if (this.terminal?.verdict === 'SUCCEEDED') {
-      return this.toAssessment(this.terminal);
+      return evidence.hasFailedRequiredStep
+        ? this.decide({
+          verdict: EXECUTION_VERDICT.FAILED,
+          errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
+          reason: 'REQUIRED_STEP_FAILED',
+          answer: final?.answer,
+          evidence,
+        })
+        : this.toAssessment(this.terminal);
     }
 
     // idleOutcome === 'succeeded' 已在上方写入 roundSucceeded，此处只检查一次。
@@ -519,6 +528,16 @@ export class InstitutionExecutionState {
     businessOutcome?: string,
     contract?: BusinessContract | null,
   ): OutcomeAssessment {
+    if (evidence.hasFailedRequiredStep) {
+      // R16-8：显式配置的必要步骤最终失败且未恢复，按实际执行状态直接阻断成功，不依赖自然语言措辞。
+      return this.decide({
+        verdict: EXECUTION_VERDICT.FAILED,
+        errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
+        reason: 'REQUIRED_STEP_FAILED',
+        answer,
+        evidence,
+      });
+    }
     if (!answer) {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,

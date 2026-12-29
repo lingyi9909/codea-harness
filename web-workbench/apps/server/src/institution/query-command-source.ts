@@ -107,10 +107,16 @@ function pythonScriptArg(entry: readonly string[]): {kind: 'script' | 'module'; 
   return null;
 }
 
+function matchesScriptArg(scriptArg: {kind: 'script' | 'module'; value: string}, identifier: string): boolean {
+  return scriptArg.kind === 'module'
+    ? identifier.replace(/\\/g, '/').toLowerCase() === scriptArg.value.toLowerCase()
+    : matchesOneIdentifier(scriptArg.value, identifier);
+}
+
 /**
- * 统一识别单段查询命令（R16-2）：
- * - 优先匹配显式配置规则（scriptRules / scriptIdentifiers / shellCommandPrefixes），返回 CONFIGURED 及对应字段声明；
- * - 其次匹配名称推测的疑似查询脚本，返回 INFERRED（采用更严格的默认输出契约）。
+ * 统一识别单段查询命令（R16-2 / R16-7）：
+ * - 已显式配置可信查询脚本时，Python 脚本严格限定在已配置范围，不凭脚本名猜测冒充查询；
+ * - 未显式配置时保留名称推测的向后兼容能力；显式命令前缀能力始终保留。
  */
 export function matchScriptSegment(
   tokens: readonly string[],
@@ -124,19 +130,17 @@ export function matchScriptSegment(
     const rules = policy.scriptRules?.length
       ? policy.scriptRules
       : policy.scriptIdentifiers.map(identifier => ({identifier, resultFields: []}));
-    const matchedFields: ScriptFieldContract[] = [];
-    let matchedConfigured = false;
-    for (const rule of rules) {
-      const hit = scriptArg.kind === 'module'
-        ? rule.identifier.replace(/\\/g, '/').toLowerCase() === scriptArg.value.toLowerCase()
-        : matchesOneIdentifier(scriptArg.value, rule.identifier);
-      if (hit) {
-        matchedConfigured = true;
-        matchedFields.push(...rule.resultFields);
+    if (rules.length) {
+      const matchedFields: ScriptFieldContract[] = [];
+      let matched = false;
+      for (const rule of rules) {
+        if (matchesScriptArg(scriptArg, rule.identifier)) {
+          matched = true;
+          matchedFields.push(...rule.resultFields);
+        }
       }
-    }
-    if (matchedConfigured) return {kind: 'CONFIGURED', resultFields: matchedFields};
-    if (scriptArg.kind === 'script' &&
+      if (matched) return {kind: 'CONFIGURED', resultFields: matchedFields};
+    } else if (scriptArg.kind === 'script' &&
       hasQueryScriptName(scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '')) {
       return {kind: 'INFERRED'};
     }
@@ -147,6 +151,19 @@ export function matchScriptSegment(
       parts.every((part, index) => entry[index] === part);
   });
   return prefixMatched ? {kind: 'CONFIGURED', resultFields: []} : null;
+}
+
+/** 识别单段命令是否命中显式配置的必要步骤脚本（R16-8，复用同一入口解析逻辑）。 */
+export function matchRequiredScriptSegment(
+  tokens: readonly string[],
+  requiredIdentifiers: readonly string[],
+): string | null {
+  if (!requiredIdentifiers.length || !tokens.length || tokens.includes('--help') || tokens.includes('-h')) {
+    return null;
+  }
+  const scriptArg = pythonScriptArg(commandEntry(tokens));
+  if (!scriptArg) return null;
+  return requiredIdentifiers.find(id => matchesScriptArg(scriptArg, id)) ?? null;
 }
 
 /** 单段命令是否为已识别查询脚本（执行分析与来源分析共用）。 */

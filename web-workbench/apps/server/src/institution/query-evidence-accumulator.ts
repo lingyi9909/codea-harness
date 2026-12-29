@@ -34,9 +34,10 @@ type RecordEntry = {
   priority: number;
   classification: ToolClassification;
   source: EvidenceSource;
-  /** 仅记录是否具备非空入参与输出（布尔标记，不保存原文），用于 R16-4 防信息缺失覆盖。 */
+  /** 仅记录布尔标记（不保存原文），用于 R16-4 / R16-9 区分单纯缺失与明确否决。 */
   hasInput: boolean;
   hasOutput: boolean;
+  hasVeto: boolean;
 };
 
 const SOURCE_PRIORITY: Record<EvidenceSource, number> = {
@@ -47,6 +48,8 @@ const SOURCE_PRIORITY: Record<EvidenceSource, number> = {
 
 export type QueryEvidenceSummary = {
   hasCompletedQueryTool: boolean;
+  /** R16-8：存在显式配置的必要步骤脚本执行失败且后续未成功恢复。 */
+  hasFailedRequiredStep: boolean;
   queryToolNames: string[];
   diagnostics: QueryEvidenceDiagnostics;
 };
@@ -60,13 +63,13 @@ function hasMeaningfulInput(input: unknown): boolean {
 }
 
 /**
- * R16-4 合并规则：判断是否用新来源（如 SNAPSHOT）覆盖已有同 callId 观测（如 EVENT）。
- * - 明确失败、非零退出、脚本失败信封、截断、分支/归属不明等权威否决始终覆盖；
- * - 只有当已有记录已核验为有效查询证据，而新来源仅因信息缺失（缺 input/output 或未完成中间态）
- *   才无法通过时，才保留已有有效证据，避免快照缺字段误丢证据。
+ * R16-4 / R16-9 合并规则：判断是否用新来源（如 SNAPSHOT）覆盖已有同 callId 观测（如 EVENT）。
+ * - 明确失败、非零退出、脚本失败信封、截断等权威否决（hasVeto）无论是否缺入参均始终覆盖；
+ * - 仅当已有记录为有效查询证据，且新来源单纯因信息缺失（无否决信号）未能识别时，才保留已有有效证据。
  */
 function shouldPreferIncoming(existing: RecordEntry, incoming: RecordEntry): boolean {
   if (incoming.priority < existing.priority) return false;
+  if (incoming.hasVeto) return true;
   if (existing.classification.isQuery && !incoming.classification.isQuery) {
     const reason = incoming.classification.reason;
     const incompleteSnapshot =
@@ -112,13 +115,19 @@ export class ToolEvidenceAccumulator {
   }
 
   private makeEntry(observation: ToolObservation, scope = ''): RecordEntry {
+    const classification = classifyToolObservation(observation, this.policy);
+    const hasVeto = Boolean(observation.outputTruncated) ||
+      classification.statusKind === 'FAILED' ||
+      classification.reason === TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED ||
+      classification.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED;
     return {
       key: ToolEvidenceAccumulator.keyOf(observation, scope),
       priority: SOURCE_PRIORITY[observation.source],
-      classification: classifyToolObservation(observation, this.policy),
+      classification,
       source: observation.source,
       hasInput: hasMeaningfulInput(observation.input),
       hasOutput: Boolean(observation.outputText?.trim()),
+      hasVeto,
     };
   }
 
@@ -191,7 +200,10 @@ export class ToolEvidenceAccumulator {
       if (existing) {
         existing.sources.add(incoming.source);
         if (shouldPreferIncoming(existing.entry, incoming)) {
-          existing.entry = incoming;
+          const stepId = incoming.classification.requiredStepId ?? existing.entry.classification.requiredStepId;
+          existing.entry = stepId && !incoming.classification.requiredStepId
+            ? {...incoming, classification: {...incoming.classification, requiredStepId: stepId}}
+            : incoming;
         }
       } else {
         merged.set(incoming.key, {entry: incoming, sources: new Set([incoming.source])});
@@ -207,12 +219,20 @@ export class ToolEvidenceAccumulator {
     const ignoredMap = new Map<string, IgnoredToolDiagnostic>();
     const sources = new Set<EvidenceSource>();
     const callRecords: ToolCallDiagnostic[] = [];
+    const requiredStepOutcome = new Map<string, boolean>();
     let evidenceCount = 0;
 
     for (const {entry, sources: entrySources} of merged.values()) {
       const {classification} = entry;
       observed.add(classification.toolName);
       if (classification.succeeded) successful.add(classification.toolName);
+      if (classification.requiredStepId) {
+        if (classification.statusKind === 'SUCCEEDED') {
+          requiredStepOutcome.set(classification.requiredStepId, true);
+        } else if (classification.statusKind === 'FAILED' || !requiredStepOutcome.has(classification.requiredStepId)) {
+          requiredStepOutcome.set(classification.requiredStepId, false);
+        }
+      }
       callRecords.push({
         seq: callRecords.length + 1,
         tool: classification.toolName,
@@ -239,9 +259,11 @@ export class ToolEvidenceAccumulator {
       }
     }
 
+    const hasFailedRequiredStep = [...requiredStepOutcome.values()].some(ok => !ok);
     const evidenceSource = (['EVENT', 'SNAPSHOT', 'SUBAGENT'] as const).filter(src => sources.has(src));
     return {
       hasCompletedQueryTool: evidenceCount > 0,
+      hasFailedRequiredStep,
       queryToolNames: [...recognized].sort(),
       diagnostics: {
         observedTools: [...observed].sort(),
@@ -250,7 +272,9 @@ export class ToolEvidenceAccumulator {
         ignoredTools: [...ignoredMap.values()],
         evidenceSource,
         evidenceCount,
-        rejectionReason: evidenceCount > 0 ? 'NONE' : 'QUERY_EVIDENCE_MISSING',
+        rejectionReason: hasFailedRequiredStep
+          ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED
+          : (evidenceCount > 0 ? 'NONE' : 'QUERY_EVIDENCE_MISSING'),
         ...(callRecords.length ? {callRecords} : {}),
       },
     };
