@@ -25,6 +25,8 @@ export type ChildSessionMessages = {
   createdAt?: number;
   directory?: string;
   messages: readonly SnapshotMessage[];
+  /** R16-11：记录子会话消息列表的原始排序（message.list 使用 order:'desc'）。 */
+  messageOrder?: 'desc' | 'asc';
 };
 
 export type ChildRejectReason =
@@ -227,6 +229,7 @@ export async function readVerifiedChildMessages(
           ...(typeof child.time?.created === 'number' ? {createdAt: child.time.created} : {}),
           ...(typeof child.location?.directory === 'string' ? {directory: child.location.directory} : {}),
           messages,
+          messageOrder: 'desc',
         });
       } catch {
         // 单个子会话消息读取失败不影响其他子会话或主会话证据。

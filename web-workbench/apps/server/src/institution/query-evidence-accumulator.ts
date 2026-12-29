@@ -1,18 +1,19 @@
 /**
- * 查询证据聚合器：按工具调用 ID 与事件来源聚合业务查询证据。
+ * 查询证据聚合器：按工具调用 ID、真实执行顺序与事件来源聚合业务查询证据。
  *
  * 职责：
  * - 按调用归属合并 EVENT（原生事件）、SNAPSHOT（主会话快照）、SUBAGENT（已验证子会话快照）三种来源；
- * - R16-3/R16-4：按 callId 独立判断；同一 callId 在事件流已取得可核验有效证据后，
- *   后续快照仅因信息缺失（缺 input/output 或仍在 running）不得抹掉已核验有效证据；
- *   但快照携带明确失败、非零退出、截断、来源不明或完整非查询输出时，仍以权威结果覆盖；
- * - R16-5：在汇总七字段的同时，按调用顺序输出脱敏的 callRecords 诊断明细。
+ * - R16-4 / R16-9：同一 callId 下单纯信息缺失不抹掉事件流有效证据，明确失败/非零退出/截断优先否决；
+ * - R16-11：数据来源优先级与执行时间顺序完全解耦；快照消息按真实时间及 order:'desc' 顺序还原，
+ *   同一消息内保留原始工具调用顺序，确保必要步骤跨消息重试判定与 callRecords 顺序一致；
+ * - R16-8 / R16-12：区分必要步骤执行失败、必要步骤缺失与重试恢复，并识别全量空结果以支持无数据提前结束。
  *
  * 安全边界：只聚合分类结果与固定工具名/枚举/原因码，不保存也不输出 input/output 原文。
  */
 import type {SnapshotMessage} from './result-evidence.ts';
 import {
   CHILD_SESSION_DIAGNOSTIC_NAME,
+  REQUIRED_STEP_DIAGNOSTIC_NAME,
   TOOL_IGNORE_REASON,
   type EvidenceSource,
   type IgnoredToolDiagnostic,
@@ -29,8 +30,11 @@ import {
   type ToolObservation,
 } from './query-evidence-policy.ts';
 
+export type MessageOrder = 'desc' | 'asc';
+
 type RecordEntry = {
   key: string;
+  scope: string;
   priority: number;
   classification: ToolClassification;
   source: EvidenceSource;
@@ -38,6 +42,11 @@ type RecordEntry = {
   hasInput: boolean;
   hasOutput: boolean;
   hasVeto: boolean;
+  /** R16-11：真实执行顺序键，与数据来源优先级解耦。 */
+  orderTime?: number;
+  orderMsg: number;
+  orderPart: number;
+  orderSeq: number;
 };
 
 const SOURCE_PRIORITY: Record<EvidenceSource, number> = {
@@ -50,6 +59,10 @@ export type QueryEvidenceSummary = {
   hasCompletedQueryTool: boolean;
   /** R16-8：存在显式配置的必要步骤脚本执行失败且后续未成功恢复。 */
   hasFailedRequiredStep: boolean;
+  /** R16-12：存在显式配置的必要步骤脚本在本轮完全未找到调用记录。 */
+  hasMissingRequiredStep: boolean;
+  /** R16-12：本轮所有有效查询证据均为结构化空结果（用于无数据允许提前结束判定）。 */
+  allQueryResultsEmpty: boolean;
   queryToolNames: string[];
   diagnostics: QueryEvidenceDiagnostics;
 };
@@ -60,6 +73,47 @@ function hasMeaningfulInput(input: unknown): boolean {
     return Object.keys(input as Record<string, unknown>).length > 0;
   }
   return false;
+}
+
+function messageTimestamp(message: SnapshotMessage): number | undefined {
+  if (typeof message.time?.created === 'number' && Number.isFinite(message.time.created)) {
+    return message.time.created;
+  }
+  if (typeof message.time?.completed === 'number' && Number.isFinite(message.time.completed)) {
+    return message.time.completed;
+  }
+  return undefined;
+}
+
+/**
+ * R16-11：按真实执行先后排列快照消息（仅用于证据提取，绝不改写原消息列表）：
+ * - 优先按消息创建/完成时间升序；
+ * - 同毫秒或缺少时间戳时，order='desc' 按原下标倒序还原先后，order='asc' 保持原顺序。
+ */
+function chronologicalMessages(
+  messages: readonly SnapshotMessage[],
+  order: MessageOrder = 'asc',
+): Array<{message: SnapshotMessage; msgIndex: number; timestamp?: number}> {
+  return messages
+    .map((message, index) => ({message, index, timestamp: messageTimestamp(message)}))
+    .sort((a, b) => {
+      if (a.timestamp !== undefined && b.timestamp !== undefined && a.timestamp !== b.timestamp) {
+        return a.timestamp - b.timestamp;
+      }
+      return order === 'desc' ? b.index - a.index : a.index - b.index;
+    })
+    .map((item, msgIndex) => ({message: item.message, msgIndex, timestamp: item.timestamp}));
+}
+
+function compareEntryOrder(a: RecordEntry, b: RecordEntry): number {
+  if (a.orderTime !== undefined && b.orderTime !== undefined && a.orderTime !== b.orderTime) {
+    return a.orderTime - b.orderTime;
+  }
+  if (a.scope === b.scope && a.orderMsg >= 0 && b.orderMsg >= 0) {
+    if (a.orderMsg !== b.orderMsg) return a.orderMsg - b.orderMsg;
+    if (a.orderPart !== b.orderPart) return a.orderPart - b.orderPart;
+  }
+  return a.orderSeq - b.orderSeq;
 }
 
 /**
@@ -82,6 +136,25 @@ function shouldPreferIncoming(existing: RecordEntry, incoming: RecordEntry): boo
   return true;
 }
 
+/** 合并同 callId 的数据权威与真实执行顺序（数据来源优先级绝不改写先后顺序）。 */
+function mergeSameCallEntry(existing: RecordEntry, incoming: RecordEntry): RecordEntry {
+  const chosen = shouldPreferIncoming(existing, incoming) ? incoming : existing;
+  const stepId = chosen.classification.requiredStepId ??
+    incoming.classification.requiredStepId ?? existing.classification.requiredStepId;
+  const snapshotPos = incoming.orderMsg >= 0 ? incoming : (existing.orderMsg >= 0 ? existing : undefined);
+  const orderTime = snapshotPos?.orderTime ?? incoming.orderTime ?? existing.orderTime;
+  return {
+    ...chosen,
+    classification: stepId && !chosen.classification.requiredStepId
+      ? {...chosen.classification, requiredStepId: stepId}
+      : chosen.classification,
+    orderTime,
+    orderMsg: snapshotPos?.orderMsg ?? chosen.orderMsg,
+    orderPart: snapshotPos?.orderPart ?? chosen.orderPart,
+    orderSeq: Math.min(existing.orderSeq, incoming.orderSeq),
+  };
+}
+
 /** 单轮工具证据聚合器：合并事件流、主会话快照与已验证子会话快照。 */
 export class ToolEvidenceAccumulator {
   private readonly policy: QueryEvidencePolicy;
@@ -90,6 +163,7 @@ export class ToolEvidenceAccumulator {
   private subagentRecords = new Map<string, RecordEntry>();
   /** 非单个工具维度的拒绝原因（如子会话目录/归属/轮次不符），统一在 ignoredTools 中可追踪。 */
   private contextRejections = new Set<string>();
+  private seqCounter = 0;
 
   constructor(policy: QueryEvidencePolicy = defaultQueryEvidencePolicy()) {
     this.policy = policy;
@@ -100,6 +174,7 @@ export class ToolEvidenceAccumulator {
     this.snapshotRecords.clear();
     this.subagentRecords.clear();
     this.contextRejections.clear();
+    this.seqCounter = 0;
   }
 
   /** 设置本轮上下文级拒绝原因（由状态机基于统一归属核验结果写入，每次快照重建覆盖）。 */
@@ -114,7 +189,11 @@ export class ToolEvidenceAccumulator {
     return id ? `${prefix}id:${id}` : `${prefix}name:${name}`;
   }
 
-  private makeEntry(observation: ToolObservation, scope = ''): RecordEntry {
+  private makeEntry(
+    observation: ToolObservation,
+    scope = '',
+    position: {time?: number; msgIndex?: number; partIndex?: number} = {},
+  ): RecordEntry {
     const classification = classifyToolObservation(observation, this.policy);
     const hasVeto = Boolean(observation.outputTruncated) ||
       classification.statusKind === 'FAILED' ||
@@ -122,12 +201,17 @@ export class ToolEvidenceAccumulator {
       classification.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED;
     return {
       key: ToolEvidenceAccumulator.keyOf(observation, scope),
+      scope,
       priority: SOURCE_PRIORITY[observation.source],
       classification,
       source: observation.source,
       hasInput: hasMeaningfulInput(observation.input),
       hasOutput: Boolean(observation.outputText?.trim()),
       hasVeto,
+      orderTime: position.time ?? observation.observedAt,
+      orderMsg: position.msgIndex ?? -1,
+      orderPart: position.partIndex ?? -1,
+      orderSeq: ++this.seqCounter,
     };
   }
 
@@ -135,54 +219,66 @@ export class ToolEvidenceAccumulator {
     const entry = this.makeEntry(observation, scope);
     entry.priority = SOURCE_PRIORITY.EVENT;
     const previous = this.eventRecords.get(entry.key);
-    // 同一调用先有完整成功事件，后续收到无入参的重复事件时，保留已核验结果；
-    // 明确的失败、截断或分支/来源否决仍直接覆盖。
-    if (previous && !shouldPreferIncoming(previous, entry)) {
-      return;
-    }
-    this.eventRecords.set(entry.key, entry);
+    this.eventRecords.set(entry.key, previous ? mergeSameCallEntry(previous, entry) : entry);
   }
 
-  /** 重建主会话快照观测；投递基线之前或明显早于投递时间的 assistant 消息一律排除。 */
+  /** 重建主会话快照观测；按真实执行先后提取工具调用，不改写传入的 messages 列表。 */
   recordSnapshot(
     messages: readonly SnapshotMessage[],
     baselineMessageIds: ReadonlySet<string>,
     submittedAt?: number,
     timeSkewMs = 2000,
+    messageOrder: MessageOrder = 'asc',
   ): void {
     const next = new Map<string, RecordEntry>();
-    for (const message of messages) {
+    for (const {message, msgIndex, timestamp} of chronologicalMessages(messages, messageOrder)) {
       if (message.type !== 'assistant' || (message.id && baselineMessageIds.has(message.id)) ||
         (submittedAt !== undefined && typeof message.time?.created === 'number' &&
           message.time.created < submittedAt - timeSkewMs)) {
         continue;
       }
-      for (const part of message.content ?? []) {
+      const parts = message.content ?? [];
+      for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+        const part = parts[partIndex];
         if (part.type !== 'tool') continue;
-        const entry = this.makeEntry(observationFromToolPart(part, 'SNAPSHOT'));
-        next.set(entry.key, entry);
+        const entry = this.makeEntry(
+          observationFromToolPart(part, 'SNAPSHOT'),
+          '',
+          {time: timestamp, msgIndex, partIndex},
+        );
+        const previous = next.get(entry.key);
+        next.set(entry.key, previous ? mergeSameCallEntry(previous, entry) : entry);
       }
     }
     this.snapshotRecords = next;
   }
 
-  /** 追加某个已验证子会话的快照观测；只归属本子会话消息且只采纳投递后时间窗内的消息。 */
+  /** 追加某个已验证子会话的快照观测；按真实执行先后提取并只采纳投递后时间窗内的消息。 */
   recordSubagentSnapshot(
     childSessionID: string,
     messages: readonly SnapshotMessage[],
     submittedAt: number,
     timeSkewMs: number,
+    messageOrder: MessageOrder = 'asc',
   ): void {
-    for (const message of messages) {
+    const scope = `sub:${childSessionID}`;
+    for (const {message, msgIndex, timestamp} of chronologicalMessages(messages, messageOrder)) {
       if (message.type !== 'assistant' ||
         (typeof message.time?.created === 'number' &&
           message.time.created < submittedAt - timeSkewMs)) {
         continue;
       }
-      for (const part of message.content ?? []) {
+      const parts = message.content ?? [];
+      for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+        const part = parts[partIndex];
         if (part.type !== 'tool') continue;
-        const entry = this.makeEntry(observationFromToolPart(part, 'SUBAGENT'), `sub:${childSessionID}`);
-        this.subagentRecords.set(entry.key, entry);
+        const entry = this.makeEntry(
+          observationFromToolPart(part, 'SUBAGENT'),
+          scope,
+          {time: timestamp, msgIndex, partIndex},
+        );
+        const previous = this.subagentRecords.get(entry.key);
+        this.subagentRecords.set(entry.key, previous ? mergeSameCallEntry(previous, entry) : entry);
       }
     }
   }
@@ -192,19 +288,14 @@ export class ToolEvidenceAccumulator {
     this.subagentRecords = new Map();
   }
 
-  /** 汇总去重后的证据、R14-3 七字段与 R16-5 按调用诊断明细。 */
+  /** 汇总去重后的证据、R14-3 七字段与 R16-5/R16-11 按真实调用顺序排列的诊断明细。 */
   summarize(): QueryEvidenceSummary {
     const merged = new Map<string, {entry: RecordEntry; sources: Set<EvidenceSource>}>();
     const mergeEntry = (incoming: RecordEntry) => {
       const existing = merged.get(incoming.key);
       if (existing) {
         existing.sources.add(incoming.source);
-        if (shouldPreferIncoming(existing.entry, incoming)) {
-          const stepId = incoming.classification.requiredStepId ?? existing.entry.classification.requiredStepId;
-          existing.entry = stepId && !incoming.classification.requiredStepId
-            ? {...incoming, classification: {...incoming.classification, requiredStepId: stepId}}
-            : incoming;
-        }
+        existing.entry = mergeSameCallEntry(existing.entry, incoming);
       } else {
         merged.set(incoming.key, {entry: incoming, sources: new Set([incoming.source])});
       }
@@ -212,6 +303,8 @@ export class ToolEvidenceAccumulator {
     for (const entry of this.eventRecords.values()) mergeEntry(entry);
     for (const entry of this.snapshotRecords.values()) mergeEntry(entry);
     for (const entry of this.subagentRecords.values()) mergeEntry(entry);
+
+    const ordered = [...merged.values()].sort((a, b) => compareEntryOrder(a.entry, b.entry));
 
     const observed = new Set<string>();
     const successful = new Set<string>();
@@ -221,8 +314,9 @@ export class ToolEvidenceAccumulator {
     const callRecords: ToolCallDiagnostic[] = [];
     const requiredStepOutcome = new Map<string, boolean>();
     let evidenceCount = 0;
+    let emptyQueryCount = 0;
 
-    for (const {entry, sources: entrySources} of merged.values()) {
+    for (const {entry, sources: entrySources} of ordered) {
       const {classification} = entry;
       observed.add(classification.toolName);
       if (classification.succeeded) successful.add(classification.toolName);
@@ -242,6 +336,7 @@ export class ToolEvidenceAccumulator {
       });
       if (classification.isQuery) {
         evidenceCount++;
+        if (classification.isEmptyQueryResult) emptyQueryCount++;
         recognized.add(classification.toolName);
         for (const src of entrySources) sources.add(src);
       } else {
@@ -259,11 +354,33 @@ export class ToolEvidenceAccumulator {
       }
     }
 
+    const requiredIds = this.policy.requiredScriptIdentifiers ?? [];
     const hasFailedRequiredStep = [...requiredStepOutcome.values()].some(ok => !ok);
+    const hasMissingRequiredStep = requiredIds.some(id => !requiredStepOutcome.has(id));
+    const allQueryResultsEmpty = evidenceCount > 0 && emptyQueryCount === evidenceCount;
+    const blockMissingInSummary = !hasFailedRequiredStep && evidenceCount > 0 &&
+      hasMissingRequiredStep && !allQueryResultsEmpty;
+    if (blockMissingInSummary) {
+      ignoredMap.set(`${REQUIRED_STEP_DIAGNOSTIC_NAME}:${TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING}`, {
+        name: REQUIRED_STEP_DIAGNOSTIC_NAME,
+        reason: TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING,
+      });
+    }
+
     const evidenceSource = (['EVENT', 'SNAPSHOT', 'SUBAGENT'] as const).filter(src => sources.has(src));
+    const rejectionReason = hasFailedRequiredStep
+      ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED
+      : evidenceCount === 0
+        ? 'QUERY_EVIDENCE_MISSING'
+        : blockMissingInSummary
+          ? TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING
+          : 'NONE';
+
     return {
       hasCompletedQueryTool: evidenceCount > 0,
       hasFailedRequiredStep,
+      hasMissingRequiredStep,
+      allQueryResultsEmpty,
       queryToolNames: [...recognized].sort(),
       diagnostics: {
         observedTools: [...observed].sort(),
@@ -272,9 +389,7 @@ export class ToolEvidenceAccumulator {
         ignoredTools: [...ignoredMap.values()],
         evidenceSource,
         evidenceCount,
-        rejectionReason: hasFailedRequiredStep
-          ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED
-          : (evidenceCount > 0 ? 'NONE' : 'QUERY_EVIDENCE_MISSING'),
+        rejectionReason,
         ...(callRecords.length ? {callRecords} : {}),
       },
     };

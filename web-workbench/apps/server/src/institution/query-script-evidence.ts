@@ -39,6 +39,7 @@ export type {
 export type ShellClassification = {
   succeeded: boolean;
   isQuery: boolean;
+  isEmptyQueryResult?: boolean;
   queryRecognized: QueryRecognitionStatus;
   reason: string;
 };
@@ -175,7 +176,10 @@ function mapOutputToClassification(output: ScriptOutputAssessment): ShellClassif
     case 'EXPLICIT_SUCCESS':
     case 'VERIFIED_BUSINESS_DATA':
     case 'VERIFIED_EMPTY_RESULT':
-      return {succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
+      return {
+        succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED',
+        ...(output.isEmptyResult ? {isEmptyQueryResult: true} : {}),
+      };
     case 'EXPLICIT_FAILURE':
       return {succeeded: false, isQuery: false, queryRecognized: 'YES',
         reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};

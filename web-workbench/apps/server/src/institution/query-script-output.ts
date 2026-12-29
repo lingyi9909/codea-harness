@@ -28,6 +28,8 @@ export type ScriptFieldContract = {
 
 export type ScriptOutputAssessment = {
   kind: ScriptOutputKind;
+  /** R16-12：结构化输出明确表明查得 0 条记录（用于无数据提前结束判定，不依赖自然语言）。 */
+  isEmptyResult?: boolean;
   hasExplicitFailure?: boolean;
   lastFailureStart?: number;
   lastPositiveStart?: number;
@@ -42,7 +44,13 @@ export type JsonCandidate = {
   source: JsonCandidateSource;
 };
 
-type EffectiveResult = {start: number; end: number; verdict?: Verdict; businessKind?: ScriptOutputKind};
+type EffectiveResult = {
+  start: number;
+  end: number;
+  verdict?: Verdict;
+  businessKind?: ScriptOutputKind;
+  emptyPayload?: boolean;
+};
 type Verdict = 'SUCCESS' | 'FAILURE' | 'NOT_EXECUTED' | 'PROGRESS';
 type OutputRegion = {text: string; offset: number};
 
@@ -340,7 +348,13 @@ export function assessScriptOutput(
       }
       if (item.standalone) {
         if (verdict) {
-          lastEnvelope = {start: item.start, end: item.end, verdict};
+          const emptyPayload = verdict === 'SUCCESS' && (
+            businessArray(item.value)?.length === 0 ||
+            item.value.recordCount === 0 ||
+            item.value.total === 0 ||
+            configuredFieldsKind(item.value, options.resultFields) === 'VERIFIED_EMPTY_RESULT'
+          );
+          lastEnvelope = {start: item.start, end: item.end, verdict, emptyPayload};
           lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
         } else {
           const kind = businessObjectKind(item.value, options.resultFields);
@@ -374,13 +388,16 @@ export function assessScriptOutput(
   }
 
   let finalKind: ScriptOutputKind | null = null;
+  let isEmptyResult = false;
   if ((lastEnvelope?.start ?? -1) >= (lastBusiness?.start ?? -1) && lastEnvelope?.verdict) {
     finalKind = {
       FAILURE: 'EXPLICIT_FAILURE', SUCCESS: 'EXPLICIT_SUCCESS',
       NOT_EXECUTED: 'QUERY_NOT_EXECUTED', PROGRESS: 'PROGRESS_ONLY',
     }[lastEnvelope.verdict] as ScriptOutputKind;
+    isEmptyResult = Boolean(lastEnvelope.emptyPayload);
   } else if (lastBusiness && (lastBusiness.start ?? -1) > (lastEnvelope?.start ?? -1)) {
     finalKind = lastBusiness.businessKind ?? null;
+    isEmptyResult = finalKind === 'VERIFIED_EMPTY_RESULT';
   }
   if (finalKind === 'EXPLICIT_FAILURE') return {kind: finalKind, ...meta};
   if (assessOutputTruncation(
@@ -392,5 +409,10 @@ export function assessScriptOutput(
   ).finalResultUnverifiable) {
     return {kind: 'TRUNCATED_UNVERIFIED', ...meta};
   }
-  return {kind: finalKind ?? assessPlainText(outputText), ...meta};
+  const resolvedKind = finalKind ?? assessPlainText(outputText);
+  return {
+    kind: resolvedKind,
+    ...(isEmptyResult || resolvedKind === 'VERIFIED_EMPTY_RESULT' ? {isEmptyResult: true} : {}),
+    ...meta,
+  };
 }

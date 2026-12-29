@@ -54,6 +54,8 @@ export type ToolObservation = {
   outputText?: string;
   outputTruncated?: boolean;
   exitCode?: number | null;
+  /** R16-11：调用所属事件或消息的时间戳（毫秒），仅用于还原真实执行顺序。 */
+  observedAt?: number;
   source: EvidenceSource;
 };
 
@@ -61,6 +63,7 @@ export type ToolClassification = {
   toolName: string;
   succeeded: boolean;
   isQuery: boolean;
+  isEmptyQueryResult?: boolean;
   statusKind: ToolCallStatus;
   queryRecognized: QueryRecognitionStatus;
   reason: string;
@@ -365,6 +368,7 @@ export function observationFromNativeEvent(event: {
   toolOutputText?: string;
   outputTruncated?: boolean;
   exitCode?: number | null;
+  created?: number;
   status: string;
 }, source: EvidenceSource = 'EVENT'): ToolObservation {
   return {
@@ -375,6 +379,7 @@ export function observationFromNativeEvent(event: {
     outputText: event.toolOutputText,
     outputTruncated: event.outputTruncated,
     exitCode: event.exitCode ?? undefined,
+    observedAt: typeof event.created === 'number' && Number.isFinite(event.created) ? event.created : undefined,
     source,
   };
 }

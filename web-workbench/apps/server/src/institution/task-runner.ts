@@ -301,6 +301,7 @@ async function waitForOutcome(
 
     const facts: SnapshotFacts = {
       messages: snapshot.messages,
+      messageOrder: snapshot.messageOrder,
       active: Boolean(snapshot.active[sessionID]),
       inboxCount: snapshot.inboxCount,
       permissions: snapshot.permissions,

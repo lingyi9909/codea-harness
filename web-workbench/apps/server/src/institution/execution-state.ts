@@ -44,7 +44,7 @@ import {
 } from './query-evidence.ts';
 import type {BusinessContract} from './business-contract.ts';
 import {isWithinSceneDirectory} from './child-session-reader.ts';
-import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
+import {REQUIRED_STEP_DIAGNOSTIC_NAME, TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
 
 export type NativeEventInput = {
   id?: string;
@@ -84,6 +84,8 @@ export type PendingPermission = {
 
 export type SnapshotFacts = {
   messages: readonly SnapshotMessage[];
+  /** R16-11：快照消息列表原始顺序（OpenCode message.list 为 'desc'），供聚合器还原调用先后。 */
+  messageOrder?: 'desc' | 'asc';
   active: boolean;
   inboxCount: number;
   permissions: readonly PendingPermission[];
@@ -105,6 +107,7 @@ export type SnapshotFacts = {
     createdAt?: number;
     directory?: string;
     messages: readonly SnapshotMessage[];
+    messageOrder?: 'desc' | 'asc';
   }>;
   /** 宿主读取器已核验并拒绝的子会话原因码（如目录不符、跨轮次），并入诊断可追踪。 */
   childRejections?: readonly string[];
@@ -319,6 +322,7 @@ export class InstitutionExecutionState {
       toolOutputText: event.toolOutputText,
       outputTruncated: event.outputTruncated,
       exitCode: event.exitCode,
+      created: event.created,
       status,
     }, source), scope);
     if (status !== 'running' && pendingKey) {
@@ -349,7 +353,7 @@ export class InstitutionExecutionState {
       message.time.created >= this.baseline!.submittedAt - EVENT_TIME_SKEW_MS);
     // 事件与快照统一走 ToolEvidenceAccumulator：原生事件缺失时由快照补偿，
     // 原生事件先到时提供 input/name，快照到达后按同一 callId 合并去重。
-    this.accumulator.recordSnapshot(roundMessages, baselineIds);
+    this.accumulator.recordSnapshot(roundMessages, baselineIds, undefined, EVENT_TIME_SKEW_MS, facts.messageOrder);
     this.accumulator.beginSubagentRefresh();
     this.childSessionIDs.clear();
     // 状态机对子会话再做一次与读取器相同的场景目录、归属字段与投递时间窗复核（纵深防御）。
@@ -370,7 +374,7 @@ export class InstitutionExecutionState {
       }
       this.childSessionIDs.add(child.sessionID);
       this.accumulator.recordSubagentSnapshot(
-        child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS);
+        child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS, child.messageOrder);
     }
     this.lastChildRejections = [...childRejections];
     this.accumulator.setContextRejections(this.lastChildRejections);
@@ -403,6 +407,8 @@ export class InstitutionExecutionState {
     const evidence = finalizeEvidence({
       hasCompletedQueryTool: toolSummary.hasCompletedQueryTool,
       hasFailedRequiredStep: toolSummary.hasFailedRequiredStep,
+      hasMissingRequiredStep: toolSummary.hasMissingRequiredStep,
+      allQueryResultsEmpty: toolSummary.allQueryResultsEmpty,
       queryToolNames: toolSummary.queryToolNames,
       hasStructuredResult: false,
       noMatchConfirmed: false,
@@ -566,6 +572,32 @@ export class InstitutionExecutionState {
         reason: isStageOnlyReply(answer, contract) ? 'STAGE_ONLY_REPLY' : 'QUERY_EVIDENCE_MISSING',
         answer,
         evidence,
+      });
+    }
+    // R16-12：显式配置的必要步骤完全未调用时不得直接判定成功；
+    // 仅当全部查询证据为明确空结果且结论确认无匹配数据时允许无数据提前结束。
+    const allowEmptyEarlyExit = Boolean(evidence.allQueryResultsEmpty && evidence.noMatchConfirmed);
+    if (evidence.hasMissingRequiredStep && !allowEmptyEarlyExit) {
+      const missingEvidence = evidence.queryEvidence
+        ? {
+          ...evidence,
+          queryEvidence: {
+            ...evidence.queryEvidence,
+            rejectionReason: TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING,
+            ignoredTools: evidence.queryEvidence.ignoredTools.some(
+              item => item.reason === TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING)
+              ? evidence.queryEvidence.ignoredTools
+              : [...evidence.queryEvidence.ignoredTools,
+                {name: REQUIRED_STEP_DIAGNOSTIC_NAME, reason: TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING}],
+          },
+        }
+        : evidence;
+      return this.decide({
+        verdict: EXECUTION_VERDICT.UNKNOWN,
+        errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
+        reason: TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING,
+        answer,
+        evidence: missingEvidence,
       });
     }
     if (isStageOnlyReply(answer, contract) && !evidence.noMatchConfirmed) {

@@ -66,6 +66,8 @@ export const TOOL_IGNORE_REASON = {
   TOOL_NOT_COMPLETED: 'TOOL_NOT_COMPLETED',
   /** 显式配置的后续必要步骤脚本执行失败且未成功恢复（R16-8）。 */
   REQUIRED_STEP_FAILED: 'REQUIRED_STEP_FAILED',
+  /** 显式配置的后续必要步骤脚本在本轮完全未执行（R16-12）。 */
+  REQUIRED_STEP_MISSING: 'REQUIRED_STEP_MISSING',
   MCP_TOOL_NOT_QUERY: 'MCP_TOOL_NOT_QUERY',
   /** 文档/知识库/网页检索类 MCP 工具，不属于机构业务数据查询。 */
   MCP_KNOWLEDGE_RETRIEVAL: 'MCP_KNOWLEDGE_RETRIEVAL',
@@ -82,6 +84,8 @@ export const TOOL_IGNORE_REASON = {
 
 /** 子会话未通过归属核验时在 ignoredTools 中使用的固定标识（不计入 observed/recognized 工具）。 */
 export const CHILD_SESSION_DIAGNOSTIC_NAME = 'child_session';
+/** 必要步骤缺失时在 ignoredTools 中使用的固定标识（不含脚本参数或业务内容）。 */
+export const REQUIRED_STEP_DIAGNOSTIC_NAME = 'required_step';
 
 const CALL_STATUSES = new Set<ToolCallStatus>(['SUCCEEDED', 'FAILED', 'INCOMPLETE', 'OMITTED']);
 const RECOGNITION_STATUSES = new Set<QueryRecognitionStatus>(['YES', 'NO', 'UNKNOWN']);

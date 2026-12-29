@@ -18,6 +18,8 @@ export type SessionSnapshot = {
   active: Record<string, unknown>;
   inboxCount: number;
   messages: readonly SnapshotMessage[];
+  /** R16-11：显式记录消息列表返回顺序（不改写全局 messages 顺序，供证据聚合器还原真实调用先后）。 */
+  messageOrder?: 'desc' | 'asc';
   permissions: readonly PendingPermission[];
   forms: readonly PendingForm[];
   formCheckUnavailable: boolean;
@@ -81,6 +83,7 @@ export async function readSessionSnapshot(
     active,
     inboxCount: inbox.length,
     messages: messages.data as unknown as readonly SnapshotMessage[],
+    messageOrder: 'desc',
     permissions,
     forms: formResult.forms,
     formCheckUnavailable: formResult.unavailable,

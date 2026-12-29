@@ -55,6 +55,10 @@ export type BusinessEvidence = {
   hasCompletedQueryTool: boolean;
   /** R16-8：显式配置的必要步骤脚本执行失败且未在后续重试中恢复。 */
   hasFailedRequiredStep?: boolean;
+  /** R16-12：显式配置的必要步骤脚本在本轮完全未找到调用记录。 */
+  hasMissingRequiredStep?: boolean;
+  /** R16-12：本轮全部有效查询证据均为明确空结果（支持无数据提前结束）。 */
+  allQueryResultsEmpty?: boolean;
   /** 工具调用名称白名单摘要（仅固定标识，不含参数）。 */
   queryToolNames: string[];
   /** Skill 返回了可识别的结构化业务结果。 */
