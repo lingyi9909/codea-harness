@@ -1,12 +1,12 @@
 /**
- * 查询证据诊断定义与生成：结构化七字段诊断的序列化与解析。
+ * 查询证据诊断定义与生成：结构化七字段与按调用明细的安全序列化及解析。
  *
  * 职责：
- * - 定义七字段结构化诊断的数据结构、证据来源枚举与工具未采纳原因码目录；
+ * - 定义七字段诊断、按调用诊断明细（R16-5）、证据来源与未采纳原因码目录；
  * - 提供诊断 JSON 的安全序列化与解析（供 SQLite 落库、管理页查询与恢复复核复用）。
  *
  * 安全约束：
- * - 只序列化工具标识与原因码，绝不接收命令行参数、脚本输出、SQL 或业务报文；
+ * - 只序列化工具标识、序号、固定枚举与原因码，绝不接收命令行参数、脚本输出、SQL 或业务报文；
  * - 序列化结果控制在长度预算内且始终为完整可解析的 JSON，避免被存储层 1024 字截断破坏结构。
  */
 
@@ -19,7 +19,18 @@ export type IgnoredToolDiagnostic = {
   reason: string;
 };
 
-/** R14-3 要求的结构化证据诊断。 */
+/** 单次工具调用的执行状态、查询识别状态与证据判定（R16-5）。 */
+export type ToolCallStatus = 'SUCCEEDED' | 'FAILED' | 'INCOMPLETE';
+export type QueryRecognitionStatus = 'YES' | 'NO' | 'UNKNOWN';
+export type ToolCallDiagnostic = {
+  seq: number;
+  tool: string;
+  status: ToolCallStatus;
+  queryRecognized: QueryRecognitionStatus;
+  verdict: string;
+};
+
+/** R14-3 / R16-5 结构化证据诊断（兼容历史七字段记录，callRecords 可选）。 */
 export type QueryEvidenceDiagnostics = {
   observedTools: string[];
   successfulTools: string[];
@@ -28,6 +39,7 @@ export type QueryEvidenceDiagnostics = {
   evidenceSource: EvidenceSource[];
   evidenceCount: number;
   rejectionReason: string;
+  callRecords?: ToolCallDiagnostic[];
 };
 
 /** 未采纳原因码目录：前端中文标签与本常量一一对应。 */
@@ -69,8 +81,34 @@ export const TOOL_IGNORE_REASON = {
 /** 子会话未通过归属核验时在 ignoredTools 中使用的固定标识（不计入 observed/recognized 工具）。 */
 export const CHILD_SESSION_DIAGNOSTIC_NAME = 'child_session';
 
+const CALL_STATUSES = new Set<ToolCallStatus>(['SUCCEEDED', 'FAILED', 'INCOMPLETE']);
+const RECOGNITION_STATUSES = new Set<QueryRecognitionStatus>(['YES', 'NO', 'UNKNOWN']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseCallRecords(raw: unknown): ToolCallDiagnostic[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const items: ToolCallDiagnostic[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.seq !== 'number' || typeof item.tool !== 'string' ||
+      typeof item.verdict !== 'string' ||
+      !CALL_STATUSES.has(item.status as ToolCallStatus) ||
+      !RECOGNITION_STATUSES.has(item.queryRecognized as QueryRecognitionStatus)) {
+      continue;
+    }
+    items.push({
+      seq: item.seq,
+      tool: item.tool,
+      status: item.status as ToolCallStatus,
+      queryRecognized: item.queryRecognized as QueryRecognitionStatus,
+      verdict: item.verdict,
+    });
+  }
+  return items.length ? items : undefined;
 }
 
 /** 从已落库的事件 detail 文本还原查询证据诊断；非合法结构返回 null，绝不抛错。 */
@@ -87,6 +125,7 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
       return null;
     }
     const strings = (list: unknown[]): string[] => list.filter((item): item is string => typeof item === 'string');
+    const callRecords = parseCallRecords(parsed.callRecords);
     return {
       observedTools: strings(parsed.observedTools),
       successfulTools: strings(parsed.successfulTools),
@@ -98,6 +137,7 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
         (src): src is EvidenceSource => src === 'EVENT' || src === 'SNAPSHOT' || src === 'SUBAGENT'),
       evidenceCount: parsed.evidenceCount,
       rejectionReason: parsed.rejectionReason,
+      ...(callRecords ? {callRecords} : {}),
     };
   } catch {
     return null;
@@ -105,7 +145,7 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
 }
 
 /**
- * 序列化 查询证据诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
+ * 序列化查询证据诊断 JSON：长度始终控制在 limit 以内且保证 JSON 完整可解析，
  * 避免 appendEvent 的 1024 字符截断把诊断 JSON 切成半截。
  */
 export function serializeQueryEvidenceDiagnostics(
@@ -113,7 +153,6 @@ export function serializeQueryEvidenceDiagnostics(
   limit = 960,
 ): string {
   const compact: QueryEvidenceDiagnostics = {
-    ...diagnostics,
     observedTools: diagnostics.observedTools.slice(0, 20).map(name => name.slice(0, 48)),
     successfulTools: diagnostics.successfulTools.slice(0, 20).map(name => name.slice(0, 48)),
     recognizedQueryTools: diagnostics.recognizedQueryTools.slice(0, 20).map(name => name.slice(0, 48)),
@@ -121,10 +160,28 @@ export function serializeQueryEvidenceDiagnostics(
       name: item.name.slice(0, 32),
       reason: item.reason.slice(0, 36),
     })),
+    evidenceSource: diagnostics.evidenceSource,
+    evidenceCount: diagnostics.evidenceCount,
+    rejectionReason: diagnostics.rejectionReason,
+    ...(diagnostics.callRecords?.length
+      ? {
+        callRecords: diagnostics.callRecords.slice(0, 12).map(item => ({
+          seq: item.seq,
+          tool: item.tool.slice(0, 32),
+          status: item.status,
+          queryRecognized: item.queryRecognized,
+          verdict: item.verdict.slice(0, 36),
+        })),
+      }
+      : {}),
   };
   let text = JSON.stringify(compact);
   while (text.length > limit) {
-    if (compact.ignoredTools.length > 4) {
+    if (compact.callRecords && compact.callRecords.length > 4) {
+      compact.callRecords = compact.callRecords.slice(-Math.ceil(compact.callRecords.length / 2));
+    } else if (compact.callRecords) {
+      delete compact.callRecords;
+    } else if (compact.ignoredTools.length > 4) {
       compact.ignoredTools = compact.ignoredTools.slice(0, Math.ceil(compact.ignoredTools.length / 2));
     } else if (compact.observedTools.length > 8 || compact.successfulTools.length > 8) {
       compact.observedTools = compact.observedTools.slice(0, Math.ceil(compact.observedTools.length / 2));

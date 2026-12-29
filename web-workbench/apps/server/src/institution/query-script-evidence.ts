@@ -5,26 +5,42 @@
  * 前者沿条件链判断，后者要求所有可能产生业务结果的命令段来源可证明。
  * 无法可靠解析或来源无法证明时统一返回证据不足，绝不把其他命令的成功输出归给查询脚本。
  */
-import {TOOL_IGNORE_REASON} from './query-evidence-diagnostics.ts';
+import {TOOL_IGNORE_REASON, type QueryRecognitionStatus} from './query-evidence-diagnostics.ts';
 import {
   classifyCommandSource,
   isDirectoryOrEnvSegment,
   isRecognizedScriptSegment,
   isStaticNeutralEcho,
+  matchScriptSegment,
   type CommandSourceClass,
+  type ConfiguredQueryScriptRule,
   type ShellScriptPolicy,
 } from './query-command-source.ts';
 import {
   assessScriptOutput,
   outputHasNonZeroExit,
+  type ScriptFieldContract,
+  type ScriptFieldType,
   type ScriptOutputAssessment,
   type ScriptOutputKind,
 } from './query-script-output.ts';
 
 export {assessScriptOutput, outputHasNonZeroExit};
-export type {ScriptOutputAssessment, ScriptOutputKind, ShellScriptPolicy};
+export type {
+  ConfiguredQueryScriptRule,
+  ScriptFieldContract,
+  ScriptFieldType,
+  ScriptOutputAssessment,
+  ScriptOutputKind,
+  ShellScriptPolicy,
+};
 
-export type ShellClassification = {succeeded: boolean; isQuery: boolean; reason: string};
+export type ShellClassification = {
+  succeeded: boolean;
+  isQuery: boolean;
+  queryRecognized: QueryRecognitionStatus;
+  reason: string;
+};
 
 type Op = '&&' | '||' | ';' | '|' | 'NEWLINE' | 'SINGLE_AMP';
 type CommandSegment = {text: string; tokens: string[]; opAfter?: Op};
@@ -158,18 +174,23 @@ function mapOutputToClassification(output: ScriptOutputAssessment): ShellClassif
     case 'EXPLICIT_SUCCESS':
     case 'VERIFIED_BUSINESS_DATA':
     case 'VERIFIED_EMPTY_RESULT':
-      return {succeeded: true, isQuery: true, reason: 'QUERY_RECOGNIZED'};
+      return {succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
     case 'EXPLICIT_FAILURE':
-      return {succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+      return {succeeded: false, isQuery: false, queryRecognized: 'YES',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
     case 'NO_OUTPUT':
-      return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NO_OUTPUT};
+      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NO_OUTPUT};
     case 'PROGRESS_ONLY':
     case 'QUERY_NOT_EXECUTED':
-      return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY};
+      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY};
     case 'TRUNCATED_UNVERIFIED':
-      return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
+      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+        reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
     case 'UNVERIFIED_OUTPUT':
-      return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
+      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
   }
 }
 
@@ -236,37 +257,66 @@ function classifyNonQueryReason(
   return TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED;
 }
 
+/** 快速判断命令是否包含已识别查询脚本（供失败调用的 R16-5 诊断准确区分查询脚本识别状态）。 */
+export function shellCommandRecognizesQueryScript(
+  command: string,
+  policy: ShellScriptPolicy,
+): QueryRecognitionStatus {
+  const trimmed = command.trim();
+  if (!trimmed) return 'UNKNOWN';
+  const {segments} = parseShellCommand(trimmed);
+  if (!segments.length) return 'UNKNOWN';
+  return segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'NO';
+}
+
 export function classifyShellQueryCommand(
   input: {command: string; outputText?: string; outputTruncated?: boolean},
   policy: ShellScriptPolicy,
 ): ShellClassification {
   const command = input.command.trim();
   if (!command) {
-    return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED};
-  }
-  const output = assessScriptOutput(input.outputText, {truncated: input.outputTruncated});
-  if (output.kind === 'EXPLICIT_FAILURE') {
-    return {succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
+      reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED};
   }
   const {segments, reliable} = parseShellCommand(command);
   const execution = analyzeCommandExecution(segments, policy);
+  const matchedIndex = segments.findIndex((segment, index) =>
+    execution.guaranteedExec[index] &&
+    classifyCommandSource(segment, segments, index, policy) === 'QUERY_SCRIPT');
+  const matched = matchedIndex >= 0 ? matchScriptSegment(segments[matchedIndex].tokens, policy) : null;
+  const resultFields = matched?.kind === 'CONFIGURED' && matched.resultFields.length
+    ? matched.resultFields : undefined;
+  const output = assessScriptOutput(input.outputText, {
+    truncated: input.outputTruncated,
+    ...(resultFields ? {resultFields} : {}),
+  });
+  if (output.kind === 'EXPLICIT_FAILURE') {
+    const recognized: QueryRecognitionStatus = matched
+      ? 'YES'
+      : segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'UNKNOWN';
+    return {succeeded: false, isQuery: false, queryRecognized: recognized,
+      reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+  }
   if (execution.uncertainBranch) {
-    return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
+    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
+      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
   }
   if (analyzeOutputAttribution(segments, policy, reliable)) {
     if (output.hasExplicitFailure &&
       (output.lastFailureStart ?? -1) > (output.lastPositiveStart ?? -1)) {
-      return {succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+      return {succeeded: false, isQuery: false, queryRecognized: 'UNKNOWN',
+        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
     }
-    return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
+    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
+      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
   }
-  if (segments.some((segment, index) =>
-    execution.guaranteedExec[index] &&
-    classifyCommandSource(segment, segments, index, policy) === 'QUERY_SCRIPT')) {
+  if (matched) {
     return mapOutputToClassification(output);
   }
   if (execution.conditionalQuerySegmentFound) {
-    return {succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
+    return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
   }
-  return {succeeded: true, isQuery: false, reason: classifyNonQueryReason(segments, policy)};
+  return {succeeded: true, isQuery: false, queryRecognized: 'NO',
+    reason: classifyNonQueryReason(segments, policy)};
 }

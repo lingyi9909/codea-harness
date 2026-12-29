@@ -2,7 +2,7 @@
  * 查询命令入口识别与输出来源判定。
  *
  * 输出来源仅分四类（拒绝无法证明来源的命令作为查询成功证据）：
- * - QUERY_SCRIPT：实际命令入口是已识别的查询脚本；
+ * - QUERY_SCRIPT：实际命令入口是已识别的查询脚本（区分「显式配置」与「名称推测」两类）；
  * - NEUTRAL_WRAPPER：目录切换、环境赋值或无输出守卫；
  * - STDIN_FILTER：仅消费当前管道 stdin 的简单过滤器；
  * - UNPROVEN：其他命令，包括注释、回显与普通参数中出现脚本名的命令。
@@ -10,12 +10,23 @@
  * 入口判定只消除经过验证的启动包装（前置环境赋值、PowerShell 调用运算符 `&`），
  * 绝不在任意 token 位置搜索解释器或脚本名。
  */
-import {isNeutralEchoText} from './query-script-output.ts';
+import {isNeutralEchoText, type ScriptFieldContract} from './query-script-output.ts';
+
+/** 显式配置的业务查询脚本规则：绑定脚本标识与可选的约定结果字段声明（R16-2）。 */
+export type ConfiguredQueryScriptRule = {
+  readonly identifier: string;
+  readonly resultFields: readonly ScriptFieldContract[];
+};
 
 export type ShellScriptPolicy = {
   readonly scriptIdentifiers: readonly string[];
+  readonly scriptRules?: readonly ConfiguredQueryScriptRule[];
   readonly shellCommandPrefixes: readonly string[];
 };
+
+export type ScriptSegmentMatch =
+  | {readonly kind: 'CONFIGURED'; readonly resultFields: readonly ScriptFieldContract[]}
+  | {readonly kind: 'INFERRED'};
 
 export type CommandSourceClass = 'QUERY_SCRIPT' | 'NEUTRAL_WRAPPER' | 'STDIN_FILTER' | 'UNPROVEN';
 
@@ -66,16 +77,14 @@ function hasQueryScriptName(basename: string): boolean {
     word === 'inspect' || word === 'trace' || word === 'lookup');
 }
 
-function matchesScriptIdentifier(scriptPath: string, identifiers: readonly string[]): boolean {
+function matchesOneIdentifier(scriptPath: string, raw: string): boolean {
+  const id = raw.replace(/\\/g, '/').toLowerCase().replace(/^\.\//, '').trim();
+  if (!id) return false;
   const normalized = scriptPath.replace(/\\/g, '/').toLowerCase().replace(/^\.\//, '');
   const base = normalizeWord(scriptPath);
   const stem = base.endsWith('.py') ? base.slice(0, -3) : base;
-  return identifiers.some(raw => {
-    const id = raw.replace(/\\/g, '/').toLowerCase().replace(/^\.\//, '').trim();
-    if (!id) return false;
-    const idStem = id.endsWith('.py') ? id.slice(0, -3) : id;
-    return normalized === id || normalized.endsWith('/' + id) || base === id || stem === idStem;
-  });
+  const idStem = id.endsWith('.py') ? id.slice(0, -3) : id;
+  return normalized === id || normalized.endsWith('/' + id) || base === id || stem === idStem;
 }
 
 /** 仅从入口解释器之后解析脚本位置；遇到未知选项或非 .py 首参数立即拒绝。 */
@@ -98,28 +107,54 @@ function pythonScriptArg(entry: readonly string[]): {kind: 'script' | 'module'; 
   return null;
 }
 
+/**
+ * 统一识别单段查询命令（R16-2）：
+ * - 优先匹配显式配置规则（scriptRules / scriptIdentifiers / shellCommandPrefixes），返回 CONFIGURED 及对应字段声明；
+ * - 其次匹配名称推测的疑似查询脚本，返回 INFERRED（采用更严格的默认输出契约）。
+ */
+export function matchScriptSegment(
+  tokens: readonly string[],
+  policy: ShellScriptPolicy,
+): ScriptSegmentMatch | null {
+  if (!tokens.length || tokens.includes('--help') || tokens.includes('-h')) return null;
+  const entry = commandEntry(tokens);
+  if (!entry.length) return null;
+  const scriptArg = pythonScriptArg(entry);
+  if (scriptArg) {
+    const rules = policy.scriptRules?.length
+      ? policy.scriptRules
+      : policy.scriptIdentifiers.map(identifier => ({identifier, resultFields: []}));
+    const matchedFields: ScriptFieldContract[] = [];
+    let matchedConfigured = false;
+    for (const rule of rules) {
+      const hit = scriptArg.kind === 'module'
+        ? rule.identifier.replace(/\\/g, '/').toLowerCase() === scriptArg.value.toLowerCase()
+        : matchesOneIdentifier(scriptArg.value, rule.identifier);
+      if (hit) {
+        matchedConfigured = true;
+        matchedFields.push(...rule.resultFields);
+      }
+    }
+    if (matchedConfigured) return {kind: 'CONFIGURED', resultFields: matchedFields};
+    if (scriptArg.kind === 'script' &&
+      hasQueryScriptName(scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '')) {
+      return {kind: 'INFERRED'};
+    }
+  }
+  const prefixMatched = policy.shellCommandPrefixes.some(prefix => {
+    const parts = prefix.trim().split(/\s+/).filter(Boolean);
+    return parts.length > 0 && parts.length <= entry.length &&
+      parts.every((part, index) => entry[index] === part);
+  });
+  return prefixMatched ? {kind: 'CONFIGURED', resultFields: []} : null;
+}
+
 /** 单段命令是否为已识别查询脚本（执行分析与来源分析共用）。 */
 export function isRecognizedScriptSegment(
   tokens: readonly string[],
   policy: ShellScriptPolicy,
 ): boolean {
-  if (!tokens.length || tokens.includes('--help') || tokens.includes('-h')) return false;
-  const entry = commandEntry(tokens);
-  if (!entry.length) return false;
-  const scriptArg = pythonScriptArg(entry);
-  if (scriptArg) {
-    const matched = scriptArg.kind === 'module'
-      ? policy.scriptIdentifiers.some(id =>
-        id.replace(/\\/g, '/').toLowerCase() === scriptArg.value.toLowerCase())
-      : matchesScriptIdentifier(scriptArg.value, policy.scriptIdentifiers) ||
-        hasQueryScriptName(scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '');
-    if (matched) return true;
-  }
-  return policy.shellCommandPrefixes.some(prefix => {
-    const parts = prefix.trim().split(/\s+/).filter(Boolean);
-    return parts.length > 0 && parts.length <= entry.length &&
-      parts.every((part, index) => entry[index] === part);
-  });
+  return matchScriptSegment(tokens, policy) !== null;
 }
 
 /**

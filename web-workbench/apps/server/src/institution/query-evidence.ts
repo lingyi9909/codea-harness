@@ -1,15 +1,12 @@
 /**
  * 业务查询证据识别统一导出入口。
  *
- * 原 898 行单文件已按职责拆分为四个独立模块，外部模块继续从本文件导入即可，避免改动扩散：
- * - query-evidence-policy.ts：工具分类与证据策略（QueryEvidencePolicy / classifyToolObservation 等）；
+ * 按职责拆分为五个独立纯内存模块，外部模块继续从本文件导入即可，避免改动扩散：
+ * - query-evidence-policy.ts：工具分类与证据策略（含 R16-2 配置化查询脚本字段契约）；
  * - query-script-output.ts：脚本 stdout 结构化输出提取、来源校验与截断/业务契约判定；
  * - query-script-evidence.ts：Shell/Python 查询脚本识别、复合命令执行分支与输出归属；
- * - query-evidence-accumulator.ts：多来源查询证据聚合与去重（ToolEvidenceAccumulator）；
- * - query-evidence-diagnostics.ts：七字段诊断结构、原因码目录与序列化/解析。
- *
- * 所有子模块均为纯内存计算，不访问 SQLite、文件系统或网络；脚本参数与 stdout 只在内存短暂用于
- * 成败判断，绝不进入诊断落库内容。
+ * - query-evidence-accumulator.ts：按 callId 多来源聚合、防信息缺失覆盖与按调用明细；
+ * - query-evidence-diagnostics.ts：七字段与按调用诊断结构、原因码目录及安全序列化。
  */
 export {
   TOOL_IGNORE_REASON,
@@ -18,12 +15,18 @@ export {
   type EvidenceSource,
   type IgnoredToolDiagnostic,
   type QueryEvidenceDiagnostics,
+  type QueryRecognitionStatus,
+  type ToolCallDiagnostic,
+  type ToolCallStatus,
 } from './query-evidence-diagnostics.ts';
 
 export {
   assessScriptOutput,
   classifyShellQueryCommand,
   outputHasNonZeroExit,
+  type ConfiguredQueryScriptRule,
+  type ScriptFieldContract,
+  type ScriptFieldType,
   type ScriptOutputAssessment,
   type ScriptOutputKind,
 } from './query-script-evidence.ts';

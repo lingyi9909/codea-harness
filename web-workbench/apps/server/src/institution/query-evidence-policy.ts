@@ -2,30 +2,36 @@
  * 查询工具分类与证据策略：按配置识别查询脚本与 MCP 工具。
  *
  * 职责：
- * - 从场景执行上下文与环境变量组装查询证据策略（QueryEvidencePolicy）；
- * - 把快照工具 part 或原生工具事件统一转换为 ToolObservation；
- * - 按「执行状态 → 工具类型（准备/Shell/DBHub/自定义 MCP）」顺序做单次工具分类。
- *
- * 自定义 MCP 原则：
- * - 明确区分业务查询、知识/文档检索、元数据查询与普通工具；
- * - 自定义 MCP 只认显式场景配置（HARNESS_INSTITUTION_QUERY_MCP_TOOLS 或策略入参），
- *   禁止仅凭 query/search/fetch 等通用动词认定为业务查询；
- * - 保留 DBHub 业务 SQL 工具兼容（search_objects 等元数据工具仍不计业务查询）。
+ * - 从场景执行上下文与环境变量组装查询证据策略（QueryEvidencePolicy），
+ *   兼容原有 HARNESS_INSTITUTION_QUERY_SCRIPTS 纯脚本名配置，并支持以
+ *   `脚本标识=字段名:类型|字段2:类型2` 声明既有业务脚本的有效结果字段及类型（R16-2）；
+ * - 统一把快照工具 part（合并校验 state.content 与 state.output，R16-4）或原生事件转换为 ToolObservation；
+ * - 按「执行状态 → 工具类型（准备/Shell/DBHub/自定义 MCP）」做单次工具分类，
+ *   同时输出按调用诊断所需的 statusKind 与 queryRecognized（R16-5）。
  */
 import type {SnapshotMessage} from './result-evidence.ts';
 import {
   TOOL_IGNORE_REASON,
   type EvidenceSource,
+  type QueryRecognitionStatus,
+  type ToolCallStatus,
 } from './query-evidence-diagnostics.ts';
 import {
+  assessScriptOutput,
   classifyShellQueryCommand,
   outputHasNonZeroExit,
+  shellCommandRecognizesQueryScript,
+  type ConfiguredQueryScriptRule,
+  type ScriptFieldContract,
+  type ScriptFieldType,
 } from './query-script-evidence.ts';
 
-/** 查询证据识别策略：由场景/执行上下文与环境配置组装，不硬编码具体机构脚本名。 */
+/** 查询证据识别策略：由场景/执行上下文与环境配置组装，不硬编码具体机构脚本名或业务字段名。 */
 export type QueryEvidencePolicy = {
   /** 显式配置的业务查询脚本标识（文件名或路径后缀，支持省略 .py）。 */
   readonly scriptIdentifiers: readonly string[];
+  /** R16-2：显式配置的查询脚本及其可选结果字段契约声明。 */
+  readonly scriptRules?: readonly ConfiguredQueryScriptRule[];
   /** 显式配置的业务查询 MCP 工具名称（支持完整名或 __ 后的裸工具名）。 */
   readonly mcpToolNames: readonly string[];
   /** 显式配置的只读业务查询命令前缀（按命令开头匹配）。 */
@@ -34,6 +40,7 @@ export type QueryEvidencePolicy = {
 
 export type QueryEvidencePolicyOverrides = {
   scriptIdentifiers?: readonly string[];
+  scriptRules?: readonly ConfiguredQueryScriptRule[];
   mcpToolNames?: readonly string[];
   shellCommandPrefixes?: readonly string[];
   /** 可注入环境变量来源，便于单元测试隔离 process.env。 */
@@ -60,11 +67,16 @@ export type ToolClassification = {
   toolName: string;
   succeeded: boolean;
   isQuery: boolean;
+  /** R16-5：本次调用的执行状态（SUCCEEDED / FAILED / INCOMPLETE）。 */
+  statusKind: ToolCallStatus;
+  /** R16-5：本次调用是否识别为业务查询脚本或查询工具（YES / NO / UNKNOWN）。 */
+  queryRecognized: QueryRecognitionStatus;
   /** 未采纳时的原因码（isQuery=true 时为 'QUERY_RECOGNIZED'）。 */
   reason: string;
 };
 
 const SAFE_TOOL_NAME = /^[A-Za-z0-9_.:/-]{1,80}$/;
+const SAFE_FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 
 /** 只读准备或文件修改类内建工具：即使成功也不代表查询了业务数据。 */
 const PREPARATION_TOOLS = new Set([
@@ -80,36 +92,101 @@ const SHELL_TOOLS = new Set([
 const ORCHESTRATION_TOOLS = new Set([
   'task', 'subagent', 'sub_agent', 'agent', 'delegate', 'spawn_agent', 'handoff', 'execute',
 ]);
-
-/** 知识库/文档/网页检索类 MCP 命名片段：即使含 search/query 也绝不作为机构业务查询。 */
 const KNOWLEDGE_NAMESPACE_TOKENS = new Set([
   'docs', 'doc', 'wiki', 'knowledge', 'knowledgebase', 'kb', 'faq', 'manual', 'helpcenter',
   'websearch', 'web_search', 'webfetch', 'browser', 'searxng', 'tavily', 'bing', 'google',
 ]);
+
+const FIELD_TYPE_ALIASES: Readonly<Record<string, ScriptFieldType>> = {
+  'nonneg-int': 'nonneg-int',
+  uint: 'nonneg-int',
+  count: 'nonneg-int',
+  'int>=0': 'nonneg-int',
+  number: 'number',
+  num: 'number',
+  array: 'array',
+  list: 'array',
+  object: 'object',
+  record: 'object',
+  string: 'string',
+  str: 'string',
+  boolean: 'boolean',
+  bool: 'boolean',
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function parseListEnv(value: string | undefined): string[] {
-  if (!value) {
-    return [];
-  }
-  return value.split(/[,;\n]/).map(item => item.trim()).filter(Boolean);
+  return value ? value.split(/[,;\n]/).map(item => item.trim()).filter(Boolean) : [];
 }
 
 function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values.map(value => value.trim()).filter(Boolean))].sort();
 }
 
+/** 解析单条 HARNESS_INSTITUTION_QUERY_SCRIPTS 配置项（兼容纯脚本名与 `脚本=字段:类型|...`）。 */
+function parseConfiguredScriptEntry(raw: string): ConfiguredQueryScriptRule | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const eqIndex = trimmed.indexOf('=');
+  if (eqIndex < 0) {
+    return {identifier: trimmed, resultFields: []};
+  }
+  const identifier = trimmed.slice(0, eqIndex).trim();
+  if (!identifier) return null;
+  const resultFields: ScriptFieldContract[] = [];
+  for (const spec of trimmed.slice(eqIndex + 1).split('|').map(item => item.trim()).filter(Boolean)) {
+    const colon = spec.indexOf(':');
+    if (colon <= 0) continue;
+    const field = spec.slice(0, colon).trim();
+    const type = FIELD_TYPE_ALIASES[spec.slice(colon + 1).trim().toLowerCase()];
+    if (SAFE_FIELD_NAME.test(field) && type) {
+      resultFields.push({field, type});
+    }
+  }
+  return {identifier, resultFields};
+}
+
+function mergeScriptRules(
+  entries: readonly string[],
+  explicitRules: readonly ConfiguredQueryScriptRule[] = [],
+): ConfiguredQueryScriptRule[] {
+  const byId = new Map<string, ScriptFieldContract[]>();
+  const addRule = (rule: ConfiguredQueryScriptRule) => {
+    const id = rule.identifier.trim();
+    if (!id) return;
+    const existing = byId.get(id) ?? [];
+    for (const contract of rule.resultFields) {
+      if (!existing.some(item => item.field === contract.field && item.type === contract.type)) {
+        existing.push(contract);
+      }
+    }
+    byId.set(id, existing);
+  };
+  for (const raw of entries) {
+    const parsed = parseConfiguredScriptEntry(raw);
+    if (parsed) addRule(parsed);
+  }
+  for (const rule of explicitRules) {
+    addRule(rule);
+  }
+  return [...byId.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([identifier, resultFields]) => ({identifier, resultFields}));
+}
+
 /** 从显式参数与环境变量构建策略；环境变量只在策略构建时读取一次。 */
 export function buildQueryEvidencePolicy(overrides: QueryEvidencePolicyOverrides = {}): QueryEvidencePolicy {
   const env = overrides.env ?? process.env;
+  const scriptRules = mergeScriptRules([
+    ...parseListEnv(env.HARNESS_INSTITUTION_QUERY_SCRIPTS),
+    ...(overrides.scriptIdentifiers ?? []),
+  ], overrides.scriptRules);
   return {
-    scriptIdentifiers: uniqueStrings([
-      ...parseListEnv(env.HARNESS_INSTITUTION_QUERY_SCRIPTS),
-      ...(overrides.scriptIdentifiers ?? []),
-    ]),
+    scriptIdentifiers: scriptRules.map(rule => rule.identifier),
+    scriptRules,
     mcpToolNames: uniqueStrings([
       ...parseListEnv(env.HARNESS_INSTITUTION_QUERY_MCP_TOOLS),
       ...(overrides.mcpToolNames ?? []),
@@ -128,14 +205,7 @@ export function defaultQueryEvidencePolicy(): QueryEvidencePolicy {
 
 /** 工具名规范化：仅允许固定标识字符，异常名称统一标记 unknown，避免把参数或文本带进诊断。 */
 export function safeToolName(value: unknown): string {
-  if (typeof value !== 'string' || !SAFE_TOOL_NAME.test(value)) {
-    return 'unknown';
-  }
-  return value;
-}
-
-function lowerName(name: string): string {
-  return name.toLowerCase();
+  return typeof value === 'string' && SAFE_TOOL_NAME.test(value) ? value : 'unknown';
 }
 
 /** 判断工具执行状态是否属于「已完成且成功」（兼容 OpenCode 2.x completed 与旧版 success）。 */
@@ -148,40 +218,33 @@ function isFailedToolStatus(status: unknown): boolean {
 }
 
 /** 提取 MCP 工具的裸工具名（支持 mcp__server__tool 以及 server__tool）。 */
-function bareToolSegment(toolName: string): string {
-  const lower = lowerName(toolName);
-  if (lower.includes('__')) {
-    const parts = lower.split('__').filter(Boolean);
-    return parts[parts.length - 1] ?? lower;
+function bareToolSegment(lowerToolName: string): string {
+  if (lowerToolName.includes('__')) {
+    const parts = lowerToolName.split('__').filter(Boolean);
+    return parts[parts.length - 1] ?? lowerToolName;
   }
-  return lower;
+  return lowerToolName;
 }
 
-function isConfiguredMcpTool(toolName: string, policy: QueryEvidencePolicy): boolean {
-  const full = lowerName(toolName);
-  const bare = bareToolSegment(toolName);
+function isConfiguredMcpTool(lowerToolName: string, policy: QueryEvidencePolicy): boolean {
+  const bare = bareToolSegment(lowerToolName);
   return policy.mcpToolNames.some(configured => {
-    const target = lowerName(configured);
-    return target === full || target === bare;
+    const target = configured.toLowerCase();
+    return target === lowerToolName || target === bare;
   });
 }
 
-/** 是否属于文档/知识库/网页检索命名空间（用于给出明确未采纳原因）。 */
 function isKnowledgeOrDocsTool(lowerToolName: string): boolean {
   const parts = lowerToolName.split(/[_\-.:/]+/).filter(Boolean);
-  // `mcp__server__tool` 结构同时检查 server 段（parts[1]）与工具段，避免 mcp__docs__search 漏判。
   return parts.some(part => KNOWLEDGE_NAMESPACE_TOKENS.has(part)) ||
     lowerToolName.includes('knowledge') || lowerToolName.includes('wiki');
 }
 
-/** DBHub 业务查询工具：execute_sql / query 等；search_objects 等表结构检索属于元数据准备。 */
-function classifyDbHubTool(toolName: string, policy: QueryEvidencePolicy):
+function classifyDbHubTool(lowerToolName: string, policy: QueryEvidencePolicy):
   'QUERY' | 'METADATA' | 'OTHER' {
-  const lower = lowerName(toolName);
-  if (isConfiguredMcpTool(toolName, policy)) {
-    return 'QUERY';
-  }
-  const action = lower.startsWith('dbhub_') ? lower.slice('dbhub_'.length) : bareToolSegment(lower);
+  if (isConfiguredMcpTool(lowerToolName, policy)) return 'QUERY';
+  const action = lowerToolName.startsWith('dbhub_')
+    ? lowerToolName.slice('dbhub_'.length) : bareToolSegment(lowerToolName);
   if (action === 'execute_sql' || action === 'execute_query' || action === 'run_sql' ||
     action === 'run_query' || action === 'query' || action === 'sql_query' ||
     action.endsWith('_execute_sql') || action.endsWith('_sql_query')) {
@@ -194,100 +257,140 @@ function classifyDbHubTool(toolName: string, policy: QueryEvidencePolicy):
   return 'OTHER';
 }
 
+function extractShellCommand(input: unknown): string {
+  if (typeof input === 'string') return input;
+  if (!isRecord(input)) return '';
+  if (typeof input.command === 'string') return input.command;
+  if (typeof input.script === 'string') return input.script;
+  if (typeof input.cmd === 'string') return input.cmd;
+  return '';
+}
+
+function inferQueryRecognition(
+  lower: string,
+  input: unknown,
+  policy: QueryEvidencePolicy,
+): QueryRecognitionStatus {
+  if (PREPARATION_TOOLS.has(lower) || WRITE_FILE_TOOLS.has(lower) || ORCHESTRATION_TOOLS.has(lower)) {
+    return 'NO';
+  }
+  if (SHELL_TOOLS.has(lower)) {
+    return shellCommandRecognizesQueryScript(extractShellCommand(input), policy);
+  }
+  if (lower.startsWith('dbhub') || lower.includes('__dbhub')) {
+    return classifyDbHubTool(lower, policy) === 'QUERY' ? 'YES' : 'NO';
+  }
+  return isConfiguredMcpTool(lower, policy) ? 'YES' : 'NO';
+}
+
 /**
  * 分类单次工具调用：先判定是否成功完成，再判定是否属于业务查询。
- * 分类顺序是安全边界：准备工具、写文件工具、Shell 非查询命令、未配置的 MCP 全部落 IGNORED。
+ * OpenCode 的 executed 来源于 providerExecuted（本地正常工具恒为 false），不参与状态判定。
  */
 export function classifyToolObservation(
   observation: ToolObservation,
   policy: QueryEvidencePolicy,
 ): ToolClassification {
   const toolName = safeToolName(observation.name);
-  const lower = lowerName(toolName);
+  const lower = toolName.toLowerCase();
 
   if (toolName === 'unknown') {
-    return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_NAME_UNKNOWN};
+    return {toolName, succeeded: false, isQuery: false, statusKind: 'INCOMPLETE',
+      queryRecognized: 'UNKNOWN', reason: TOOL_IGNORE_REASON.TOOL_NAME_UNKNOWN};
   }
-
-  // OpenCode 的 executed 来源于 providerExecuted（是否由模型提供方执行），
-  // 本地正常执行的工具同样可能为 false，不能作为「未执行」依据；执行状态只看成功/失败事件与 state.status。
   if (isFailedToolStatus(observation.status)) {
-    return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
+    return {toolName, succeeded: false, isQuery: false, statusKind: 'FAILED',
+      queryRecognized: inferQueryRecognition(lower, observation.input, policy),
+      reason: TOOL_IGNORE_REASON.TOOL_FAILED};
   }
   if (!isSuccessfulToolStatus(observation.status)) {
-    return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_NOT_COMPLETED};
+    return {toolName, succeeded: false, isQuery: false, statusKind: 'INCOMPLETE',
+      queryRecognized: inferQueryRecognition(lower, observation.input, policy),
+      reason: TOOL_IGNORE_REASON.TOOL_NOT_COMPLETED};
   }
 
-  const succeeded = !(typeof observation.exitCode === 'number' && observation.exitCode !== 0) &&
+  const processOk = !(typeof observation.exitCode === 'number' && observation.exitCode !== 0) &&
     !outputHasNonZeroExit(observation.outputText);
 
-  // 1. 明确非查询的内建工具与编排包装器。
   if (PREPARATION_TOOLS.has(lower)) {
-    return {toolName, succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.PREPARATION_ONLY};
+    return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
+      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.PREPARATION_ONLY};
   }
   if (WRITE_FILE_TOOLS.has(lower)) {
-    return {toolName, succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.NON_QUERY_TOOL};
+    return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
+      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.NON_QUERY_TOOL};
   }
   if (ORCHESTRATION_TOOLS.has(lower)) {
-    return {toolName, succeeded: true, isQuery: false, reason: TOOL_IGNORE_REASON.ORCHESTRATION_WRAPPER_ONLY};
+    return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
+      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.ORCHESTRATION_WRAPPER_ONLY};
   }
 
-  // 2. Shell / bash / PowerShell：统一委托脚本识别与输出契约模块。
   if (SHELL_TOOLS.has(lower)) {
-    // 进程非零退出/显式非零退出码属于工具执行失败（TOOL_FAILED）；
-    // 退出码 0 的脚本输出契约失败由 classifyShellQueryCommand 判定为 QUERY_SCRIPT_EXECUTION_FAILED。
-    if (!succeeded) {
-      return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
+    const rawCommand = extractShellCommand(observation.input);
+    if (!processOk) {
+      return {toolName, succeeded: false, isQuery: false, statusKind: 'FAILED',
+        queryRecognized: shellCommandRecognizesQueryScript(rawCommand, policy),
+        reason: TOOL_IGNORE_REASON.TOOL_FAILED};
     }
-    const input = isRecord(observation.input) ? observation.input : undefined;
-    const rawCommand = typeof observation.input === 'string' ? observation.input :
-      typeof input?.command === 'string' ? input.command :
-      typeof input?.script === 'string' ? input.script :
-      typeof input?.cmd === 'string' ? input.cmd : '';
     const result = classifyShellQueryCommand(
       {command: rawCommand, outputText: observation.outputText, outputTruncated: observation.outputTruncated},
       policy);
-    return {toolName, ...result};
+    return {toolName, ...result, statusKind: result.succeeded ? 'SUCCEEDED' : 'FAILED'};
   }
 
-  // 3. DBHub：区分业务数据查询与表结构元数据检索（保持既有兼容）。
+  if (!processOk) {
+    return {toolName, succeeded: false, isQuery: false, statusKind: 'FAILED',
+      queryRecognized: inferQueryRecognition(lower, observation.input, policy),
+      reason: TOOL_IGNORE_REASON.TOOL_FAILED};
+  }
+
   if (lower.startsWith('dbhub') || lower.includes('__dbhub')) {
-    if (!succeeded) {
-      return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
-    }
-    const kind = classifyDbHubTool(toolName, policy);
+    const kind = classifyDbHubTool(lower, policy);
     if (kind === 'QUERY') {
-      return {toolName, succeeded, isQuery: true, reason: 'QUERY_RECOGNIZED'};
+      return {toolName, succeeded: true, isQuery: true, statusKind: 'SUCCEEDED',
+        queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
     }
-    return {toolName, succeeded, isQuery: false,
+    return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
+      queryRecognized: 'NO',
       reason: kind === 'METADATA' ? TOOL_IGNORE_REASON.METADATA_LOOKUP_ONLY : TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY};
   }
 
-  // 4. 自定义 MCP / 外部工具：只认明确的业务场景配置，不凭 query/search/fetch 通用动词放行。
-  if (!succeeded) {
-    return {toolName, succeeded: false, isQuery: false, reason: TOOL_IGNORE_REASON.TOOL_FAILED};
+  if (isConfiguredMcpTool(lower, policy)) {
+    return {toolName, succeeded: true, isQuery: true, statusKind: 'SUCCEEDED',
+      queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
   }
-  if (isConfiguredMcpTool(toolName, policy)) {
-    return {toolName, succeeded, isQuery: true, reason: 'QUERY_RECOGNIZED'};
-  }
-  if (isKnowledgeOrDocsTool(lower)) {
-    return {toolName, succeeded, isQuery: false, reason: TOOL_IGNORE_REASON.MCP_KNOWLEDGE_RETRIEVAL};
-  }
-  return {toolName, succeeded, isQuery: false, reason: TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY};
+  return {
+    toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED', queryRecognized: 'NO',
+    reason: isKnowledgeOrDocsTool(lower) ? TOOL_IGNORE_REASON.MCP_KNOWLEDGE_RETRIEVAL : TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY,
+  };
+}
+
+/** 从 OpenCode content 块提取有效非空文本（纯空白视为缺失，避免掩盖 state.output）。 */
+function extractContentText(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const texts = content.flatMap(item =>
+    isRecord(item) && item.type === 'text' && typeof item.text === 'string' && item.text.trim()
+      ? [item.text] : []);
+  return texts.length ? texts.join('\n') : undefined;
 }
 
 /**
- * 从内容块提取原始文本供内存判定。
- * 文本的有界头尾窗口解析统一由 query-script-output.ts 的 assessScriptOutput 完成，
- * 此处不在头尾窗口之间插入拼接分隔符，避免把不同位置的内容拼成不存在的完整 JSON。
+ * R16-4：合并读取 state.content（OpenCode 2.4.2 规范输出）与 state.output（兼容字段）。
+ * 两者均存在且内容不同时：任一处含非零退出码或明确失败信封优先保留失败语义，
+ * 否则按换行保留两处文本，避免忽略任一字段中的有效结构化结果。
  */
-function extractContentText(content: unknown): string | undefined {
-  if (!Array.isArray(content)) {
-    return undefined;
+function resolveToolOutputText(content: unknown, rawOutput: unknown): string | undefined {
+  const contentText = extractContentText(content);
+  const outputText = typeof rawOutput === 'string' && rawOutput.trim() ? rawOutput : undefined;
+  if (!contentText) return outputText;
+  if (!outputText || contentText.trim() === outputText.trim()) return contentText;
+  if (outputHasNonZeroExit(contentText) || assessScriptOutput(contentText).kind === 'EXPLICIT_FAILURE') {
+    return contentText;
   }
-  const texts = content.flatMap(item =>
-    isRecord(item) && item.type === 'text' && typeof item.text === 'string' ? [item.text] : []);
-  return texts.length ? texts.join('\n') : undefined;
+  if (outputHasNonZeroExit(outputText) || assessScriptOutput(outputText).kind === 'EXPLICIT_FAILURE') {
+    return outputText;
+  }
+  return `${outputText}\n${contentText}`;
 }
 
 function readOutputTruncatedFlag(...sources: Array<Record<string, unknown> | undefined>): boolean {
@@ -296,9 +399,7 @@ function readOutputTruncatedFlag(...sources: Array<Record<string, unknown> | und
 }
 
 function extractExitCode(source: Record<string, unknown> | undefined): number | null | undefined {
-  if (!source) {
-    return undefined;
-  }
+  if (!source) return undefined;
   const raw = source.exitCode ?? source.exit;
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
@@ -312,8 +413,7 @@ export function observationFromToolPart(
   const state = isRecord(raw.state) ? raw.state : {};
   const metadata = isRecord(state.metadata) ? state.metadata : undefined;
   const input = state.input !== undefined ? state.input : raw.input;
-  const rawOutputText = typeof state.output === 'string' ? state.output : undefined;
-  const outputText = extractContentText(state.content) ?? rawOutputText;
+  const outputText = resolveToolOutputText(state.content, state.output);
   const exitCode = extractExitCode(metadata) ??
     (typeof raw.exitCode === 'number' ? raw.exitCode : undefined);
   return {
@@ -324,18 +424,13 @@ export function observationFromToolPart(
     status: state.status ?? raw.status,
     input,
     outputText,
-    // 仅采信 OpenCode 显式声明的截断标记；内部头尾有界读取不等同于结果截断，
-    // 尾部完整契约仍可按最终结果判断。
     outputTruncated: readOutputTruncatedFlag(metadata, state, raw),
     exitCode,
     source,
   };
 }
 
-/**
- * 从原生工具事件提取观测输入；name 由调用方（状态机内按 callId 跟踪 input.started/called）补全。
- * content 仅用于内存判定脚本输出是否失败，绝不传给诊断落库。
- */
+/** 从原生工具事件提取观测输入；name 由状态机按 callId 跟踪 input.started/called 补全。 */
 export function observationFromNativeEvent(event: {
   toolName?: string;
   toolCallId?: string;

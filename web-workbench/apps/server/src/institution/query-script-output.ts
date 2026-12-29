@@ -1,8 +1,12 @@
 /**
  * 脚本输出契约解析：把工具 stdout 判定为明确成功、业务数据、明确失败或证据不足。
  *
- * 只按独占整行的独立 JSON 采纳执行契约或业务结果；日志内嵌的 `[1]`、`[]` 等语法片段
- * 仅保留来源标记，绝不更新有效结果边界或覆盖明确失败。截断判断只看最后一个有效结果。
+ * 设计原则（R16）：
+ * - 只按独占整行的独立 JSON 采纳执行契约或业务结果；日志内嵌的 `[1]`、`[]` 等语法片段
+ *   仅保留来源标记，绝不更新有效结果边界或覆盖明确失败；截断判断只看最后一个有效结果。
+ * - 支持显式配置的业务查询脚本通过 `resultFields` 声明既有返回字段及类型（如非负整数计数、
+ *   数组、对象等），避免把具体业务字段名硬编码进通用工作台逻辑，同时仍严格拦截错误对象、
+ *   无关 JSON、空输出、进度日志与截断输出。
  */
 export type ScriptOutputKind =
   | 'EXPLICIT_SUCCESS'
@@ -14,6 +18,13 @@ export type ScriptOutputKind =
   | 'UNVERIFIED_OUTPUT'
   | 'NO_OUTPUT'
   | 'TRUNCATED_UNVERIFIED';
+
+/** 显式配置的业务查询脚本可声明的结果字段类型（通用结构类型，不绑定具体业务字段名）。 */
+export type ScriptFieldType = 'nonneg-int' | 'number' | 'array' | 'object' | 'string' | 'boolean';
+export type ScriptFieldContract = {
+  readonly field: string;
+  readonly type: ScriptFieldType;
+};
 
 export type ScriptOutputAssessment = {
   kind: ScriptOutputKind;
@@ -84,11 +95,51 @@ function businessArray(obj: Record<string, unknown>): unknown[] | undefined {
   return undefined;
 }
 
-function envelopeVerdict(obj: Record<string, unknown>): Verdict | null {
+/**
+ * 校验显式配置脚本声明的字段及类型契约（R16-2）：
+ * 仅在对象已通过失败信封检查后调用；要求字段存在且值符合约定类型，
+ * 无关 JSON 或类型不符一律返回 null（不采纳）。
+ */
+function configuredFieldsKind(
+  obj: Record<string, unknown>,
+  contracts?: readonly ScriptFieldContract[],
+): ScriptOutputKind | null {
+  if (!contracts?.length || obj.queryExecuted === false) return null;
+  for (const {field, type} of contracts) {
+    if (!Object.prototype.hasOwnProperty.call(obj, field)) continue;
+    const value = obj[field];
+    if (type === 'nonneg-int' && typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+      return value === 0 ? 'VERIFIED_EMPTY_RESULT' : 'VERIFIED_BUSINESS_DATA';
+    }
+    if (type === 'number' && typeof value === 'number' && Number.isFinite(value)) {
+      return 'VERIFIED_BUSINESS_DATA';
+    }
+    if (type === 'array' && Array.isArray(value)) {
+      return value.length ? 'VERIFIED_BUSINESS_DATA' : 'VERIFIED_EMPTY_RESULT';
+    }
+    if (type === 'object' && isRecord(value) && Object.keys(value).length > 0) {
+      return 'VERIFIED_BUSINESS_DATA';
+    }
+    if (type === 'string' && typeof value === 'string' && value.trim().length > 0) {
+      return 'VERIFIED_BUSINESS_DATA';
+    }
+    if (type === 'boolean' && value === true) {
+      return 'VERIFIED_BUSINESS_DATA';
+    }
+  }
+  return null;
+}
+
+function envelopeVerdict(
+  obj: Record<string, unknown>,
+  contracts?: readonly ScriptFieldContract[],
+): Verdict | null {
   const status = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
-  const hasPayload = BUSINESS_KEYS.some(key => obj[key] !== undefined && obj[key] !== null);
+  const hasPayload = BUSINESS_KEYS.some(key => obj[key] !== undefined && obj[key] !== null) ||
+    configuredFieldsKind(obj, contracts) !== null;
   if (obj.success === false || obj.ok === false || FAIL_STATUS.has(status) ||
-    (typeof obj.error === 'string' && obj.error.trim() !== '' && !hasPayload)) return 'FAILURE';
+    (typeof obj.error === 'string' && obj.error.trim() !== '' && !hasPayload) ||
+    (isRecord(obj.error) && Object.keys(obj.error).length > 0 && !hasPayload)) return 'FAILURE';
   if (obj.queryExecuted === false || obj.skipped === true || obj.querySkipped === true) return 'NOT_EXECUTED';
   if (PROGRESS_STATUS.has(status) && !businessArray(obj)?.length) return 'PROGRESS';
   if (obj.success === true || obj.ok === true || OK_STATUS.has(status)) return 'SUCCESS';
@@ -186,13 +237,16 @@ function hasUnmatchedOpenBracket(text: string, from: number): boolean {
   return stack.length > 0;
 }
 
-function businessObjectKind(obj: Record<string, unknown>): ScriptOutputKind | null {
+function businessObjectKind(
+  obj: Record<string, unknown>,
+  contracts?: readonly ScriptFieldContract[],
+): ScriptOutputKind | null {
   const arr = businessArray(obj);
   if (arr) return arr.length ? 'VERIFIED_BUSINESS_DATA' : 'VERIFIED_EMPTY_RESULT';
   if ((obj.recordCount === 0 || obj.total === 0) && obj.queryExecuted !== false) {
     return 'VERIFIED_EMPTY_RESULT';
   }
-  return null;
+  return configuredFieldsKind(obj, contracts);
 }
 
 function businessArrayKind(value: unknown[], wholeOutput: boolean): ScriptOutputKind | null {
@@ -264,43 +318,50 @@ export function assessOutputTruncation(
 
 export function assessScriptOutput(
   outputText: string | undefined,
-  options: {truncated?: boolean} = {},
+  options: {truncated?: boolean; resultFields?: readonly ScriptFieldContract[]} = {},
 ): ScriptOutputAssessment {
   if (!outputText || !outputText.trim()) return {kind: 'NO_OUTPUT'};
   const {regions, headCut} = buildRegions(outputText);
   const lastRegion = regions[regions.length - 1];
-  const effective: EffectiveResult[] = [];
+  let lastEnvelope: EffectiveResult | undefined;
+  let lastBusiness: EffectiveResult | undefined;
+  let lastEffectiveEnd = -1;
   let hasExplicitFailure = false;
   let lastFailureStart = -1;
 
   for (const item of extractJsonCandidates(outputText)) {
     if (isRecord(item.value)) {
-      const verdict = envelopeVerdict(item.value);
+      const verdict = envelopeVerdict(item.value, options.resultFields);
       if (verdict === 'FAILURE') {
         hasExplicitFailure = true;
         lastFailureStart = item.start;
       }
       if (item.standalone) {
-        if (verdict) effective.push({start: item.start, end: item.end, verdict});
-        else {
-          const kind = businessObjectKind(item.value);
-          if (kind) effective.push({start: item.start, end: item.end, businessKind: kind});
+        if (verdict) {
+          lastEnvelope = {start: item.start, end: item.end, verdict};
+          lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
+        } else {
+          const kind = businessObjectKind(item.value, options.resultFields);
+          if (kind) {
+            lastBusiness = {start: item.start, end: item.end, businessKind: kind};
+            lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
+          }
         }
       }
     } else if (Array.isArray(item.value) && item.standalone) {
       const wholeOutput = outputText.slice(item.start, item.end + 1).trim() === outputText.trim();
       const kind = businessArrayKind(item.value, wholeOutput);
-      if (kind) effective.push({start: item.start, end: item.end, businessKind: kind});
+      if (kind) {
+        lastBusiness = {start: item.start, end: item.end, businessKind: kind};
+        lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
+      }
     }
   }
 
-  const lastEnvelope = [...effective].reverse().find(item => item.verdict !== undefined);
-  const lastBusiness = [...effective].reverse().find(item => item.businessKind !== undefined);
   const lastPositiveStart = Math.max(
     lastEnvelope?.verdict === 'SUCCESS' ? lastEnvelope.start : -1,
     lastBusiness?.start ?? -1,
   );
-  const lastEffectiveEnd = effective.reduce((max, item) => Math.max(max, item.end), -1);
   const lastEffectiveEndInRegion = lastEffectiveEnd >= lastRegion.offset
     ? lastEffectiveEnd - lastRegion.offset : -1;
   const meta = {hasExplicitFailure, lastFailureStart, lastPositiveStart};
