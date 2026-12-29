@@ -105,7 +105,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
+          $stage='init'
+          trap {
+            Write-Output "::error::OFFLINE_PACKAGE_FAILED stage=$stage error=$($_.Exception.Message)"
+            break
+          }
           $base=(Resolve-Path 'web-workbench').Path
+          $stage='required'
           $required=@(
             'apps/web/dist/index.html',
             'apps/server/src/start.ts',
@@ -177,6 +183,7 @@ jobs:
           B 平台机构接口默认兼容模式，沿用原 IP+端口直连并提示共享端口尚未隔离；如需独立受限端口，请按 docs/institution-b2b-api-v1.md 第 13 节配置 HARNESS_INSTITUTION_API_PORT_MODE=restricted、HARNESS_INSTITUTION_API_PORT 与 HARNESS_INSTITUTION_API_ALLOWED_IPS，并用 Windows 防火墙仅放行授权 B 来源。
           OFFLINE-MANIFEST.json 记录本包文件大小和 SHA256。
           "@ | Set-Content -LiteralPath (Join-Path $base '离线运行说明.txt') -Encoding utf8
+          $stage='manifest-scan'
           $entries=@(Get-ChildItem -LiteralPath $base -Recurse -File -Force | ForEach-Object {
             $relative=[IO.Path]::GetRelativePath($base,$_.FullName).Replace('\','/')
             if($relative -ne 'OFFLINE-MANIFEST.json') {
@@ -185,17 +192,21 @@ jobs:
           })
           $manifest=[ordered]@{commit=$env:GITHUB_SHA;platform='windows-x64';node=(node --version);frontendBuilt=$true;runtimeDependenciesIncluded=$true;fileCount=$entries.Count;requiredFiles=$required;files=$entries}
           $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $base 'OFFLINE-MANIFEST.json') -Encoding utf8
+          $stage='compress'
           $out=Join-Path $env:RUNNER_TEMP 'codea-workbench-windows-offline.zip'
           Compress-Archive -Path 'web-workbench' -DestinationPath $out -CompressionLevel Optimal -Force
+          $stage='expand'
           $unpack=Join-Path $env:RUNNER_TEMP 'workbench offline validation'
           Expand-Archive -LiteralPath $out -DestinationPath $unpack -Force
           $bundle=Join-Path $unpack 'web-workbench'
+          $stage='hash-verify'
           $read=Get-Content -LiteralPath (Join-Path $bundle 'OFFLINE-MANIFEST.json') -Raw | ConvertFrom-Json
           foreach($entry in $read.files) {
             $file=Join-Path $bundle $entry.path
             if(-not (Test-Path -LiteralPath $file)) { throw "ZIP omitted file: $($entry.path)" }
             if((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.sha256) { throw "ZIP hash mismatch: $($entry.path)" }
           }
+          $stage='extracted-tests'
           Push-Location $bundle
           try {
             npm run test:sqlite
