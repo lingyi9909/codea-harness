@@ -243,7 +243,7 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
       if (assessment.verdict === EXECUTION_VERDICT.FAILED) {
         // 需要中断时必须确认原生会话已停止，否则保留 RUNNING/并发占位，不得写终态释放资源。
         if (assessment.interruptRequired) {
-          const reason = assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIABLE;
+          const reason = assessment.errorCode ?? INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED;
           if (!await confirmStop(reason)) {
             unconfirmed = true;
             return;
