@@ -26,6 +26,9 @@ import {
   INSTITUTION_ERROR_CODE,
   INSTITUTION_LIMITS,
   institutionDigest,
+  parseDecisionSummary,
+  workbenchBuildInfo,
+  type DecisionSummary,
 } from './institution/constants.ts';
 
 const RETENTION_MS = INSTITUTION_LIMITS.RETENTION_MS;
@@ -550,8 +553,10 @@ export class InstitutionTaskStore {
     return {
       ...this.adminBase(row),
       result: row.status === 'SUCCEEDED' && row.result_text ? {summary: row.result_text} : null,
-      // 附加最近一次查询证据诊断，供管理页展示识别阶段与原因。
+      // 附加最近一次查询证据诊断、任务最终判定原因与当前构建版本，供现场排障。
       queryEvidence: this.latestQueryEvidenceAdmin(id),
+      decisionSummary: this.latestDecisionSummaryAdmin(id),
+      buildInfo: workbenchBuildInfo(),
     };
   }
 
@@ -562,6 +567,19 @@ export class InstitutionTaskStore {
       'WHERE task_id=? AND event_type=? ORDER BY seq DESC LIMIT 1',
     ).get(taskId, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC) as {detail?: string | null} | undefined;
     return parseQueryEvidenceDiagnostics(row?.detail);
+  }
+
+  /** R18-5：读取本任务最近一次终态判定来源与原因（不含敏感报文或原始输出）。 */
+  private latestDecisionSummaryAdmin(taskId: string): DecisionSummary | null {
+    const rows = this.db.prepare(
+      'SELECT detail FROM institution_api_task_events ' +
+      'WHERE task_id=? AND detail IS NOT NULL ORDER BY seq DESC LIMIT 20',
+    ).all(taskId) as Array<{detail?: string | null}>;
+    for (const row of rows) {
+      const parsed = parseDecisionSummary(row.detail);
+      if (parsed) return parsed;
+    }
+    return null;
   }
 
   /** 接口接入情况是使用观测统计，不是授权表；只读。 */

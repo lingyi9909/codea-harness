@@ -26,12 +26,17 @@ export type InstitutionAdminTask={
   hasResult?:boolean;createdAt:string;updatedAt:string;
 };
 // 交叉类型 A & B：在列表 DTO 的基础上增加 detail 独有字段，类似 Java DTO 继承/组合。
-/** R16-5：单次工具调用的脱敏诊断明细（序号、工具名、执行状态、查询识别、证据判定）。 */
+/** R16-5 / R18-5：单次工具调用的脱敏诊断明细（序号、工具名、执行状态、识别来源、采纳状态、证据判定）。 */
+export type QueryRecognitionSource=
+  |'CONFIGURED_SCRIPT'|'INFERRED_SCRIPT'|'COMMAND_PREFIX'
+  |'DBHUB_SQL'|'CONFIGURED_MCP'|'SCRIPT_EXECUTION'|'NONE';
 export type ToolCallDiagnostic={
   seq:number;
   tool:string;
   status:'SUCCEEDED'|'FAILED'|'INCOMPLETE'|'OMITTED';
   queryRecognized:'YES'|'NO'|'UNKNOWN';
+  recognitionSource?:QueryRecognitionSource;
+  adopted?:boolean;
   verdict:string;
 };
 /** R14-3 / R16-5：查询证据识别诊断（后端只写入工具标识与原因码，不含脚本参数或报文）。 */
@@ -45,9 +50,20 @@ export type QueryEvidenceDiagnostics={
   rejectionReason:string;
   callRecords?:ToolCallDiagnostic[];
 };
+export type InstitutionDecisionSummary={
+  decisionSource:string;
+  reason:string;
+  errorCode:string|null;
+};
+export type WorkbenchBuildInfo={
+  version:string;
+  commit:string|null;
+};
 export type InstitutionAdminTaskDetail=InstitutionAdminTask&{
   result:{summary:string}|null;
   queryEvidence?:QueryEvidenceDiagnostics|null;
+  decisionSummary?:InstitutionDecisionSummary|null;
+  buildInfo?:WorkbenchBuildInfo|null;
 };
 export type InstitutionTaskPage={total:number;limit:number;offset:number;items:InstitutionAdminTask[]};
 export type InstitutionFailureDetail={

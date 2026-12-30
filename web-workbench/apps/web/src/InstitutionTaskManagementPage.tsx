@@ -138,22 +138,56 @@ const callStatusLabels:Record<string,string>={
   SUCCEEDED:'成功',FAILED:'失败',INCOMPLETE:'未完成',OMITTED:'已省略',
 };
 const decisionSourceLabels:Record<string,string>={
-  NATIVE_EXECUTION:'原生执行失败',
-  TOOL_EXECUTION:'工具执行失败',
-  QUERY_EVIDENCE:'查询证据不足',
-  REQUIRED_STEP:'必要步骤执行失败',
-  STRUCTURED_STATUS:'结构化排查状态失败',
-  FINAL_ANSWER:'最终回答判定异常',
+  NATIVE_EXECUTION:'原生执行判定',
+  TOOL_EXECUTION:'工具/脚本执行判定',
+  QUERY_EVIDENCE:'查询证据判定',
+  REQUIRED_STEP:'必要步骤判定',
+  STRUCTURED_STATUS:'结构化排查状态判定',
+  FINAL_ANSWER:'最终回答判定',
 };
+const decisionReasonLabels:Record<string,string>={
+  VERIFIED_QUERY_EVIDENCE:'已核验查询证据且排查完成',
+  BUSINESS_EXECUTION_COMPLETED:'默认脚本业务执行完成且无未恢复异常',
+  TOOL_EXECUTION_FAILED:'工具或业务脚本执行失败且未恢复',
+  QUERY_EVIDENCE_MISSING:'缺少有效业务执行或查询证据',
+  REQUIRED_STEP_FAILED:'必要后置步骤执行失败且未恢复',
+  REQUIRED_STEP_MISSING:'必要后置步骤未执行',
+  STAGE_ONLY_REPLY:'仅返回阶段性回复，未形成最终结论',
+  PARTIAL_EVIDENCE:'Agent 声明排查未完成或仅部分取证',
+  INSUFFICIENT_EVIDENCE:'Agent 声明证据不足',
+  EMPTY_ANSWER:'最终结论为空',
+  STRUCTURED_STATUS_FAILED:'结构化排查状态返回失败',
+  STRUCTURED_STATUS_BLOCKED:'结构化排查状态返回受阻',
+  STRUCTURED_STATUS_INSUFFICIENT:'结构化排查状态返回未完成/证据不足',
+  NATIVE_EXECUTION_FAILED:'OpenCode 原生执行失败',
+  NATIVE_EXECUTION_INTERRUPTED:'OpenCode 原生执行中断',
+  PERMISSION_REQUIRED:'需要人工权限授权',
+  FORM_REQUIRED:'需要人工填写表单',
+  EXECUTION_TIMEOUT:'原生执行等待超时',
+};
+const recognitionSourceLabels:Record<string,string>={
+  CONFIGURED_SCRIPT:'显式配置脚本',
+  INFERRED_SCRIPT:'名称推测脚本',
+  COMMAND_PREFIX:'命令前缀配置',
+  DBHUB_SQL:'DBHub SQL',
+  CONFIGURED_MCP:'配置 MCP 工具',
+  SCRIPT_EXECUTION:'默认脚本执行',
+  NONE:'非查询工具',
+};
+function describeDecisionSummary(source:string,reason:string,errorCode?:string|null):string{
+  const sourceText=decisionSourceLabels[source]??source;
+  const reasonText=decisionReasonLabels[reason]??reason;
+  const codeText=errorCode?` · 错误码：${errorCode}`:'';
+  return `${sourceText}：${reasonText}（${reason}）${codeText}`;
+}
 function formatDecisionDetail(detail:string):string|null{
   if(!detail.startsWith('{'))return null;
   try{
     const parsed=JSON.parse(detail) as {decisionSource?:unknown;reason?:unknown;errorCode?:unknown};
     if(typeof parsed.decisionSource!=='string')return null;
-    const source=decisionSourceLabels[parsed.decisionSource]??parsed.decisionSource;
     const reason=typeof parsed.reason==='string'?parsed.reason:'—';
-    const code=typeof parsed.errorCode==='string'?` · 错误码：${parsed.errorCode}`:'';
-    return `判定来源：${source} · 原因码：${reason}${code}`;
+    const errorCode=typeof parsed.errorCode==='string'?parsed.errorCode:null;
+    return describeDecisionSummary(parsed.decisionSource,reason,errorCode);
   }catch{return null;}
 }
 const queryRecognizedLabels:Record<string,string>={
@@ -200,12 +234,17 @@ function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiag
     {evidence.callRecords&&evidence.callRecords.length>0&&<>
       <dt>按调用诊断明细</dt>
       <dd><table className="institution-evidence-calls">
-        <thead><tr><th>调用</th><th>工具</th><th>执行状态</th><th>查询脚本识别</th><th>证据判定</th></tr></thead>
+        <thead><tr><th>调用</th><th>工具</th><th>执行状态</th><th>识别来源</th><th>证据采纳</th><th>判定说明</th></tr></thead>
         <tbody>{evidence.callRecords.map(row=><tr key={`${row.seq}:${row.tool}:${row.verdict}`}>
           <td>{row.seq>0?row.seq:'—'}</td>
           <td>{row.status==='OMITTED'?'—':<code>{row.tool}</code>}</td>
           <td>{callStatusLabels[row.status]??row.status}</td>
-          <td>{row.status==='OMITTED'?'—':(queryRecognizedLabels[row.queryRecognized]??row.queryRecognized)}</td>
+          <td>{row.status==='OMITTED'?'—':(row.recognitionSource
+            ?(recognitionSourceLabels[row.recognitionSource]??row.recognitionSource)
+            :(queryRecognizedLabels[row.queryRecognized]??row.queryRecognized))}</td>
+          <td>{row.status==='OMITTED'?'—':(typeof row.adopted==='boolean'
+            ?(row.adopted?'是':'否')
+            :(row.verdict==='QUERY_RECOGNIZED'?'是':'否'))}</td>
           <td>{describeIgnoredReason(row.verdict)}</td>
         </tr>)}</tbody>
       </table></dd>
@@ -215,7 +254,7 @@ function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiag
     return <section className="institution-evidence-card" aria-label="最新查询证据诊断">
       <h3>业务查询证据识别结果</h3>
       {body}
-      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（仅填写脚本名即可生效，如 log_collector.py；也支持可选字段契约“脚本名=字段名:类型”用于识别零条空结果，多个用逗号分隔），必要后置步骤可配置 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
+      <p className="institution-evidence-hint">提示：默认启动方式即可开箱兼容既有 Python 业务查询脚本，不限制 JSON 字段名、字段值或文本格式，也无需配置额外环境变量；仅加载 Skill、读取文件、查看目录或存在未恢复脚本失败时仍会拦截。如需对特定脚本开启严格白名单或显式空结果契约，可选配 HARNESS_INSTITUTION_QUERY_SCRIPTS；必要后置步骤可选配 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可选配 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。</p>
     </section>;
   }
   return <details className="institution-evidence-detail" open>
@@ -534,6 +573,17 @@ export function InstitutionTaskManagementPage(){
               <span>报文编号</span><span>{detail.msgSn??'已清理（任务结束后不保留）'}</span>
               <span>创建时间</span><span>{formatTime(detail.createdAt)}</span>
               <span>最后更新</span><span>{formatTime(detail.updatedAt)}</span>
+              {detail.decisionSummary&&<>
+                <span>最终判定原因</span>
+                <span>{describeDecisionSummary(detail.decisionSummary.decisionSource,
+                  detail.decisionSummary.reason,detail.decisionSummary.errorCode)}</span>
+              </>}
+              {detail.buildInfo&&<>
+                <span>工作台版本</span>
+                <code>{detail.buildInfo.commit
+                  ?`${detail.buildInfo.version} (${detail.buildInfo.commit.slice(0,8)})`
+                  :detail.buildInfo.version}</code>
+              </>}
             </div>
             {detail.errorCode&&<p className="institution-tasks-error" role="alert">
               异常代码：{detail.errorCode}。{describeTaskFailure(detail.errorCode)}
