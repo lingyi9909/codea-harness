@@ -5,16 +5,23 @@
  * 前者沿条件链判断，后者要求所有可能产生业务结果的命令段来源可证明。
  * 无法可靠解析或来源无法证明时统一返回证据不足，绝不把其他命令的成功输出归给查询脚本。
  */
-import {TOOL_IGNORE_REASON, type QueryRecognitionStatus} from './query-evidence-diagnostics.ts';
+import {
+  TOOL_IGNORE_REASON,
+  type QueryRecognitionSource,
+  type QueryRecognitionStatus,
+} from './query-evidence-diagnostics.ts';
 import {
   classifyCommandSource,
+  extractPythonScriptIdentifier,
   isDirectoryOrEnvSegment,
+  isPureStdinFilter,
   isRecognizedScriptSegment,
   isStaticNeutralEcho,
   matchRequiredScriptSegment,
   matchScriptSegment,
   type CommandSourceClass,
   type ConfiguredQueryScriptRule,
+  type ScriptSegmentMatch,
   type ShellScriptPolicy,
 } from './query-command-source.ts';
 import {
@@ -39,8 +46,13 @@ export type {
 export type ShellClassification = {
   succeeded: boolean;
   isQuery: boolean;
+  /** R18：默认零配置下确定性业务脚本已真实执行且输出无失败/进度/截断异常（用于与严格查询证据解耦）。 */
+  isBusinessExecution?: boolean;
   isEmptyQueryResult?: boolean;
   queryRecognized: QueryRecognitionStatus;
+  recognitionSource: QueryRecognitionSource;
+  /** 仅内存级脚本标识，用于同脚本失败/重试恢复追踪，绝不落库或写入诊断日志。 */
+  scriptId?: string;
   reason: string;
 };
 
@@ -171,49 +183,57 @@ function parseShellCommand(command: string): {segments: CommandSegment[]; reliab
   return {segments, reliable};
 }
 
+function recognitionSourceForMatch(match: ScriptSegmentMatch): QueryRecognitionSource {
+  if (match.kind === 'CONFIGURED_SCRIPT') return 'CONFIGURED_SCRIPT';
+  if (match.kind === 'INFERRED') return 'INFERRED_SCRIPT';
+  return 'COMMAND_PREFIX';
+}
+
 function mapOutputToClassification(
   output: ScriptOutputAssessment,
-  options: {allowGeneralNonEmptyOutput: boolean; requireBusinessPayloadForEnvelope: boolean},
+  options: {
+    recognitionSource: QueryRecognitionSource;
+    scriptId?: string;
+    allowGeneralNonEmptyOutput: boolean;
+    allowBusinessExecution: boolean;
+    requireBusinessPayloadForEnvelope: boolean;
+  },
 ): ShellClassification {
+  const base = {
+    queryRecognized: 'YES' as const,
+    recognitionSource: options.recognitionSource,
+    ...(options.scriptId ? {scriptId: options.scriptId} : {}),
+  };
+  const rejected = (reason: string, succeeded = true, isBusinessExecution = false): ShellClassification =>
+    ({succeeded, isQuery: false, isBusinessExecution, ...base, reason});
+  const accepted = (isEmptyResult?: boolean): ShellClassification => ({
+    succeeded: true, isQuery: true, isBusinessExecution: true, ...base,
+    reason: 'QUERY_RECOGNIZED', ...(isEmptyResult ? {isEmptyQueryResult: true} : {}),
+  });
+
   switch (output.kind) {
     case 'EXPLICIT_SUCCESS':
-      // R17-10：仅凭名称推测（INFERRED）的脚本，单独的成功标志不足以证明完成业务查询，
-      // 必须携带实际业务结果，或通过 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置脚本名。
-      if (options.requireBusinessPayloadForEnvelope && !output.hasBusinessPayload) {
-        return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-          reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
-      }
-      return {
-        succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED',
-        ...(output.isEmptyResult ? {isEmptyQueryResult: true} : {}),
-      };
+      // R17-10 / R18：名称推测脚本的裸成功标志不计入严格查询证据，但在默认零配置且无未恢复失败时
+      // 可作为业务执行事实（存在未恢复查询失败时仍由聚合层拦截）。
+      return options.requireBusinessPayloadForEnvelope && !output.hasBusinessPayload
+        ? rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED, true, options.allowBusinessExecution)
+        : accepted(output.isEmptyResult);
     case 'VERIFIED_BUSINESS_DATA':
     case 'VERIFIED_EMPTY_RESULT':
-      return {
-        succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED',
-        ...(output.isEmptyResult ? {isEmptyQueryResult: true} : {}),
-      };
+      return accepted(output.isEmptyResult);
     case 'EXPLICIT_FAILURE':
-      return {succeeded: false, isQuery: false, queryRecognized: 'YES',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+      return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED, false);
     case 'NO_OUTPUT':
-      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NO_OUTPUT};
+      return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_NO_OUTPUT);
     case 'PROGRESS_ONLY':
     case 'QUERY_NOT_EXECUTED':
-      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY};
+      return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY);
     case 'TRUNCATED_UNVERIFIED':
-      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-        reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
+      return rejected(TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED);
     case 'UNVERIFIED_OUTPUT':
-      // R17-1：已明确识别的可信业务查询脚本在无失败、非空且来源明确时允许直接采纳，
-      // 不强制要求固定 JSON 字段（兼容自定义 JSON、普通业务文本与多行输出）。
-      if (options.allowGeneralNonEmptyOutput) {
-        return {succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
-      }
-      return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
+      return options.allowGeneralNonEmptyOutput
+        ? accepted()
+        : rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED, true, options.allowBusinessExecution);
   }
 }
 
@@ -297,17 +317,67 @@ function classifyNonQueryReason(
   return TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED;
 }
 
-/** 判断命令是否包含已识别查询脚本（供失败调用的 R16-5 诊断）。 */
-export function shellCommandRecognizesQueryScript(
+/**
+ * R18：未配置 HARNESS_INSTITUTION_QUERY_SCRIPTS 时，识别单一确定性 Python 脚本执行（含安全前置 cd/环境赋值与纯 stdin 管道过滤），
+ * 不依赖脚本名关键词，也不放行多脚本拼接、条件分支或普通非脚本 Shell 命令。
+ */
+function matchGeneralPythonExecution(
+  segments: readonly CommandSegment[],
+  guaranteedExec: readonly boolean[],
+  reliable: boolean,
+  policy: ShellScriptPolicy,
+): string | null {
+  if (!reliable || policy.scriptIdentifiers.length > 0) return null;
+  let scriptIndex = -1;
+  let scriptId: string | null = null;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (classifyCommandSource(seg, segments, i, policy) === 'NEUTRAL_WRAPPER' ||
+      isStaticNeutralEcho(seg.tokens)) continue;
+    const candidate = extractPythonScriptIdentifier(seg.tokens);
+    if (candidate) {
+      if (!guaranteedExec[i] || scriptIndex >= 0) return null;
+      scriptIndex = i;
+      scriptId = candidate;
+      continue;
+    }
+    if (scriptIndex >= 0 && i > 0 && segments[i - 1].opAfter === '|' &&
+      segments.slice(scriptIndex + 1, i + 1).every(part => isPureStdinFilter(part.tokens))) {
+      continue;
+    }
+    return null;
+  }
+  return scriptId;
+}
+
+function resolveSegmentsIdentity(
+  segments: readonly CommandSegment[],
+  policy: ShellScriptPolicy,
+): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
+  if (!segments.length) return {queryRecognized: 'UNKNOWN', recognitionSource: 'NONE'};
+  for (const segment of segments) {
+    const matched = matchScriptSegment(segment.tokens, policy);
+    if (matched) {
+      const scriptId = matched.kind === 'COMMAND_PREFIX' ? undefined : matched.scriptId;
+      return {queryRecognized: 'YES', recognitionSource: recognitionSourceForMatch(matched),
+        ...(scriptId ? {scriptId} : {})};
+    }
+  }
+  for (const segment of segments) {
+    const scriptId = extractPythonScriptIdentifier(segment.tokens);
+    if (scriptId) return {queryRecognized: 'NO', recognitionSource: 'SCRIPT_EXECUTION', scriptId};
+  }
+  return {queryRecognized: 'NO', recognitionSource: 'NONE'};
+}
+
+/** 识别失败/未完成 Shell 调用的查询来源与脚本标识（R16-5 / R18-5，绝不落库脚本名）。 */
+export function inspectShellScriptIdentity(
   command: string,
   policy: ShellScriptPolicy,
-): QueryRecognitionStatus {
+): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
   const trimmed = command.trim();
-  if (!trimmed) return 'UNKNOWN';
-  const {segments} = parseShellCommand(trimmed);
-  return segments.length
-    ? (segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'NO')
-    : 'UNKNOWN';
+  return trimmed ? resolveSegmentsIdentity(parseShellCommand(trimmed).segments, policy)
+    : {queryRecognized: 'UNKNOWN', recognitionSource: 'NONE'};
 }
 
 /** 识别命令中命中的显式配置必要步骤脚本标识（R16-8）。 */
@@ -327,20 +397,25 @@ export function classifyShellQueryCommand(
   input: {command: string; outputText?: string; outputTruncated?: boolean},
   policy: ShellScriptPolicy,
 ): ShellClassification {
+  const reject = (
+    reason: string,
+    opts: {succeeded?: boolean; queryRecognized?: QueryRecognitionStatus;
+      recognitionSource?: QueryRecognitionSource; scriptId?: string} = {},
+  ): ShellClassification => ({
+    succeeded: opts.succeeded ?? true, isQuery: false, isBusinessExecution: false,
+    queryRecognized: opts.queryRecognized ?? 'UNKNOWN',
+    recognitionSource: opts.recognitionSource ?? 'NONE',
+    ...(opts.scriptId ? {scriptId: opts.scriptId} : {}),
+    reason,
+  });
+
   const command = input.command.trim();
   if (!command) {
     // R16-9：即使快照缺失命令入参，也必须先检查明确失败与截断否决，避免覆盖判断漏掉权威失败。
     const output = assessScriptOutput(input.outputText, {truncated: input.outputTruncated});
-    if (output.kind === 'EXPLICIT_FAILURE') {
-      return {succeeded: false, isQuery: false, queryRecognized: 'UNKNOWN',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
-    }
-    if (output.kind === 'TRUNCATED_UNVERIFIED') {
-      return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
-        reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
-    }
-    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
-      reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED};
+    if (output.kind === 'EXPLICIT_FAILURE') return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED, {succeeded: false});
+    if (output.kind === 'TRUNCATED_UNVERIFIED') return reject(TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED);
+    return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED);
   }
   const {segments, reliable} = parseShellCommand(command);
   const execution = analyzeCommandExecution(segments, policy);
@@ -348,6 +423,9 @@ export function classifyShellQueryCommand(
     execution.guaranteedExec[index] &&
     classifyCommandSource(segment, segments, index, policy) === 'QUERY_SCRIPT');
   const matched = matchedIndex >= 0 ? matchScriptSegment(segments[matchedIndex].tokens, policy) : null;
+  const generalScriptId = !matched && !execution.uncertainBranch
+    ? matchGeneralPythonExecution(segments, execution.guaranteedExec, reliable, policy) : null;
+  const identity = resolveSegmentsIdentity(segments, policy);
   const resultFields = matched?.kind === 'CONFIGURED_SCRIPT' && matched.resultFields.length
     ? matched.resultFields : undefined;
   const output = assessScriptOutput(input.outputText, {
@@ -355,40 +433,47 @@ export function classifyShellQueryCommand(
     ...(resultFields ? {resultFields} : {}),
   });
   if (output.kind === 'EXPLICIT_FAILURE') {
-    const recognized: QueryRecognitionStatus = matched
-      ? 'YES'
-      : segments.some(segment => isRecognizedScriptSegment(segment.tokens, policy)) ? 'YES' : 'UNKNOWN';
-    return {succeeded: false, isQuery: false, queryRecognized: recognized,
-      reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
+    return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED, {
+      succeeded: false,
+      queryRecognized: matched || identity.queryRecognized === 'YES' ? 'YES' : 'UNKNOWN',
+      recognitionSource: matched ? recognitionSourceForMatch(matched) : identity.recognitionSource,
+      scriptId: identity.scriptId,
+    });
   }
-  if (execution.uncertainBranch) {
-    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
-      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
+  if (execution.uncertainBranch) return reject(TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN);
+  if (generalScriptId) {
+    const meta = {queryRecognized: 'NO' as const, recognitionSource: 'SCRIPT_EXECUTION' as const, scriptId: generalScriptId};
+    if (output.kind === 'TRUNCATED_UNVERIFIED') return reject(TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED, meta);
+    if (output.kind === 'PROGRESS_ONLY' || output.kind === 'QUERY_NOT_EXECUTED') {
+      return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY, meta);
+    }
+    return {
+      succeeded: true, isQuery: false,
+      isBusinessExecution: output.kind !== 'NO_OUTPUT' && !outputIsOnlyNeutralEcho(input.outputText, segments),
+      ...meta, reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED,
+    };
   }
   if (analyzeOutputAttribution(segments, policy, reliable)) {
-    if (output.hasExplicitFailure &&
-      (output.lastFailureStart ?? -1) > (output.lastPositiveStart ?? -1)) {
-      return {succeeded: false, isQuery: false, queryRecognized: 'UNKNOWN',
-        reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED};
-    }
-    return {succeeded: true, isQuery: false, queryRecognized: 'UNKNOWN',
-      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
+    const trailingFail = output.hasExplicitFailure &&
+      (output.lastFailureStart ?? -1) > (output.lastPositiveStart ?? -1);
+    return trailingFail
+      ? reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED, {succeeded: false, scriptId: identity.scriptId})
+      : reject(TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS);
   }
   if (matched) {
-    // R17-7 / R17-10：
-    // - 仅 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置的可信查询脚本允许通用非空输出兼容；
-    // - 仅凭名称推测（INFERRED）的脚本拒绝裸成功标志，须携带实际业务结果；
-    // - 自定义命令前缀（COMMAND_PREFIX）继续保留 R16 输出校验能力。
+    const notOnlyEcho = !outputIsOnlyNeutralEcho(input.outputText, segments);
     return mapOutputToClassification(output, {
-      allowGeneralNonEmptyOutput: matched.kind === 'CONFIGURED_SCRIPT' &&
-        !outputIsOnlyNeutralEcho(input.outputText, segments),
+      recognitionSource: recognitionSourceForMatch(matched),
+      scriptId: matched.kind === 'COMMAND_PREFIX' ? undefined : matched.scriptId,
+      allowGeneralNonEmptyOutput: matched.kind === 'CONFIGURED_SCRIPT' && notOnlyEcho,
+      allowBusinessExecution: (matched.kind === 'CONFIGURED_SCRIPT' || matched.kind === 'INFERRED') && notOnlyEcho,
       requireBusinessPayloadForEnvelope: matched.kind === 'INFERRED',
     });
   }
   if (execution.conditionalQuerySegmentFound) {
-    return {succeeded: true, isQuery: false, queryRecognized: 'YES',
-      reason: TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN};
+    return reject(TOOL_IGNORE_REASON.QUERY_COMMAND_BRANCH_UNCERTAIN, {
+      queryRecognized: 'YES', recognitionSource: identity.recognitionSource, scriptId: identity.scriptId,
+    });
   }
-  return {succeeded: true, isQuery: false, queryRecognized: 'NO',
-    reason: classifyNonQueryReason(segments, policy)};
+  return reject(classifyNonQueryReason(segments, policy), {queryRecognized: 'NO'});
 }

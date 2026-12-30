@@ -26,8 +26,8 @@ export type ShellScriptPolicy = {
 
 /** R17-7：明确区分显式配置查询脚本、名称推测脚本与自定义命令前缀三类来源。 */
 export type ScriptSegmentMatch =
-  | {readonly kind: 'CONFIGURED_SCRIPT'; readonly resultFields: readonly ScriptFieldContract[]}
-  | {readonly kind: 'INFERRED'}
+  | {readonly kind: 'CONFIGURED_SCRIPT'; readonly resultFields: readonly ScriptFieldContract[]; readonly scriptId?: string}
+  | {readonly kind: 'INFERRED'; readonly scriptId?: string}
   | {readonly kind: 'COMMAND_PREFIX'};
 
 export type CommandSourceClass = 'QUERY_SCRIPT' | 'NEUTRAL_WRAPPER' | 'STDIN_FILTER' | 'UNPROVEN';
@@ -115,6 +115,26 @@ function matchesScriptArg(scriptArg: {kind: 'script' | 'module'; value: string},
     : matchesOneIdentifier(scriptArg.value, identifier);
 }
 
+function canonicalPythonScriptId(scriptArg: {kind: 'script' | 'module'; value: string}): string | null {
+  if (scriptArg.kind === 'module') {
+    const mod = scriptArg.value.toLowerCase();
+    return !mod || mod.startsWith('test_') || mod.includes('__') ? null : `module:${mod}`;
+  }
+  const base = (scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '').toLowerCase();
+  if (!base.endsWith('.py') || base.startsWith('test_') || base.includes('__')) return null;
+  return base;
+}
+
+/**
+ * 提取单段命令中的确定性 Python 脚本标识（仅用于内存级失败/重试归属与 R18 默认兼容，绝不落库）。
+ * 排除 --help/-h、test_*.py 与非 Python 命令，避免把查看帮助或普通命令当成业务脚本。
+ */
+export function extractPythonScriptIdentifier(tokens: readonly string[]): string | null {
+  if (!tokens.length || tokens.includes('--help') || tokens.includes('-h')) return null;
+  const scriptArg = pythonScriptArg(commandEntry(tokens));
+  return scriptArg ? canonicalPythonScriptId(scriptArg) : null;
+}
+
 /**
  * 统一识别单段查询命令（R16-2 / R16-7）：
  * - 已显式配置可信查询脚本时，Python 脚本严格限定在已配置范围，不凭脚本名猜测冒充查询；
@@ -129,6 +149,7 @@ export function matchScriptSegment(
   if (!entry.length) return null;
   const scriptArg = pythonScriptArg(entry);
   if (scriptArg) {
+    const scriptId = canonicalPythonScriptId(scriptArg) ?? undefined;
     const rules = policy.scriptRules?.length
       ? policy.scriptRules
       : policy.scriptIdentifiers.map(identifier => ({identifier, resultFields: []}));
@@ -141,10 +162,10 @@ export function matchScriptSegment(
           matchedFields.push(...rule.resultFields);
         }
       }
-      if (matched) return {kind: 'CONFIGURED_SCRIPT', resultFields: matchedFields};
+      if (matched) return {kind: 'CONFIGURED_SCRIPT', resultFields: matchedFields, ...(scriptId ? {scriptId} : {})};
     } else if (scriptArg.kind === 'script' &&
       hasQueryScriptName(scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '')) {
-      return {kind: 'INFERRED'};
+      return {kind: 'INFERRED', ...(scriptId ? {scriptId} : {})};
     }
   }
   const prefixMatched = policy.shellCommandPrefixes.some(prefix => {

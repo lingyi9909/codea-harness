@@ -19,14 +19,25 @@ export type IgnoredToolDiagnostic = {
   reason: string;
 };
 
-/** 单次工具调用的执行状态、查询识别状态与证据判定（R16-5 / R16-10）。 */
+/** 单次工具调用的执行状态、查询识别状态与证据判定（R16-5 / R16-10 / R18-5）。 */
 export type ToolCallStatus = 'SUCCEEDED' | 'FAILED' | 'INCOMPLETE' | 'OMITTED';
 export type QueryRecognitionStatus = 'YES' | 'NO' | 'UNKNOWN';
+/** R18-5：查询工具/脚本的识别来源，避免统一显示“是”导致无法区分显式配置与名称推测。 */
+export type QueryRecognitionSource =
+  | 'CONFIGURED_SCRIPT'
+  | 'INFERRED_SCRIPT'
+  | 'COMMAND_PREFIX'
+  | 'DBHUB_SQL'
+  | 'CONFIGURED_MCP'
+  | 'SCRIPT_EXECUTION'
+  | 'NONE';
 export type ToolCallDiagnostic = {
   seq: number;
   tool: string;
   status: ToolCallStatus;
   queryRecognized: QueryRecognitionStatus;
+  recognitionSource?: QueryRecognitionSource;
+  adopted?: boolean;
   verdict: string;
 };
 
@@ -89,6 +100,10 @@ export const REQUIRED_STEP_DIAGNOSTIC_NAME = 'required_step';
 
 const CALL_STATUSES = new Set<ToolCallStatus>(['SUCCEEDED', 'FAILED', 'INCOMPLETE', 'OMITTED']);
 const RECOGNITION_STATUSES = new Set<QueryRecognitionStatus>(['YES', 'NO', 'UNKNOWN']);
+const RECOGNITION_SOURCES = new Set<QueryRecognitionSource>([
+  'CONFIGURED_SCRIPT', 'INFERRED_SCRIPT', 'COMMAND_PREFIX',
+  'DBHUB_SQL', 'CONFIGURED_MCP', 'SCRIPT_EXECUTION', 'NONE',
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -106,11 +121,15 @@ function parseCallRecords(raw: unknown): ToolCallDiagnostic[] | undefined {
       !RECOGNITION_STATUSES.has(item.queryRecognized as QueryRecognitionStatus)) {
       continue;
     }
+    const recognitionSource = RECOGNITION_SOURCES.has(item.recognitionSource as QueryRecognitionSource)
+      ? (item.recognitionSource as QueryRecognitionSource) : undefined;
     items.push({
       seq: item.seq,
       tool: item.tool,
       status: item.status as ToolCallStatus,
       queryRecognized: item.queryRecognized as QueryRecognitionStatus,
+      ...(recognitionSource ? {recognitionSource} : {}),
+      ...(typeof item.adopted === 'boolean' ? {adopted: item.adopted} : {}),
       verdict: item.verdict,
     });
   }
@@ -151,18 +170,21 @@ export function parseQueryEvidenceDiagnostics(detail: unknown): QueryEvidenceDia
 }
 
 function isKeyCallRecord(item: ToolCallDiagnostic): boolean {
-  return item.queryRecognized === 'YES' || item.status === 'FAILED' ||
+  return item.queryRecognized === 'YES' || item.adopted === true || item.status === 'FAILED' ||
     item.verdict === 'QUERY_RECOGNIZED' || item.verdict === TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED;
 }
 
 /**
- * R16-10：在长度预算内优先保留关键查询与失败记录，并显式写入省略条数提示，
+ * R16-10：在长度预算内优先保留关键查询、业务执行与失败记录，并显式写入省略条数提示，
  * 避免前面大量文件读取记录把真正查询调用挤出诊断明细。
  */
 function selectCallRecords(records: readonly ToolCallDiagnostic[], maxItems: number): ToolCallDiagnostic[] {
   const clip = (item: ToolCallDiagnostic): ToolCallDiagnostic => ({
     seq: item.seq, tool: item.tool.slice(0, 32), status: item.status,
-    queryRecognized: item.queryRecognized, verdict: item.verdict.slice(0, 36),
+    queryRecognized: item.queryRecognized,
+    ...(item.recognitionSource ? {recognitionSource: item.recognitionSource} : {}),
+    ...(typeof item.adopted === 'boolean' ? {adopted: item.adopted} : {}),
+    verdict: item.verdict.slice(0, 36),
   });
   if (records.length <= maxItems) return records.map(clip);
   const slots = Math.max(1, maxItems - 1);

@@ -8,8 +8,10 @@
  *   才把内部判定映射成对外终态；否则维持 RUNNING 或落 UNKNOWN，绝不误报 SUCCEEDED。
  */
 import {createHash} from 'node:crypto';
+import {existsSync, readFileSync} from 'node:fs';
 import {homedir} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {dirname, isAbsolute, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {AuthProblem} from '../auth.ts';
 
 /** 对外任务状态（与 SQLite institution_api_tasks.status 一致，禁止随意新增）。 */
@@ -268,13 +270,80 @@ export function diagnosticEventForFailureCode(code: string): string {
   }
 }
 
-/** R17-3：生成仅含固定枚举的终态判定来源摘要（不含业务报文、命令参数或原始输出）。 */
+/** R17-3 / R18-5：终态判定来源摘要（只含固定枚举与原因码，不含业务报文或原始输出）。 */
+export type DecisionSummary = {
+  decisionSource: string;
+  reason: string;
+  errorCode: string | null;
+};
+
+/** R18-5：生成仅含固定枚举的终态判定来源摘要（不含业务报文、命令参数或原始输出）。 */
 export function decisionDiagnosticDetail(
-  errorCode: string,
+  errorCode?: string,
   decisionSource: DecisionSource = DECISION_SOURCE.NATIVE_EXECUTION,
   reason?: string,
 ): string {
-  return JSON.stringify({decisionSource, reason: reason ?? errorCode, errorCode});
+  return JSON.stringify({
+    decisionSource,
+    reason: reason ?? errorCode ?? 'UNKNOWN',
+    ...(errorCode ? {errorCode} : {}),
+  });
+}
+
+/** R18-5：从已落库事件 detail 解析终态判定摘要；非判定事件返回 null。 */
+export function parseDecisionSummary(detail: unknown): DecisionSummary | null {
+  if (typeof detail !== 'string' || !detail.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(detail) as Record<string, unknown>;
+    if (typeof parsed.decisionSource !== 'string' || typeof parsed.reason !== 'string') return null;
+    return {
+      decisionSource: parsed.decisionSource,
+      reason: parsed.reason,
+      errorCode: typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** R18-5：工作台构建版本与 Commit 标识（只读静态元信息，进程内缓存一次）。 */
+export type WorkbenchBuildInfo = {version: string; commit: string | null};
+const COMMIT_SHA = /^[0-9a-f]{7,40}$/i;
+let cachedBuildInfo: WorkbenchBuildInfo | undefined;
+
+function readJsonField(filePath: string, key: string): string | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const raw = (JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>)[key];
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readGitCommit(repoRoot: string): string | null {
+  try {
+    const gitPath = join(repoRoot, '.git');
+    if (!existsSync(gitPath)) return null;
+    const head = readFileSync(join(gitPath, 'HEAD'), 'utf8').trim();
+    const resolved = head.startsWith('ref:') ? readFileSync(join(gitPath, head.slice(4).trim()), 'utf8').trim() : head;
+    return COMMIT_SHA.test(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+export function workbenchBuildInfo(): WorkbenchBuildInfo {
+  if (cachedBuildInfo) return cachedBuildInfo;
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+  const version = readJsonField(join(root, 'package.json'), 'version') ?? '0.1.0';
+  const envCommit = (process.env.HARNESS_BUILD_COMMIT ?? process.env.GITHUB_SHA ?? '').trim();
+  const manifestCommit = readJsonField(join(root, 'OFFLINE-MANIFEST.json'), 'commit');
+  const commit = COMMIT_SHA.test(envCommit) ? envCommit
+    : manifestCommit && COMMIT_SHA.test(manifestCommit) ? manifestCommit
+    : readGitCommit(root) ?? readGitCommit(resolve(root, '..'));
+  cachedBuildInfo = {version, commit};
+  return cachedBuildInfo;
 }
 
 /** 只重试只读原生状态/目录调用；绝不重试 session.create() 或 session.prompt()。 */

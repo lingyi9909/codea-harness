@@ -15,6 +15,7 @@ export {
   type EvidenceSource,
   type IgnoredToolDiagnostic,
   type QueryEvidenceDiagnostics,
+  type QueryRecognitionSource,
   type QueryRecognitionStatus,
   type ToolCallDiagnostic,
   type ToolCallStatus,

@@ -12,15 +12,16 @@ import type {SnapshotMessage} from './result-evidence.ts';
 import {
   TOOL_IGNORE_REASON,
   type EvidenceSource,
+  type QueryRecognitionSource,
   type QueryRecognitionStatus,
   type ToolCallStatus,
 } from './query-evidence-diagnostics.ts';
 import {
   assessScriptOutput,
   classifyShellQueryCommand,
+  inspectShellScriptIdentity,
   matchRequiredShellScript,
   outputHasNonZeroExit,
-  shellCommandRecognizesQueryScript,
   type ConfiguredQueryScriptRule,
   type ScriptFieldContract,
   type ScriptFieldType,
@@ -63,9 +64,14 @@ export type ToolClassification = {
   toolName: string;
   succeeded: boolean;
   isQuery: boolean;
+  /** R18：默认零配置下确定性业务脚本已执行成功（用于区分诊断级查询证据与任务最终状态）。 */
+  isBusinessExecution?: boolean;
   isEmptyQueryResult?: boolean;
   statusKind: ToolCallStatus;
   queryRecognized: QueryRecognitionStatus;
+  recognitionSource: QueryRecognitionSource;
+  /** 仅内存级脚本标识，用于同脚本失败/重试恢复追踪，绝不写入数据库。 */
+  scriptId?: string;
   reason: string;
   /** R16-8：命中显式配置必要步骤时的规范标识（非必要步骤为 undefined）。 */
   requiredStepId?: string;
@@ -213,11 +219,22 @@ function extractShellCommand(input: unknown): string {
   return '';
 }
 
-function inferQueryRecognition(lower: string, rawCommand: string, policy: QueryEvidencePolicy): QueryRecognitionStatus {
-  if (PREPARATION_TOOLS.has(lower) || WRITE_FILE_TOOLS.has(lower) || ORCHESTRATION_TOOLS.has(lower)) return 'NO';
-  if (SHELL_TOOLS.has(lower)) return shellCommandRecognizesQueryScript(rawCommand, policy);
-  if (lower.startsWith('dbhub') || lower.includes('__dbhub')) return classifyDbHubTool(lower, policy) === 'QUERY' ? 'YES' : 'NO';
-  return isConfiguredMcpTool(lower, policy) ? 'YES' : 'NO';
+function inferToolIdentity(
+  lower: string,
+  rawCommand: string,
+  policy: QueryEvidencePolicy,
+): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
+  if (PREPARATION_TOOLS.has(lower) || WRITE_FILE_TOOLS.has(lower) || ORCHESTRATION_TOOLS.has(lower)) {
+    return {queryRecognized: 'NO', recognitionSource: 'NONE'};
+  }
+  if (SHELL_TOOLS.has(lower)) return inspectShellScriptIdentity(rawCommand, policy);
+  if (lower.startsWith('dbhub') || lower.includes('__dbhub')) {
+    const isQuery = classifyDbHubTool(lower, policy) === 'QUERY';
+    return {queryRecognized: isQuery ? 'YES' : 'NO', recognitionSource: isQuery ? 'DBHUB_SQL' : 'NONE'};
+  }
+  return isConfiguredMcpTool(lower, policy)
+    ? {queryRecognized: 'YES', recognitionSource: 'CONFIGURED_MCP'}
+    : {queryRecognized: 'NO', recognitionSource: 'NONE'};
 }
 
 /**
@@ -239,14 +256,15 @@ export function classifyToolObservation(
 
   if (toolName === 'unknown') {
     return {toolName, succeeded: false, isQuery: false, statusKind: 'INCOMPLETE',
-      queryRecognized: 'UNKNOWN', reason: TOOL_IGNORE_REASON.TOOL_NAME_UNKNOWN};
+      queryRecognized: 'UNKNOWN', recognitionSource: 'NONE', reason: TOOL_IGNORE_REASON.TOOL_NAME_UNKNOWN};
   }
   const toolFailed = observation.status === 'error' || observation.status === 'failed';
   if (toolFailed || !isSuccessfulToolStatus(observation.status)) {
+    const identity = inferToolIdentity(lower, rawCommand, policy);
     return withStep({
       toolName, succeeded: false, isQuery: false,
       statusKind: toolFailed ? 'FAILED' : 'INCOMPLETE',
-      queryRecognized: inferQueryRecognition(lower, rawCommand, policy),
+      ...identity,
       reason: toolFailed
         ? (requiredStepId ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED : TOOL_IGNORE_REASON.TOOL_FAILED)
         : TOOL_IGNORE_REASON.TOOL_NOT_COMPLETED,
@@ -258,20 +276,21 @@ export function classifyToolObservation(
 
   if (PREPARATION_TOOLS.has(lower)) {
     return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
-      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.PREPARATION_ONLY};
+      queryRecognized: 'NO', recognitionSource: 'NONE', reason: TOOL_IGNORE_REASON.PREPARATION_ONLY};
   }
   if (WRITE_FILE_TOOLS.has(lower)) {
     return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
-      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.NON_QUERY_TOOL};
+      queryRecognized: 'NO', recognitionSource: 'NONE', reason: TOOL_IGNORE_REASON.NON_QUERY_TOOL};
   }
   if (ORCHESTRATION_TOOLS.has(lower)) {
     return {toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
-      queryRecognized: 'NO', reason: TOOL_IGNORE_REASON.ORCHESTRATION_WRAPPER_ONLY};
+      queryRecognized: 'NO', recognitionSource: 'NONE', reason: TOOL_IGNORE_REASON.ORCHESTRATION_WRAPPER_ONLY};
   }
   if (!processOk) {
+    const identity = inferToolIdentity(lower, rawCommand, policy);
     return withStep({
       toolName, succeeded: false, isQuery: false, statusKind: 'FAILED',
-      queryRecognized: inferQueryRecognition(lower, rawCommand, policy),
+      ...identity,
       reason: requiredStepId ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED : TOOL_IGNORE_REASON.TOOL_FAILED,
     });
   }
@@ -290,19 +309,23 @@ export function classifyToolObservation(
 
   if (lower.startsWith('dbhub') || lower.includes('__dbhub')) {
     const kind = classifyDbHubTool(lower, policy);
+    const isQuery = kind === 'QUERY';
     return {
-      toolName, succeeded: true, isQuery: kind === 'QUERY', statusKind: 'SUCCEEDED',
-      queryRecognized: kind === 'QUERY' ? 'YES' : 'NO',
-      reason: kind === 'QUERY' ? 'QUERY_RECOGNIZED'
+      toolName, succeeded: true, isQuery, ...(isQuery ? {isBusinessExecution: true} : {}),
+      statusKind: 'SUCCEEDED',
+      queryRecognized: isQuery ? 'YES' : 'NO',
+      recognitionSource: isQuery ? 'DBHUB_SQL' : 'NONE',
+      reason: isQuery ? 'QUERY_RECOGNIZED'
         : kind === 'METADATA' ? TOOL_IGNORE_REASON.METADATA_LOOKUP_ONLY : TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY,
     };
   }
   if (isConfiguredMcpTool(lower, policy)) {
-    return {toolName, succeeded: true, isQuery: true, statusKind: 'SUCCEEDED',
-      queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
+    return {toolName, succeeded: true, isQuery: true, isBusinessExecution: true, statusKind: 'SUCCEEDED',
+      queryRecognized: 'YES', recognitionSource: 'CONFIGURED_MCP', reason: 'QUERY_RECOGNIZED'};
   }
   return {
-    toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED', queryRecognized: 'NO',
+    toolName, succeeded: true, isQuery: false, statusKind: 'SUCCEEDED',
+    queryRecognized: 'NO', recognitionSource: 'NONE',
     reason: isKnowledgeOrDocsTool(lower) ? TOOL_IGNORE_REASON.MCP_KNOWLEDGE_RETRIEVAL : TOOL_IGNORE_REASON.MCP_TOOL_NOT_QUERY,
   };
 }
