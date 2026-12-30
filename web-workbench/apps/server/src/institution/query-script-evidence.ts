@@ -173,10 +173,20 @@ function parseShellCommand(command: string): {segments: CommandSegment[]; reliab
 
 function mapOutputToClassification(
   output: ScriptOutputAssessment,
-  allowGeneralNonEmptyOutput: boolean,
+  options: {allowGeneralNonEmptyOutput: boolean; requireBusinessPayloadForEnvelope: boolean},
 ): ShellClassification {
   switch (output.kind) {
     case 'EXPLICIT_SUCCESS':
+      // R17-10：仅凭名称推测（INFERRED）的脚本，单独的成功标志不足以证明完成业务查询，
+      // 必须携带实际业务结果，或通过 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置脚本名。
+      if (options.requireBusinessPayloadForEnvelope && !output.hasBusinessPayload) {
+        return {succeeded: true, isQuery: false, queryRecognized: 'YES',
+          reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
+      }
+      return {
+        succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED',
+        ...(output.isEmptyResult ? {isEmptyQueryResult: true} : {}),
+      };
     case 'VERIFIED_BUSINESS_DATA':
     case 'VERIFIED_EMPTY_RESULT':
       return {
@@ -199,7 +209,7 @@ function mapOutputToClassification(
     case 'UNVERIFIED_OUTPUT':
       // R17-1：已明确识别的可信业务查询脚本在无失败、非空且来源明确时允许直接采纳，
       // 不强制要求固定 JSON 字段（兼容自定义 JSON、普通业务文本与多行输出）。
-      if (allowGeneralNonEmptyOutput) {
+      if (options.allowGeneralNonEmptyOutput) {
         return {succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
       }
       return {succeeded: true, isQuery: false, queryRecognized: 'YES',
@@ -365,11 +375,15 @@ export function classifyShellQueryCommand(
       reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
   }
   if (matched) {
-    // R17-7：仅 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置的可信查询脚本允许通用非空输出兼容；
-    // 名称自动推测（INFERRED）与自定义命令前缀（COMMAND_PREFIX）继续保留 R16 输出校验能力。
-    const allowGeneralNonEmptyOutput = matched.kind === 'CONFIGURED_SCRIPT' &&
-      !outputIsOnlyNeutralEcho(input.outputText, segments);
-    return mapOutputToClassification(output, allowGeneralNonEmptyOutput);
+    // R17-7 / R17-10：
+    // - 仅 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置的可信查询脚本允许通用非空输出兼容；
+    // - 仅凭名称推测（INFERRED）的脚本拒绝裸成功标志，须携带实际业务结果；
+    // - 自定义命令前缀（COMMAND_PREFIX）继续保留 R16 输出校验能力。
+    return mapOutputToClassification(output, {
+      allowGeneralNonEmptyOutput: matched.kind === 'CONFIGURED_SCRIPT' &&
+        !outputIsOnlyNeutralEcho(input.outputText, segments),
+      requireBusinessPayloadForEnvelope: matched.kind === 'INFERRED',
+    });
   }
   if (execution.conditionalQuerySegmentFound) {
     return {succeeded: true, isQuery: false, queryRecognized: 'YES',

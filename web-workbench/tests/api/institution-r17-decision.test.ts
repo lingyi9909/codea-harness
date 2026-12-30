@@ -355,10 +355,15 @@ test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验�
       'elif mode == "custom": print(\'{"custom_key":"v1","hits":17}\')\n' +
       'elif mode == "fail": print("fatal"); sys.exit(1)\n',
       'utf8');
+    const pyEnv = {...process.env, PYTHONIOENCODING: 'utf-8'};
     for (const mode of ['text', 'custom'] as const) {
       const proc: SpawnSyncReturns<string> = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), mode],
-        {encoding: 'utf8'});
-      assert.equal(proc.status, 0);
+        {encoding: 'utf8', env: pyEnv});
+      assert.equal(
+        proc.status,
+        0,
+        `mode=${mode} status=${String(proc.status)} error=${String(proc.error ?? '')} stderr=${proc.stderr ?? ''}`,
+      );
       const res = await runFullScenario({
         name: `r17-py-${mode}`,
         env: SCRIPT_NAME_ONLY_ENV,
@@ -372,8 +377,12 @@ test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验�
       assert.equal(res.status, 'SUCCEEDED', mode);
     }
     const failProc: SpawnSyncReturns<string> = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), 'fail'],
-      {encoding: 'utf8'});
-    assert.equal(failProc.status, 1);
+      {encoding: 'utf8', env: pyEnv});
+    assert.equal(
+      failProc.status,
+      1,
+      `mode=fail status=${String(failProc.status)} error=${String(failProc.error ?? '')} stderr=${failProc.stderr ?? ''}`,
+    );
     const failRes = await runFullScenario({
       name: 'r17-py-fail',
       env: SCRIPT_NAME_ONLY_ENV,
@@ -465,11 +474,82 @@ test('R17-7 仅显式配置查询脚本允许通用非空输出；名称推测�
     }
   });
 
-test('R17-8 明确无法完成/无法继续排查不得误报成功；目标系统业务失败报告与重试恢复仍正常成功（含重启恢复）',
+test('R17-10 未配置查询脚本时，名称推测辅助脚本仅返回 success:true 不得冒充查询成功（主会话/子 Agent 含重启恢复）',
+  {timeout: 180000}, async () => {
+    // 1. 主会话：query_logs.py 失败，generate_query_report.py 仅返回 {"success":true} -> 正常执行与重启恢复均 UNKNOWN
+    for (const preDispatch of [false, true]) {
+      const mainSpoof = await runFullScenario({
+        name: `r17-10-main-bare-ok-${preDispatch ? 'rec' : 'run'}`,
+        env: {},
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已生成。',
+        parts: [
+          {name: 'shell', id: 'q-fail', input: {command: 'python scripts/query_logs.py'}, exitCode: 1, text: 'db err'},
+          {name: 'shell', id: 'rep-ok', input: {command: 'python scripts/generate_query_report.py'},
+            text: '{"success":true}'},
+        ],
+      });
+      assert.equal(mainSpoof.status, 'UNKNOWN', `preDispatch=${preDispatch} 主会话名称推测脚本裸 success:true 不得成功`);
+      assert.equal(mainSpoof.diag?.evidenceCount, 0);
+      assert.ok(mainSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+
+      // 2. 子 Agent：query_logs.py 失败，generate_query_report.py 仅返回 {"success":true} -> 正常执行与重启恢复均 UNKNOWN
+      const subName = `r17-10-sub-bare-ok-${preDispatch ? 'rec' : 'run'}`;
+      const subSpoof = await runFullScenario({
+        name: subName,
+        env: {},
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，子 Agent 已生成报告。',
+        parts: [{name: 'task', id: 'sub-wrap', input: {description: 'query logs'}, text: 'delegated'}],
+        children: [{
+          id: `child-${subName}`,
+          parentID: `p2-root-${subName}`,
+          directory: '$SCENE_DIR',
+          toolParts: [
+            {name: 'shell', id: 'sub-q-fail', input: {command: 'python scripts/query_logs.py'}, exitCode: 1, text: 'err'},
+            {name: 'shell', id: 'sub-rep-ok', input: {command: 'python scripts/generate_query_report.py'},
+              text: '{"success":true}'},
+          ],
+        }],
+      });
+      assert.equal(subSpoof.status, 'UNKNOWN', `preDispatch=${preDispatch} 子 Agent 名称推测脚本裸 success:true 不得成功`);
+      assert.equal(subSpoof.diag?.evidenceCount, 0);
+      assert.ok(subSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+
+      // 3. 正例对照：显式配置脚本名返回 {"success":true}，或未配置推测脚本携带实际业务结果 -> 正常 SUCCEEDED
+      const configuredBareOk = await runFullScenario({
+        name: `r17-10-configured-bare-ok-${preDispatch ? 'rec' : 'run'}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到目标报文。',
+        parts: [{name: 'shell', id: 'cfg-ok', input: {command: 'python scripts/log_collector.py'},
+          text: '{"success":true}'}],
+      });
+      assert.equal(configuredBareOk.status, 'SUCCEEDED', `preDispatch=${preDispatch} 显式配置脚本应允许裸 success:true`);
+
+      const inferredWithPayload = await runFullScenario({
+        name: `r17-10-inferred-payload-${preDispatch ? 'rec' : 'run'}`,
+        env: {},
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到 1 条报文。',
+        parts: [{name: 'shell', id: 'inf-ok', input: {command: 'python scripts/query_logs.py'},
+          text: '{"success":true,"records":[{"msgSn":"000123"}]}'}],
+      });
+      assert.equal(inferredWithPayload.status, 'SUCCEEDED', `preDispatch=${preDispatch} 名称推测脚本携带业务结果应成功`);
+    }
+  });
+
+test('R17-8/R17-11 明确无法完成/无法继续排查不得误报成功；目标系统业务失败报告与重试恢复仍正常成功（含重启恢复）',
   {timeout: 180000}, async () => {
     const incompleteAnswers = [
       {id: 'cannot-finish', answer: '已取得流水号，后续数据库查询失败，无法完成排查。'},
       {id: 'cannot-continue', answer: '已查到报文，但后续日志查询失败，无法继续排查。'},
+      {id: 'cannot-finish-this', answer: '已取得流水号，后续数据库查询失败，无法完成本次排查。'},
+      {id: 'cannot-continue-this', answer: '已查到报文，但后续日志查询失败，无法继续本次排查。'},
     ];
     for (const preDispatch of [false, true]) {
       for (const item of incompleteAnswers) {
@@ -495,13 +575,26 @@ test('R17-8 明确无法完成/无法继续排查不得误报成功；目标系�
           `${item.id} preDispatch=${preDispatch} 应记录 FINAL_ANSWER / PARTIAL_EVIDENCE`);
       }
 
-      // 正例对照：已完成排查但指出目标系统业务失败（即使含“无法完成对账”等业务失败描述）仍正常 SUCCEEDED
+      // 结构化 incomplete 优先处理 -> UNKNOWN（STRUCTURED_STATUS）
+      const structuredIncomplete = await runFullScenario({
+        name: `r17-11-structured-incomplete-${preDispatch ? 'rec' : 'run'}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '{"status":"incomplete","summary":"排查已完成，查到部分日志"}',
+        parts: [{name: 'shell', id: 'q-inc', input: {command: 'python scripts/log_collector.py'}, text: 'trace=T001'}],
+      });
+      assert.equal(structuredIncomplete.status, 'UNKNOWN');
+      assert.ok(parseDecisionDetails(structuredIncomplete).some(d =>
+        d.decisionSource === DECISION_SOURCE.STRUCTURED_STATUS && d.reason === 'STRUCTURED_STATUS_INSUFFICIENT'));
+
+      // 正例对照：已完成排查但指出目标系统业务失败（即使含“无法完成对账/无法继续本次扣款”等目标业务描述）仍正常 SUCCEEDED
       const completedReport = await runFullScenario({
         name: `r17-8-complete-ok-${preDispatch ? 'rec' : 'run'}`,
         env: SCRIPT_NAME_ONLY_ENV,
         preDispatch,
         messageOrder: 'desc',
-        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败，无法完成对账。',
+        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败，无法继续本次扣款。',
         toolMessages: [
           {id: 'm1', createdOffsetMs: 5, parts: [
             {name: 'shell', id: 'q-retry-fail', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'err'},

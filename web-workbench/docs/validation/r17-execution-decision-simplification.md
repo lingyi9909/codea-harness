@@ -34,3 +34,15 @@
 | R17-6 | `tests/api/institution-r17-decision.test.ts` | 引入 `type SpawnSyncReturns`，为真实 Python 子进程调用的 `proc` / `failProc` 显式声明 `SpawnSyncReturns<string>`，修复后端 `tsc` TS7022 |
 | R17-7 | `query-command-source.ts`、`query-script-evidence.ts` | 将 `ScriptSegmentMatch` 明确拆分为 `CONFIGURED_SCRIPT`（显式配置脚本）、`INFERRED`（名称推测脚本）、`COMMAND_PREFIX`（命令前缀）三类；仅 `CONFIGURED_SCRIPT` 启用通用非空输出兼容，名称推测与命令前缀完整保留 R16 输出校验能力并恢复 `phase2` 回归通过 |
 | R17-8 | `business-contract.ts` | 在现有 `PARTIAL_SIGNAL` 中补齐明确指向排查/取证/核验动作的“无法完成排查”“无法继续排查”等表达，命中的未完成回答统一落 `UNKNOWN`（`FINAL_ANSWER` / `PARTIAL_EVIDENCE`），不恢复 `AGENT_FAILED_SIGNAL`，不影响“下游系统查询失败”完整报告及重试恢复场景 |
+| R17-9 | `tests/api/institution-r17-decision.test.ts` | 真实 Python 子进程 `spawnSync` 显式注入 `PYTHONIOENCODING=utf-8`（保留原 `process.env`），断言失败时输出 `mode`、`status`、`error` 与 `stderr`，修复 Windows CP1252 中文输出 `UnicodeEncodeError` |
+| R17-10 | `query-script-output.ts`、`query-script-evidence.ts` | `ScriptOutputAssessment` 新增 `hasBusinessPayload` 标记；对仅凭名称推测（`INFERRED`）的脚本拒绝仅含裸成功标志（如 `{"success":true}`）的输出，防止辅助脚本冒充业务查询；显式配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS` 的可信脚本不受影响，继续支持任意非空业务输出与裸成功标志 |
+| R17-11 | `business-contract.ts` | 在 `PARTIAL_SIGNAL` 动词-宾语分支中补齐 `本次/当前/此次/本轮` 修饰词，覆盖“无法完成本次排查”“无法继续本次排查”，返回 `UNKNOWN`（`FINAL_ANSWER` / `PARTIAL_EVIDENCE`），保留目标业务失败报告正常 `SUCCEEDED` 与结构化 `incomplete` 优先处理 |
+
+### R17-10 兼容性变化及旧测试冲突断言更新说明
+
+- **兼容性变化**：对于未配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS`、仅靠脚本名推测（`INFERRED`）且仅返回裸 `{"success":true}`（不含业务记录、计数或数据字段）的历史查询脚本，现需在启动环境通过 `HARNESS_INSTITUTION_QUERY_SCRIPTS=脚本名.py` 显式配置脚本名（或在输出中携带实际业务结果）。
+- **逐项更新的直接冲突旧测试**：
+  1. `tests/api/institution-query-evidence-phase2.test.ts`：原未配置脚本的裸 `{"success":true}` 用例改为双断言——未配置推测脚本拒绝（`QUERY_SCRIPT_OUTPUT_UNVERIFIED`），显式配置脚本名后通过。
+  2. `tests/api/institution-query-evidence-phase3.test.ts`：`42-long-tail-ok` 与 `61-single-retry-ok` 为未配置推测脚本补充 `"records"` 业务结果载荷，保留 120KB 尾部读取与单调用失败重试验证语义。
+  3. `tests/api/institution-query-evidence-phase4.test.ts`：`B07`（模拟与真实 Python `query_long_tail_ok.py`）补充 `"records"` 业务结果载荷，保留 4000 行前置日志的尾部读取验证。
+  4. `tests/api/institution-query-evidence-r16.test.ts`：`T04` 分类器单测改为校验未配置推测脚本拒绝裸 `{"success":true}`、携带 `"records":[]` 通过、已配置脚本允许裸 `{"success":true}`；端到端 `r16-t04` 显式配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS=query_message.py`。

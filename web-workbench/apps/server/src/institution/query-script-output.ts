@@ -30,6 +30,8 @@ export type ScriptOutputAssessment = {
   kind: ScriptOutputKind;
   /** R16-12：结构化输出明确表明查得 0 条记录（用于无数据提前结束判定，不依赖自然语言）。 */
   isEmptyResult?: boolean;
+  /** R17-10：输出中是否包含实际业务结果载荷（仅状态信封如 {"success":true} 为 false）。 */
+  hasBusinessPayload?: boolean;
   hasExplicitFailure?: boolean;
   lastFailureStart?: number;
   lastPositiveStart?: number;
@@ -443,9 +445,21 @@ export function assessScriptOutput(
     return {kind: 'TRUNCATED_UNVERIFIED', ...meta};
   }
   const resolvedKind = finalKind ?? assessPlainText(outputText);
+  const priorPayloadValid = Boolean(
+    lastPayloadEmpty &&
+    lastEnvelope &&
+    lastPayloadEmpty.start < lastEnvelope.start &&
+    !(tracebackAt >= 0 && lastPayloadEmpty.start < tracebackAt),
+  );
+  const hasBusinessPayload =
+    resolvedKind === 'VERIFIED_BUSINESS_DATA' ||
+    resolvedKind === 'VERIFIED_EMPTY_RESULT' ||
+    (resolvedKind === 'EXPLICIT_SUCCESS' &&
+      (Boolean(lastEnvelope?.carriesPayload) || priorPayloadValid));
   return {
     kind: resolvedKind,
     ...(isEmptyResult || resolvedKind === 'VERIFIED_EMPTY_RESULT' ? {isEmptyResult: true} : {}),
+    ...(hasBusinessPayload ? {hasBusinessPayload: true} : {}),
     ...meta,
   };
 }
