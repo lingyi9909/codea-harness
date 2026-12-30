@@ -75,11 +75,15 @@ type Scenario =
   | 'stage-only-structured-summary-querying'
   | 'stage-only-structured-summary-waiting';
 
-const queryToolPart = (name = 'dbhub_execute_sql', status = 'success') => ({
-  id: 'part-' + name,
+/**
+ * 构造查询工具 part。callKey 用于区分同名工具的多次独立调用（独立 part ID 与 callID），
+ * 避免两次调用被聚合器按同一 callID 合并。
+ */
+const queryToolPart = (name = 'dbhub_execute_sql', status = 'success', callKey = name) => ({
+  id: 'part-' + callKey,
   type: 'tool',
   tool: name,
-  callID: 'call-' + name,
+  callID: 'call-' + callKey,
   state: {status},
 });
 
@@ -108,6 +112,8 @@ async function runScenario(scenario: Scenario) {
   let nativeEventsEmitted = 0;
   let formListAttempts = 0;
   let submitted = false;
+  // 固定的消息时间基准，使多次轮询读取到的工具调用先后顺序稳定一致。
+  const toolRecoveryBase = Date.now();
 
   const native = {
     event: {subscribe: async function* ({signal}: {signal: AbortSignal}) {
@@ -221,10 +227,13 @@ async function runScenario(scenario: Scenario) {
           content: [{type: 'text', text: ''}],
         }));
       } else if (scenario === 'tool-recovery') {
+        // OpenCode 的 message.list 使用 order:'desc'（最新消息在前）：
+        // 先执行的失败调用（base+10）在后，重试成功并给出结论的消息（base+20）在前。
+        messages.push(assistantMessage('已核验 3 条异常报文，原因如下：网关超时。',
+          {time: {completed: toolRecoveryBase + 20}}));
         messages.push({id: 'tool-failed-msg', type: 'assistant', finish: 'tool-calls',
-          time: {completed: Date.now()},
-          content: [queryToolPart('dbhub_execute_sql', 'error')]});
-        messages.push(assistantMessage('已核验 3 条异常报文，原因如下：网关超时。'));
+          time: {completed: toolRecoveryBase + 10},
+          content: [queryToolPart('dbhub_execute_sql', 'error', 'dbhub_execute_sql-failed-1')]});
       } else if (scenario === 'no-match-with-evidence') {
         messages.push(assistantMessage('已完成查询，未查询到匹配报文，共 0 条。'));
       } else if (scenario === 'truncated-result') {
