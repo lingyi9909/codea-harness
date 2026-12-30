@@ -171,7 +171,10 @@ function parseShellCommand(command: string): {segments: CommandSegment[]; reliab
   return {segments, reliable};
 }
 
-function mapOutputToClassification(output: ScriptOutputAssessment): ShellClassification {
+function mapOutputToClassification(
+  output: ScriptOutputAssessment,
+  allowGeneralNonEmptyOutput: boolean,
+): ShellClassification {
   switch (output.kind) {
     case 'EXPLICIT_SUCCESS':
     case 'VERIFIED_BUSINESS_DATA':
@@ -194,9 +197,31 @@ function mapOutputToClassification(output: ScriptOutputAssessment): ShellClassif
       return {succeeded: true, isQuery: false, queryRecognized: 'YES',
         reason: TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED};
     case 'UNVERIFIED_OUTPUT':
+      // R17-1：已明确识别的可信业务查询脚本在无失败、非空且来源明确时允许直接采纳，
+      // 不强制要求固定 JSON 字段（兼容自定义 JSON、普通业务文本与多行输出）。
+      if (allowGeneralNonEmptyOutput) {
+        return {succeeded: true, isQuery: true, queryRecognized: 'YES', reason: 'QUERY_RECOGNIZED'};
+      }
       return {succeeded: true, isQuery: false, queryRecognized: 'YES',
         reason: TOOL_IGNORE_REASON.QUERY_SCRIPT_OUTPUT_UNVERIFIED};
   }
+}
+
+/** 若命令包含静态中性回显（如 `; echo done`）且全部输出仅由该回显构成，说明查询脚本本身未产出有效输出。 */
+function outputIsOnlyNeutralEcho(
+  outputText: string | undefined,
+  segments: readonly CommandSegment[],
+): boolean {
+  if (!outputText?.trim()) return false;
+  const echoTexts = new Set(
+    segments
+      .filter(segment => isStaticNeutralEcho(segment.tokens))
+      .map(segment => segment.tokens.slice(1).join(' ').trim())
+      .filter(Boolean),
+  );
+  if (!echoTexts.size) return false;
+  const lines = outputText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every(line => echoTexts.has(line));
 }
 
 /** 只回答查询脚本是否必然执行，不参与 stdout 归属判断。 */
@@ -340,7 +365,7 @@ export function classifyShellQueryCommand(
       reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
   }
   if (matched) {
-    return mapOutputToClassification(output);
+    return mapOutputToClassification(output, !outputIsOnlyNeutralEcho(input.outputText, segments));
   }
   if (execution.conditionalQuerySegmentFound) {
     return {succeeded: true, isQuery: false, queryRecognized: 'YES',

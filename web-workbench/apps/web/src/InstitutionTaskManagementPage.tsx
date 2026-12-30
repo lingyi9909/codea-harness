@@ -46,8 +46,8 @@ const taskFailureReason:Record<string,string>={
   INSTITUTION_EXECUTION_INTERRUPTED:'原生执行被人工或外部中断，未得到完整排查结论',
   INSTITUTION_FORM_REQUIRED:'排查过程中需要人工填写表单，机构接口不能代填，已明确失败',
   INSTITUTION_PERMISSION_REQUIRED:'任务执行期间需要人工权限授权，已停止等待',
-  INSTITUTION_BUSINESS_FAILED:'排查已完成，但业务结论为失败（请查看最终结论与诊断）',
-  INSTITUTION_BUSINESS_BLOCKED:'排查受阻（权限、证据或依赖不足），未形成可信结论',
+  INSTITUTION_BUSINESS_FAILED:'排查任务执行失败（如必要步骤失败或结构化排查状态返回失败）；失败任务不保存最终结论，请查看下方任务执行诊断与查询证据识别结果',
+  INSTITUTION_BUSINESS_BLOCKED:'排查任务受阻（结构化排查状态明确返回受阻）；失败任务不保存最终结论，请查看下方任务执行诊断',
   INSTITUTION_INTERRUPT_UNVERIFIED:'已请求中断原生会话，但尚未确认其停止；保留占用等待重启对账',
   INSTITUTION_RESULT_UNVERIFIED:'Agent 执行结束但缺少有效查询证据或仅有阶段性回复，结论待核验',
   INSTITUTION_EMPTY_RESULT:'原生会话执行完毕，但没有返回有效结论',
@@ -78,7 +78,8 @@ const diagnosticLabels:Record<string,string>={
   NATIVE_PERMISSION_ASKED:'原生权限待授权',
   STATUS_READ_RETRY:'状态查询重试',STATUS_READ_RECOVERED:'状态查询恢复',
   NATIVE_EVENT_STREAM_RECONNECT:'原生事件流断开重连',PERMISSION_REQUIRED:'执行权限不足',
-  FINAL_RESULT_RECEIVED:'收到最终结论',EXECUTION_TIMEOUT:'原生执行等待超时',
+  FORM_REQUIRED:'需要人工填写表单',BUSINESS_FAILED:'排查任务判定失败',BUSINESS_BLOCKED:'排查任务受阻',
+  FINAL_RESULT_RECEIVED:'收到最终结论',RESULT_TRUNCATED:'最终结论已截断',EXECUTION_TIMEOUT:'原生执行等待超时',
   RESULT_EVIDENCE_MISSING:'业务查询证据缺失',RESULT_EVIDENCE_RECHECK:'业务查询证据复核',
   QUERY_EVIDENCE_DIAGNOSTIC:'业务查询证据识别诊断',
   TASK_SUCCEEDED:'任务完成',TASK_FAILED:'任务失败',TASK_UNKNOWN:'执行结果待核验',
@@ -136,6 +137,25 @@ const rejectionReasonLabels:Record<string,string>={
 const callStatusLabels:Record<string,string>={
   SUCCEEDED:'成功',FAILED:'失败',INCOMPLETE:'未完成',OMITTED:'已省略',
 };
+const decisionSourceLabels:Record<string,string>={
+  NATIVE_EXECUTION:'原生执行失败',
+  TOOL_EXECUTION:'工具执行失败',
+  QUERY_EVIDENCE:'查询证据不足',
+  REQUIRED_STEP:'必要步骤执行失败',
+  STRUCTURED_STATUS:'结构化排查状态失败',
+  FINAL_ANSWER:'最终回答判定异常',
+};
+function formatDecisionDetail(detail:string):string|null{
+  if(!detail.startsWith('{'))return null;
+  try{
+    const parsed=JSON.parse(detail) as {decisionSource?:unknown;reason?:unknown;errorCode?:unknown};
+    if(typeof parsed.decisionSource!=='string')return null;
+    const source=decisionSourceLabels[parsed.decisionSource]??parsed.decisionSource;
+    const reason=typeof parsed.reason==='string'?parsed.reason:'—';
+    const code=typeof parsed.errorCode==='string'?` · 错误码：${parsed.errorCode}`:'';
+    return `判定来源：${source} · 原因码：${reason}${code}`;
+  }catch{return null;}
+}
 const queryRecognizedLabels:Record<string,string>={
   YES:'是',NO:'否',UNKNOWN:'未确认',
 };
@@ -195,7 +215,7 @@ function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiag
     return <section className="institution-evidence-card" aria-label="最新查询证据诊断">
       <h3>业务查询证据识别结果</h3>
       {body}
-      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别或返回既有 JSON 字段，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（支持纯脚本名或“脚本名=字段名:类型”，如 query.py=count:nonneg-int，多个用逗号分隔），必要后置步骤可配置 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
+      <p className="institution-evidence-hint">提示：仅加载 Skill、查看目录或普通文件读取不计入查询证据；若现场业务查询脚本未被识别，可在启动环境配置 HARNESS_INSTITUTION_QUERY_SCRIPTS（仅填写脚本名即可生效，如 log_collector.py；也支持可选字段契约“脚本名=字段名:类型”用于识别零条空结果，多个用逗号分隔），必要后置步骤可配置 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可配置 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。修改环境变量后需重启 C 服务，不会自动重投已结束任务。</p>
     </section>;
   }
   return <details className="institution-evidence-detail" open>
@@ -523,7 +543,7 @@ export function InstitutionTaskManagementPage(){
               {detail.result?.summary?<div className="institution-tasks-markdown"><Markdown>{detail.result.summary}</Markdown></div>:
                 <p className="institution-tasks-empty">{active(detail.status)?'任务尚未完成，完成后会自动显示最终结论。':
                   detail.status==='UNKNOWN'?'执行状态无法确认，需人工核验；不会自动重跑。':
-                  detail.status==='FAILED'?'任务执行失败，未产生最终结论。':'暂无最终返回结果。'}</p>}
+                  detail.status==='FAILED'?'任务执行失败，未保存最终结论，请查看下方「任务执行诊断」与「业务查询证据识别结果」定位具体判定来源与原因。':'暂无最终返回结果。'}</p>}
             </div>
             <section className="institution-task-logs" aria-label="任务执行诊断日志">
               <header><h3>任务执行诊断</h3><small>最新在前 · 仅本机管理员可查看 · 失败事件保留原始错误信息</small></header>
@@ -534,7 +554,7 @@ export function InstitutionTaskManagementPage(){
                   <strong>{diagnosticLabels[item.eventType]??item.eventType}</strong>
                   {item.eventType==='QUERY_EVIDENCE_DIAGNOSTIC'&&item.queryEvidence
                     ?<QueryEvidencePanel evidence={item.queryEvidence}/>
-                    :item.detail&&<code>{item.detail}</code>}
+                    :item.detail&&<code>{formatDecisionDetail(item.detail)??item.detail}</code>}
                   {item.failure&&<details className="institution-task-failure-detail">
                     <summary>查看失败原因与排查建议</summary>
                     <dl>

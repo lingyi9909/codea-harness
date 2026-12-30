@@ -15,11 +15,14 @@
 import {setTimeout as delay} from 'node:timers/promises';
 import type {ExecutionRegistry} from '../execution-registry.ts';
 import {
+  DECISION_SOURCE,
   DIAGNOSTIC_EVENT,
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
   INSTITUTION_LIMITS,
   NATIVE_EVENT_CAPABILITY,
+  decisionDiagnosticDetail,
+  diagnosticEventForFailureCode,
   institutionDigest,
 } from './constants.ts';
 import {TASK_DELIVERY_STAGE} from '../institution-task-store.ts';
@@ -250,7 +253,10 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
           }
           context.note(row.id, DIAGNOSTIC_EVENT.INTERRUPT_STOP_CONFIRMED);
         }
-        context.tasks.finish(row.id, 'FAILED', null, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+        const failCode = assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE;
+        context.note(row.id, diagnosticEventForFailureCode(failCode), 'ERROR',
+          decisionDiagnosticDetail(failCode, assessment.decisionSource, assessment.reason));
+        context.tasks.finish(row.id, 'FAILED', null, failCode);
         return;
       }
       if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
@@ -264,8 +270,11 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         return;
       }
       if (assessment.verdict === EXECUTION_VERDICT.UNKNOWN) {
-        context.tasks.finish(row.id, 'UNKNOWN', null,
-          assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE);
+        const unknownCode = assessment.errorCode ?? INSTITUTION_ERROR_CODE.RECOVERY_UNVERIFIABLE;
+        context.note(row.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN',
+          decisionDiagnosticDetail(unknownCode, assessment.decisionSource ?? DECISION_SOURCE.QUERY_EVIDENCE,
+            assessment.reason));
+        context.tasks.finish(row.id, 'UNKNOWN', null, unknownCode);
         return;
       }
       await delay(Math.min(INSTITUTION_LIMITS.NO_EVENT_POLL_MS, Math.max(1, end - Date.now())),

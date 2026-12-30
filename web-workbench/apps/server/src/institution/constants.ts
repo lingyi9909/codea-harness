@@ -31,6 +31,17 @@ export const EXECUTION_VERDICT = {
 } as const;
 export type ExecutionVerdict = (typeof EXECUTION_VERDICT)[keyof typeof EXECUTION_VERDICT];
 
+/** R17-3：终态判定来源（固定枚举，写入诊断日志时不含业务报文、命令参数或原始输出）。 */
+export const DECISION_SOURCE = {
+  NATIVE_EXECUTION: 'NATIVE_EXECUTION',
+  TOOL_EXECUTION: 'TOOL_EXECUTION',
+  QUERY_EVIDENCE: 'QUERY_EVIDENCE',
+  REQUIRED_STEP: 'REQUIRED_STEP',
+  STRUCTURED_STATUS: 'STRUCTURED_STATUS',
+  FINAL_ANSWER: 'FINAL_ANSWER',
+} as const;
+export type DecisionSource = (typeof DECISION_SOURCE)[keyof typeof DECISION_SOURCE];
+
 /**
  * 原生事件流能力状态。
  * - UNSUPPORTED：原生接口不提供事件订阅，允许旧版快照等价终态推断；
@@ -244,6 +255,26 @@ export function httpStatusForInstitutionCode(code: string): number {
 /** 构造统一的业务异常，避免各模块自行拼接状态码。 */
 export function institutionProblem(code: string, status = httpStatusForInstitutionCode(code)): AuthProblem {
   return new AuthProblem(status, code);
+}
+
+/** R17-3：将失败错误码映射为管理员可读的诊断事件（正常执行与重启恢复共用）。 */
+export function diagnosticEventForFailureCode(code: string): string {
+  switch (code) {
+    case INSTITUTION_ERROR_CODE.FORM_REQUIRED: return DIAGNOSTIC_EVENT.FORM_REQUIRED;
+    case INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED: return DIAGNOSTIC_EVENT.PERMISSION_REQUIRED;
+    case INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED: return DIAGNOSTIC_EVENT.BUSINESS_BLOCKED;
+    case INSTITUTION_ERROR_CODE.BUSINESS_FAILED: return DIAGNOSTIC_EVENT.BUSINESS_FAILED;
+    default: return DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR;
+  }
+}
+
+/** R17-3：生成仅含固定枚举的终态判定来源摘要（不含业务报文、命令参数或原始输出）。 */
+export function decisionDiagnosticDetail(
+  errorCode: string,
+  decisionSource: DecisionSource = DECISION_SOURCE.NATIVE_EXECUTION,
+  reason?: string,
+): string {
+  return JSON.stringify({decisionSource, reason: reason ?? errorCode, errorCode});
 }
 
 /** 只重试只读原生状态/目录调用；绝不重试 session.create() 或 session.prompt()。 */

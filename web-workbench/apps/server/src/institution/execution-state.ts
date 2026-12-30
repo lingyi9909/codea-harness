@@ -15,10 +15,12 @@
  * 5. 所有事件按原生事件 ID 去重，重复或乱序回放结果一致。
  */
 import {
+  DECISION_SOURCE,
   DIAGNOSTIC_EVENT,
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
   NATIVE_EVENT_CAPABILITY,
+  type DecisionSource,
   type ExecutionVerdict,
   type NativeEventCapability,
 } from './constants.ts';
@@ -126,6 +128,8 @@ export type RoundBaseline = {
 export type OutcomeAssessment = {
   verdict: ExecutionVerdict;
   errorCode?: string;
+  /** R17-3：终态判定来源（区分原生执行、工具执行、查询证据、必要步骤、结构化状态、最终回答）。 */
+  decisionSource?: DecisionSource;
   /** 是否需要尝试中断原生 Session（表单/权限阻断时）。 */
   interruptRequired: boolean;
   answer?: string;
@@ -148,6 +152,7 @@ const SENSITIVE_FORM_FIELD =
 type TerminalDecision = {
   verdict: 'FAILED' | 'UNKNOWN' | 'SUCCEEDED';
   errorCode: string | null;
+  decisionSource: DecisionSource | null;
   reason: string | null;
   answer?: string;
   evidence?: BusinessEvidence;
@@ -425,8 +430,8 @@ export class InstitutionExecutionState {
     }
 
     // 1. 失败判定始终高于成功证据：即使此前已得到 SUCCEEDED，本轮新出现的
-    //    原生失败、阻断或明确业务失败也必须升级为 FAILED。
-    const failure = this.detectFailure(business?.outcome);
+    //    原生失败、阻断或结构化负向状态也必须升级为 FAILED。
+    const failure = this.detectFailure(business?.outcome, business?.reason);
     if (failure) {
       return this.decide(failure);
     }
@@ -435,6 +440,7 @@ export class InstitutionExecutionState {
         ? this.decide({
           verdict: EXECUTION_VERDICT.FAILED,
           errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
+          decisionSource: DECISION_SOURCE.REQUIRED_STEP,
           reason: 'REQUIRED_STEP_FAILED',
           answer: final?.answer,
           evidence,
@@ -449,7 +455,7 @@ export class InstitutionExecutionState {
         return this.continueAssessment(evidence);
       }
       return this.evaluateCompletedAnswer(
-        final.answer, evidence, false, business?.outcome, parsedContract);
+        final.answer, evidence, false, business?.outcome, business?.reason, parsedContract);
     }
 
     // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底：
@@ -461,7 +467,7 @@ export class InstitutionExecutionState {
     if (legacyInferenceAllowed && !facts.active && facts.inboxCount === 0 && final &&
       !facts.formCheckUnavailable) {
       return this.evaluateCompletedAnswer(
-        final.answer, evidence, true, business?.outcome, parsedContract);
+        final.answer, evidence, true, business?.outcome, business?.reason, parsedContract);
     }
 
     return this.continueAssessment(evidence);
@@ -471,22 +477,27 @@ export class InstitutionExecutionState {
    * 汇总确定失败信号（失败优先于任何成功证据）。
    * 单独抽取以便快照与延迟原生事件复用同一套业务规则。
    */
-  private detectFailure(businessOutcome?: string): {
+  private detectFailure(businessOutcome?: string, businessReason?: string): {
     verdict: 'FAILED';
     errorCode: string;
+    decisionSource: DecisionSource;
     reason: string;
   } | null {
     if (this.roundFailedCode) {
       return {
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: this.roundFailedCode,
-        reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
+        decisionSource: DECISION_SOURCE.NATIVE_EXECUTION,
+        reason: this.roundFailedCode === INSTITUTION_ERROR_CODE.EXECUTION_INTERRUPTED
+          ? DIAGNOSTIC_EVENT.NATIVE_EXECUTION_INTERRUPTED
+          : DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
       };
     }
     if (this.permissionRequired) {
       return {
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED,
+        decisionSource: DECISION_SOURCE.NATIVE_EXECUTION,
         reason: DIAGNOSTIC_EVENT.PERMISSION_REQUIRED,
       };
     }
@@ -494,6 +505,7 @@ export class InstitutionExecutionState {
       return {
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: this.formBlockCode,
+        decisionSource: DECISION_SOURCE.NATIVE_EXECUTION,
         reason: DIAGNOSTIC_EVENT.FORM_REQUIRED,
       };
     }
@@ -501,23 +513,31 @@ export class InstitutionExecutionState {
       return {
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED,
-        reason: DIAGNOSTIC_EVENT.BUSINESS_BLOCKED,
+        decisionSource: DECISION_SOURCE.STRUCTURED_STATUS,
+        reason: businessReason ?? 'STRUCTURED_STATUS_BLOCKED',
       };
     }
     if (businessOutcome === BUSINESS_OUTCOME.FAILED) {
       return {
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
-        reason: DIAGNOSTIC_EVENT.BUSINESS_FAILED,
+        decisionSource: DECISION_SOURCE.STRUCTURED_STATUS,
+        reason: businessReason ?? 'STRUCTURED_STATUS_FAILED',
       };
     }
     return null;
   }
 
-  private failureAssessment(): {verdict: 'FAILED'; errorCode: string; reason: string} {
+  private failureAssessment(): {
+    verdict: 'FAILED';
+    errorCode: string;
+    decisionSource: DecisionSource;
+    reason: string;
+  } {
     return this.detectFailure() ?? {
       verdict: EXECUTION_VERDICT.FAILED,
       errorCode: INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED,
+      decisionSource: DECISION_SOURCE.NATIVE_EXECUTION,
       reason: DIAGNOSTIC_EVENT.NATIVE_EXECUTION_FAILED,
     };
   }
@@ -532,6 +552,7 @@ export class InstitutionExecutionState {
     evidence: BusinessEvidence,
     legacyFallback: boolean,
     businessOutcome?: string,
+    businessReason?: string,
     contract?: BusinessContract | null,
   ): OutcomeAssessment {
     if (evidence.hasFailedRequiredStep) {
@@ -539,6 +560,7 @@ export class InstitutionExecutionState {
       return this.decide({
         verdict: EXECUTION_VERDICT.FAILED,
         errorCode: INSTITUTION_ERROR_CODE.BUSINESS_FAILED,
+        decisionSource: DECISION_SOURCE.REQUIRED_STEP,
         reason: 'REQUIRED_STEP_FAILED',
         answer,
         evidence,
@@ -548,28 +570,36 @@ export class InstitutionExecutionState {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
+        decisionSource: DECISION_SOURCE.FINAL_ANSWER,
         reason: 'EMPTY_ANSWER',
       });
     }
     if (businessOutcome === BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE ||
       businessOutcome === BUSINESS_OUTCOME.PARTIAL) {
-      // 明确部分取证（含结构化正向状态包裹的未闭环摘要）与证据不足均不得对外报成功。
-      // 部分取证由 business-contract 统一仲裁，不依赖是否命中数据级错误报告关键词；
-      // 明确执行失败与权限阻断已在 detectFailure 中优先落 FAILED。
+      const fromStructured = Boolean(businessReason?.startsWith('STRUCTURED_'));
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
-        reason: businessOutcome === BUSINESS_OUTCOME.PARTIAL ? 'PARTIAL_EVIDENCE' : 'INSUFFICIENT_EVIDENCE',
+        decisionSource: fromStructured ? DECISION_SOURCE.STRUCTURED_STATUS : DECISION_SOURCE.FINAL_ANSWER,
+        reason: fromStructured && businessReason
+          ? businessReason
+          : businessOutcome === BUSINESS_OUTCOME.PARTIAL ? 'PARTIAL_EVIDENCE' : 'INSUFFICIENT_EVIDENCE',
         answer,
         evidence,
       });
     }
     if (!evidence.hasCompletedQueryTool) {
-      // 结构化结果只是业务声明，必须同时存在已完成的业务查询工具记录。
+      const stageOnly = isStageOnlyReply(answer, contract);
+      const hadToolFailure = !stageOnly && Boolean(evidence.queryEvidence?.ignoredTools.some(item =>
+        item.reason === TOOL_IGNORE_REASON.TOOL_FAILED ||
+        item.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED));
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
-        reason: isStageOnlyReply(answer, contract) ? 'STAGE_ONLY_REPLY' : 'QUERY_EVIDENCE_MISSING',
+        decisionSource: stageOnly ? DECISION_SOURCE.FINAL_ANSWER
+          : hadToolFailure ? DECISION_SOURCE.TOOL_EXECUTION : DECISION_SOURCE.QUERY_EVIDENCE,
+        reason: stageOnly ? 'STAGE_ONLY_REPLY'
+          : hadToolFailure ? 'TOOL_EXECUTION_FAILED' : 'QUERY_EVIDENCE_MISSING',
         answer,
         evidence,
       });
@@ -595,6 +625,7 @@ export class InstitutionExecutionState {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
+        decisionSource: DECISION_SOURCE.QUERY_EVIDENCE,
         reason: TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING,
         answer,
         evidence: missingEvidence,
@@ -604,6 +635,7 @@ export class InstitutionExecutionState {
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
+        decisionSource: DECISION_SOURCE.FINAL_ANSWER,
         reason: 'STAGE_ONLY_REPLY',
         answer,
         evidence,
@@ -642,6 +674,7 @@ export class InstitutionExecutionState {
   private decide(input: {
     verdict: 'FAILED' | 'UNKNOWN' | 'SUCCEEDED';
     errorCode?: string;
+    decisionSource?: DecisionSource;
     reason?: string;
     answer?: string;
     evidence?: BusinessEvidence;
@@ -650,6 +683,7 @@ export class InstitutionExecutionState {
     const decision: TerminalDecision = {
       verdict: input.verdict,
       errorCode: input.errorCode ?? null,
+      decisionSource: input.decisionSource ?? null,
       reason: input.reason ?? null,
       ...(input.answer !== undefined ? {answer: input.answer} : {}),
       ...(input.evidence ? {evidence: input.evidence} : {}),
@@ -669,6 +703,7 @@ export class InstitutionExecutionState {
     return {
       verdict: decision.verdict,
       ...(decision.errorCode ? {errorCode: decision.errorCode} : {}),
+      ...(decision.decisionSource ? {decisionSource: decision.decisionSource} : {}),
       ...(decision.reason ? {reason: decision.reason} : {}),
       ...(decision.answer !== undefined ? {answer: decision.answer} : {}),
       ...(decision.evidence ? {evidence: decision.evidence} : {}),

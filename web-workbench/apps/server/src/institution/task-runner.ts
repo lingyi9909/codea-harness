@@ -20,12 +20,16 @@ import type {chatConnection} from '../modules/chat/connection.ts';
 import type {InstitutionTaskStore, TaskRow} from '../institution-task-store.ts';
 import type {InstitutionIntegrationDeps} from '../institution-integration.ts';
 import {
+  DECISION_SOURCE,
   DIAGNOSTIC_EVENT,
   EXECUTION_VERDICT,
   INSTITUTION_ERROR_CODE,
   INSTITUTION_LIMITS,
   NATIVE_EVENT_CAPABILITY,
+  type DecisionSource,
   type NativeEventCapability,
+  decisionDiagnosticDetail,
+  diagnosticEventForFailureCode,
   httpStatusForInstitutionCode,
   transientInstitutionPollError,
 } from './constants.ts';
@@ -193,22 +197,6 @@ async function deliverPrompt(
   host.note(task.id, DIAGNOSTIC_EVENT.PROMPT_ACCEPTED);
 }
 
-/** 将失败错误码映射为管理员可读的诊断事件，避免多层嵌套三元表达式。 */
-function diagnosticForFailureCode(code: string): string {
-  switch (code) {
-    case INSTITUTION_ERROR_CODE.FORM_REQUIRED:
-      return DIAGNOSTIC_EVENT.FORM_REQUIRED;
-    case INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED:
-      return DIAGNOSTIC_EVENT.PERMISSION_REQUIRED;
-    case INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED:
-      return DIAGNOSTIC_EVENT.BUSINESS_BLOCKED;
-    case INSTITUTION_ERROR_CODE.BUSINESS_FAILED:
-      return DIAGNOSTIC_EVENT.BUSINESS_FAILED;
-    default:
-      return DIAGNOSTIC_EVENT.TASK_EXECUTION_ERROR;
-  }
-}
-
 /**
  * 统一处理确定失败：必要时先确认原生会话已停止，再写诊断并抛出业务异常。
  * 停止不可确认时抛出 UnconfirmedStopError，由上层保留并发占位等待对账。
@@ -221,13 +209,15 @@ async function failTask(
   errorCode: string,
   interruptRequired: boolean,
   definiteFailure: {value: boolean},
+  decision?: {decisionSource?: DecisionSource; reason?: string},
 ): Promise<never> {
   if (interruptRequired &&
     !await interruptWithUnconfirmedReport(client, sessionID, task.id, unconfirmedStopReporter(host, task))) {
     throw new UnconfirmedStopError();
   }
   definiteFailure.value = true;
-  host.note(task.id, diagnosticForFailureCode(errorCode), 'ERROR');
+  host.note(task.id, diagnosticEventForFailureCode(errorCode), 'ERROR',
+    decisionDiagnosticDetail(errorCode, decision?.decisionSource, decision?.reason));
   throw new AuthProblem(httpStatusForInstitutionCode(errorCode), errorCode);
 }
 
@@ -320,7 +310,8 @@ async function waitForOutcome(
     if (assessment.verdict === EXECUTION_VERDICT.FAILED && assessment.errorCode) {
       logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
       await failTask(host, task, client, sessionID, assessment.errorCode,
-        assessment.interruptRequired, definiteFailure);
+        assessment.interruptRequired, definiteFailure,
+        {decisionSource: assessment.decisionSource, reason: assessment.reason});
     }
 
     if (assessment.verdict === EXECUTION_VERDICT.UNKNOWN) {
@@ -331,6 +322,7 @@ async function waitForOutcome(
         const recheckDelay = INSTITUTION_LIMITS.EVIDENCE_RECHECK_DELAYS_MS[evidenceRechecks++];
         host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_RECHECK, 'WARN',
           JSON.stringify({
+            decisionSource: assessment.decisionSource ?? DECISION_SOURCE.QUERY_EVIDENCE,
             reason: assessment.reason,
             recheck: evidenceRechecks,
             rejectionReason: assessment.evidence?.queryEvidence?.rejectionReason ?? assessment.reason,
@@ -340,9 +332,12 @@ async function waitForOutcome(
       }
       // 整轮执行已结束但业务证据不足：对外落 UNKNOWN，绝不写 FAILED 或 SUCCEEDED。
       // 在短复核全部结束后落最终七字段诊断，避免停留在首次 UNKNOWN 的旧快照。
+      const unknownCode = assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED;
       logQueryEvidenceDiagnostic(assessment.evidence?.queryEvidence ?? state.queryDiagnostics());
-      host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN', assessment.reason);
-      throw new AuthProblem(502, assessment.errorCode ?? INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+      host.note(task.id, DIAGNOSTIC_EVENT.RESULT_EVIDENCE_MISSING, 'WARN',
+        decisionDiagnosticDetail(unknownCode, assessment.decisionSource ?? DECISION_SOURCE.QUERY_EVIDENCE,
+          assessment.reason));
+      throw new AuthProblem(502, unknownCode);
     }
 
     if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
@@ -359,7 +354,8 @@ async function waitForOutcome(
         const confirmed = state.observeSnapshot(facts);
         if (confirmed.verdict === EXECUTION_VERDICT.FAILED && confirmed.errorCode) {
           await failTask(host, task, client, sessionID, confirmed.errorCode,
-            confirmed.interruptRequired, definiteFailure);
+            confirmed.interruptRequired, definiteFailure,
+            {decisionSource: confirmed.decisionSource, reason: confirmed.reason});
         }
       }
       logQueryEvidenceDiagnostic(state.queryDiagnostics());
@@ -387,7 +383,9 @@ async function waitForOutcome(
   // 超时后原生执行结果不可确认，必须落 UNKNOWN（与恢复路径和 V1 契约一致），
   // 不得标记 definiteFailure 将任务误落 FAILED。
   logQueryEvidenceDiagnostic(state.queryDiagnostics());
-  host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN');
+  host.note(task.id, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT, 'WARN',
+    decisionDiagnosticDetail(INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT,
+      DECISION_SOURCE.NATIVE_EXECUTION, DIAGNOSTIC_EVENT.EXECUTION_TIMEOUT));
   throw new AuthProblem(504, INSTITUTION_ERROR_CODE.EXECUTION_TIMEOUT);
 }
 
