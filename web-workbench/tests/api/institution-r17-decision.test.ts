@@ -1,0 +1,377 @@
+/**
+ * R17 机构报文排查接口执行判定机制专项回归（R17-1 ～ R17-5）。
+ *
+ * 覆盖：
+ * - R17-1：仅配置脚本名（不声明严格字段契约）即可采纳自定义 JSON、字段变化、普通业务文本及多行输出；
+ *   保留失败、非零退出、空输出、仅进度日志、未执行、命令短路、归属不明与截断保护；
+ * - R17-2：取消自然语言关键词直接判 FAILED，包含“下游系统查询失败”“认证失败”“交易失败”的完整报告正常 SUCCEEDED；
+ *   仍拦截明确排查未完成/部分取证/阶段性回复；
+ * - R17-3：终态判定来源诊断六分类（NATIVE_EXECUTION / TOOL_EXECUTION / QUERY_EVIDENCE /
+ *   REQUIRED_STEP / STRUCTURED_STATUS / FINAL_ANSWER），零敏感报文/命令参数/原始 stdout 泄露；
+ * - 真实 InstitutionIntegration + SQLite：正常执行、重启恢复、子 Agent、原生事件+快照混合与真实 Python 子进程。
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {rm, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {realTempDir} from '../support/temp-dir.ts';
+import {DECISION_SOURCE, INSTITUTION_ERROR_CODE} from '../../apps/server/src/institution/constants.ts';
+import {
+  buildQueryEvidencePolicy,
+  classifyToolObservation,
+  observationFromNativeEvent,
+} from '../../apps/server/src/institution/query-evidence.ts';
+import {InstitutionExecutionState} from '../../apps/server/src/institution/execution-state.ts';
+import {runFullScenario, type FullScenarioResult} from '../support/institution-evidence-fixture.ts';
+
+const PYTHON_BIN = ['python3', 'python'].find(bin =>
+  spawnSync(bin, ['--version'], {stdio: 'ignore'}).status === 0);
+
+/** 仅配置脚本名，不声明字段契约（R17-1 核心用法）。 */
+const SCRIPT_NAME_ONLY_ENV = {
+  HARNESS_INSTITUTION_QUERY_SCRIPTS: 'log_collector.py',
+};
+const SCRIPT_WITH_REQUIRED_ENV = {
+  HARNESS_INSTITUTION_QUERY_SCRIPTS: 'log_collector.py',
+  HARNESS_INSTITUTION_REQUIRED_SCRIPTS: 'generate_report.py',
+};
+
+function parseDecisionDetails(result: FullScenarioResult): Array<{
+  decisionSource?: string;
+  reason?: string;
+  errorCode?: string;
+}> {
+  const out: Array<{decisionSource?: string; reason?: string; errorCode?: string}> = [];
+  for (const raw of result.rawEventDetails) {
+    if (!raw.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(raw) as {decisionSource?: string; reason?: string; errorCode?: string};
+      if (parsed.decisionSource) out.push(parsed);
+    } catch {
+      // 忽略非 JSON 事件详情。
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 1. R17-1 / R17-2 / R17-5 完整矩阵（正常执行 + 重启恢复）
+// ---------------------------------------------------------------------------
+
+test('R17-1/R17-2/R17-5 完整正例矩阵：仅配置脚本名兼容自定义 JSON、字段变化、普通文本与目标系统失败报告',
+  {timeout: 180000}, async () => {
+    const positiveCases = [
+      {
+        id: 'custom-json',
+        output: '{"input_type":"msgSn","gateway":"gw-01","matched_count":17}',
+        answer: '已完成排查，共查到 17 条日志。',
+      },
+      {
+        id: 'plain-text-multiline',
+        output: '查询日期: 2026-12-20\n网关流水: 000123\n状态: 超时，耗时 3200ms',
+        answer: '已完成排查，网关流水 000123 耗时 3200ms 后超时。',
+      },
+      {
+        id: 'changed-schema-no-contract',
+        output: '{"logCount":"17","itemsSummary":"3 warnings"}',
+        answer: '已完成排查，共查到 17 条日志记录。',
+      },
+      {
+        id: 'zero-result',
+        output: '{"total_logs":0}',
+        answer: '已完成排查，未查询到匹配报文。',
+      },
+      {
+        id: 'downstream-query-failed-report',
+        output: '{"matched_logs":17,"error_code":"E01"}',
+        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。',
+      },
+      {
+        id: 'target-auth-failed-report',
+        output: 'E403 target auth failed token expired',
+        answer: '已完成排查，报文返回错误码 E403，原因为目标系统认证失败、凭证已过期。',
+      },
+      {
+        id: 'business-trade-failed-report',
+        output: '{"trade_code":"TX_FAIL","reason":"数据源异常导致扣款未能完成"}',
+        answer: '已完成排查，查明业务交易失败，原因为下游数据源异常导致扣款未能完成。',
+      },
+    ];
+
+    for (const preDispatch of [false, true]) {
+      for (const item of positiveCases) {
+        const res = await runFullScenario({
+          name: `r17-pos-${item.id}-${preDispatch ? 'rec' : 'run'}`,
+          env: SCRIPT_NAME_ONLY_ENV,
+          preDispatch,
+          messageOrder: 'desc',
+          answer: item.answer,
+          parts: [{
+            name: 'shell',
+            id: `call-${item.id}`,
+            input: {command: 'python scripts/log_collector.py --token top-secret-r17'},
+            text: item.output,
+          }],
+        });
+        assert.equal(res.status, 'SUCCEEDED', `${item.id} preDispatch=${preDispatch} 预期成功`);
+        assert.equal(res.resultText, item.answer);
+        assert.equal(res.diag?.evidenceCount, 1);
+        assert.equal(res.promptCount, preDispatch ? 0 : 1);
+        for (const detail of res.rawEventDetails) {
+          assert.ok(!detail.includes('top-secret-r17'), '命令参数不得落库');
+          assert.ok(!detail.includes('matched_count') && !detail.includes('3200ms'), '脚本原始输出不得落库');
+        }
+      }
+    }
+  });
+
+test('R17-1/R17-2/R17-3/R17-5 负例、重试恢复与六类判定来源诊断（含重启恢复）',
+  {timeout: 180000}, async () => {
+    // 1. 查询执行失败，随后重新查询成功 -> SUCCEEDED
+    const retryOk = await runFullScenario({
+      name: 'r17-retry-ok',
+      env: SCRIPT_NAME_ONLY_ENV,
+      messageOrder: 'desc',
+      answer: '排查已完成，重试后查到 4 条日志，原因为下游系统查询失败。',
+      toolMessages: [
+        {id: 'm1', createdOffsetMs: 5, parts: [
+          {name: 'shell', id: 'q-fail', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'timeout'},
+        ]},
+        {id: 'm2', createdOffsetMs: 15, parts: [
+          {name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'found 4 logs: E01'},
+        ]},
+      ],
+    });
+    assert.equal(retryOk.status, 'SUCCEEDED');
+    assert.equal(retryOk.promptCount, 1);
+
+    // 2. 查询执行失败，仅辅助脚本成功 -> 不得成功（TOOL_EXECUTION）
+    const onlyHelperOk = await runFullScenario({
+      name: 'r17-fail-then-helper-only',
+      env: SCRIPT_NAME_ONLY_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，查到 2 条报文。',
+      parts: [
+        {name: 'shell', id: 'q-fail', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'err'},
+        {name: 'shell', id: 'helper-ok', input: {command: 'python scripts/parse_input.py'}, text: '{"input_type":"msgSn"}'},
+      ],
+    });
+    assert.equal(onlyHelperOk.status, 'UNKNOWN');
+    assert.equal(onlyHelperOk.diag?.evidenceCount, 0);
+    assert.ok(parseDecisionDetails(onlyHelperOk).some(d =>
+      d.decisionSource === DECISION_SOURCE.TOOL_EXECUTION && d.reason === 'TOOL_EXECUTION_FAILED'));
+
+    // 3. 仅加载 Skill、读取文件 -> 不得成功（QUERY_EVIDENCE）
+    const prepOnly = await runFullScenario({
+      name: 'r17-prep-only',
+      env: SCRIPT_NAME_ONLY_ENV,
+      answer: '已完成排查，查到 2 条报文。',
+      parts: [
+        {name: 'skill', id: 'p-skill', input: {name: 'institution-log-query'}, text: 'loaded'},
+        {name: 'read', id: 'p-read', input: {filePath: 'README.md'}, text: 'doc content'},
+      ],
+    });
+    assert.equal(prepOnly.status, 'UNKNOWN');
+    assert.equal(prepOnly.diag?.evidenceCount, 0);
+    assert.ok(parseDecisionDetails(prepOnly).some(d =>
+      d.decisionSource === DECISION_SOURCE.QUERY_EVIDENCE && d.reason === 'QUERY_EVIDENCE_MISSING'));
+
+    // 4. 查询脚本明确执行失败或非零退出 -> 不得采纳（TOOL_EXECUTION）
+    for (const bad of [
+      {id: 'explicit-fail', text: '{"success":false,"error":"db down"}', exitCode: 0},
+      {id: 'nonzero-exit', text: 'matched 5 logs', exitCode: 2},
+    ]) {
+      const res = await runFullScenario({
+        name: `r17-bad-${bad.id}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        answer: '已完成排查，查到 5 条日志。',
+        parts: [{
+          name: 'shell', id: `c-${bad.id}`, input: {command: 'python scripts/log_collector.py'},
+          text: bad.text, ...(bad.exitCode ? {exitCode: bad.exitCode} : {}),
+        }],
+      });
+      assert.equal(res.status, 'UNKNOWN', bad.id);
+      assert.equal(res.diag?.evidenceCount, 0, bad.id);
+      assert.ok(parseDecisionDetails(res).some(d => d.decisionSource === DECISION_SOURCE.TOOL_EXECUTION), bad.id);
+    }
+
+    // 5. 明确必要步骤失败且未恢复 -> FAILED（REQUIRED_STEP），正常执行与重启恢复一致，且不保存虚假最终结论
+    for (const preDispatch of [false, true]) {
+      const reqFail = await runFullScenario({
+        name: `r17-req-fail-${preDispatch ? 'rec' : 'run'}`,
+        env: SCRIPT_WITH_REQUIRED_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '排查已完成，已生成报告。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'log line 1\nlog line 2'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'rep-fail', input: {command: 'python scripts/generate_report.py'}, exitCode: 1, text: 'disk full'},
+          ]},
+        ],
+      });
+      assert.equal(reqFail.status, 'FAILED');
+      assert.equal(reqFail.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+      assert.equal(reqFail.resultText, '');
+      assert.ok(parseDecisionDetails(reqFail).some(d =>
+        d.decisionSource === DECISION_SOURCE.REQUIRED_STEP && d.reason === 'REQUIRED_STEP_FAILED'));
+    }
+
+    // 6. 结构化排查状态明确失败 -> FAILED（STRUCTURED_STATUS）
+    const structFail = await runFullScenario({
+      name: 'r17-structured-fail',
+      env: SCRIPT_NAME_ONLY_ENV,
+      answer: '{"status":"failed","summary":"敏感报文内容_SENSITIVE_MSG_001"}',
+      parts: [{name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'query result ok'}],
+    });
+    assert.equal(structFail.status, 'FAILED');
+    assert.equal(structFail.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+    assert.ok(parseDecisionDetails(structFail).some(d =>
+      d.decisionSource === DECISION_SOURCE.STRUCTURED_STATUS && d.reason === 'STRUCTURED_STATUS_FAILED'));
+    for (const detail of structFail.rawEventDetails) {
+      assert.ok(!detail.includes('SENSITIVE_MSG_001'), '诊断日志不得写入业务报文摘要');
+    }
+
+    // 7. 最终回答明确未完成（部分取证）-> UNKNOWN（FINAL_ANSWER），不误判 FAILED 也不误报 SUCCEEDED
+    const partial = await runFullScenario({
+      name: 'r17-final-answer-partial',
+      env: SCRIPT_NAME_ONLY_ENV,
+      answer: '仅查到部分记录，其余报文尚未核验，排查尚未完成。',
+      parts: [{name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'partial log text'}],
+    });
+    assert.equal(partial.status, 'UNKNOWN');
+    assert.ok(parseDecisionDetails(partial).some(d =>
+      d.decisionSource === DECISION_SOURCE.FINAL_ANSWER && d.reason === 'PARTIAL_EVIDENCE'));
+
+    // 8. Agent 原生执行失败 -> FAILED（NATIVE_EXECUTION）
+    const nativeFail = await runFullScenario({
+      name: 'r17-native-fail',
+      env: SCRIPT_NAME_ONLY_ENV,
+      answer: '排查已完成，查到 1 条报文。',
+      parts: [{name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'ok output'}],
+      nativeEvents: [{
+        id: 'evt-native-fail',
+        type: 'session.execution.failed',
+        created: Date.now(),
+        data: {sessionID: 'p2-root-r17-native-fail'},
+      }],
+    });
+    assert.equal(nativeFail.status, 'FAILED');
+    assert.equal(nativeFail.errorCode, INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED);
+    assert.ok(parseDecisionDetails(nativeFail).some(d =>
+      d.decisionSource === DECISION_SOURCE.NATIVE_EXECUTION && d.reason === 'NATIVE_EXECUTION_FAILED'));
+  });
+
+// ---------------------------------------------------------------------------
+// 2. 子 Agent + 事件/快照混合 + 真实 Python 子进程验证
+// ---------------------------------------------------------------------------
+
+test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验证', async t => {
+  // 子 Agent 执行仅配置脚本名的查询并返回普通业务文本 -> SUCCEEDED
+  const subagent = await runFullScenario({
+    name: 'r17-subagent-text',
+    env: SCRIPT_NAME_ONLY_ENV,
+    answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。',
+    parts: [{name: 'task', id: 'sub-wrap', input: {description: 'inspect logs'}, text: 'delegated'}],
+    children: [{
+      id: 'r17-child',
+      parentID: 'p2-root-r17-subagent-text',
+      directory: '$SCENE_DIR',
+      toolParts: [{
+        name: 'shell', id: 'sub-q',
+        input: {command: 'python scripts/log_collector.py --sn 000123'},
+        text: '网关查询完成\n返回码: E01\n原因: 下游系统查询失败',
+      }],
+    }],
+  });
+  assert.equal(subagent.status, 'SUCCEEDED');
+  assert.deepEqual(subagent.diag?.evidenceSource, ['SUBAGENT']);
+
+  // 原生事件流提供普通业务文本、后续快照缺失输出 -> 不丢失有效证据且正常 SUCCEEDED
+  const policy = buildQueryEvidencePolicy({env: SCRIPT_NAME_ONLY_ENV});
+  const state = new InstitutionExecutionState();
+  state.beginRound(
+    {sessionID: 's-r17-hybrid', submittedAt: 10000, baselineMessageIds: new Set(), baselineEventIds: new Set()},
+    {queryPolicy: policy},
+  );
+  state.observeNativeEvent({
+    id: 'ev-1', type: 'session.tool.input.started', created: 10010,
+    sessionID: 's-r17-hybrid', toolCallId: 'c-hyb', toolName: 'shell',
+  });
+  state.observeNativeEvent({
+    id: 'ev-2', type: 'session.tool.success', created: 10020,
+    sessionID: 's-r17-hybrid', toolCallId: 'c-hyb',
+    toolInput: {command: 'python scripts/log_collector.py'},
+    toolOutputText: 'gateway log line 1\nerror_code=E01 downstream query failed',
+  });
+  state.observeNativeEvent({
+    id: 'ev-3', type: 'session.execution.succeeded', created: 10050, sessionID: 's-r17-hybrid',
+  });
+  const hybridOut = state.observeSnapshot({
+    messages: [{
+      id: 'm-hyb', type: 'assistant', finish: 'stop', time: {created: 10030, completed: 10040},
+      content: [
+        {type: 'tool', name: 'shell', id: 'c-hyb',
+          state: {status: 'completed', input: {command: 'python scripts/log_collector.py'}, content: []}},
+        {type: 'text', text: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。'},
+      ],
+    }],
+    active: false, inboxCount: 0, permissions: [], forms: [], eventCapability: 'ONLINE',
+  });
+  assert.equal(hybridOut.verdict, 'SUCCEEDED');
+  assert.equal(classifyToolObservation(observationFromNativeEvent({
+    toolName: 'shell', toolCallId: 'c-prog', status: 'completed',
+    toolInput: {command: 'python scripts/log_collector.py'},
+    toolOutputText: 'INFO connecting...\nINFO preparing...',
+  }), policy).isQuery, false, '仅进度日志仍不得采纳');
+
+  if (!PYTHON_BIN) {
+    t.skip('本机缺少 Python 解释器');
+    return;
+  }
+  const dir = await realTempDir('inst-r17-py-');
+  try {
+    await writeFile(join(dir, 'log_collector.py'),
+      'import sys\n' +
+      'mode = sys.argv[1]\n' +
+      'if mode == "text": print("流水号: 000123\\n返回码: E01\\n下游系统查询失败")\n' +
+      'elif mode == "custom": print(\'{"custom_key":"v1","hits":17}\')\n' +
+      'elif mode == "fail": print("fatal"); sys.exit(1)\n',
+      'utf8');
+    for (const mode of ['text', 'custom'] as const) {
+      const proc = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), mode], {encoding: 'utf8'});
+      assert.equal(proc.status, 0);
+      const res = await runFullScenario({
+        name: `r17-py-${mode}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。',
+        parts: [{
+          name: 'shell', id: `py-${mode}`,
+          input: {command: `${PYTHON_BIN} log_collector.py ${mode}`},
+          text: (proc.stdout ?? '').replace(/\r\n/g, '\n'),
+        }],
+      });
+      assert.equal(res.status, 'SUCCEEDED', mode);
+    }
+    const failProc = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), 'fail'], {encoding: 'utf8'});
+    assert.equal(failProc.status, 1);
+    const failRes = await runFullScenario({
+      name: 'r17-py-fail',
+      env: SCRIPT_NAME_ONLY_ENV,
+      answer: '已完成排查。',
+      parts: [{
+        name: 'shell', id: 'py-fail',
+        input: {command: `${PYTHON_BIN} log_collector.py fail`},
+        text: (failProc.stdout ?? '').replace(/\r\n/g, '\n'),
+        exitCode: 1,
+      }],
+    });
+    assert.equal(failRes.status, 'UNKNOWN');
+    assert.equal(failRes.diag?.evidenceCount, 0);
+  } finally {
+    await rm(dir, {recursive: true, force: true});
+  }
+});

@@ -46,6 +46,7 @@ type Scenario =
   | 'delayed-failed-event'
   | 'interrupt-unverified'
   | 'structured-success-null-no-evidence'
+  | 'structured-failed-with-query'
   | 'structured-blocked-with-query'
   | 'structured-found-conflict-blocked'
   | 'business-error-code-found'
@@ -259,6 +260,10 @@ async function runScenario(scenario: Scenario) {
       } else if (scenario === 'structured-success-null-no-evidence') {
         messages.push(assistantMessage('{"status":"success","result":null}',
           {content: [{type: 'text', text: '{"status":"success","result":null}'}]}));
+      } else if (scenario === 'structured-failed-with-query') {
+        messages.push(assistantMessage('{"status":"failed","summary":"结构化排查状态明确失败"}',
+          {content: [{type: 'text', text: '{"status":"failed","summary":"结构化排查状态明确失败"}'},
+            queryToolPart()]}));
       } else if (scenario === 'structured-blocked-with-query') {
         messages.push(assistantMessage('{"status":"blocked"}',
           {content: [{type: 'text', text: '{"status":"blocked"}'}, queryToolPart()]}));
@@ -431,10 +436,10 @@ test('AG05 阶段性回复与缺少查询证据的结论不得误判成功', {ti
   assert.ok(staged.elapsedMs < 9000, 'must not wait the full 10-minute timeout');
   assert.ok(staged.events.some(event => event.eventType === 'RESULT_EVIDENCE_MISSING'));
 
-  // R1：结论明确写出“权限不足，未能完成排查”属于确定业务阻断，不再仅落 UNKNOWN。
+  // R17-2：禁止仅凭自然语言关键词将任务直接判为 FAILED；无查询证据且声明未能完成排查时落 UNKNOWN（不得成功）。
   const blocked = await runScenario('no-evidence-conclusion');
-  assert.equal(blocked.final?.status, 'FAILED');
-  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.final?.status, 'UNKNOWN');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
   assert.equal(blocked.prompts, 1);
   assert.ok(blocked.elapsedMs < 9000);
 });
@@ -492,18 +497,24 @@ test('AG05 超长结论截断时写入明确诊断', {timeout: 20000}, async () 
   assert.ok(value.events.some(event => event.eventType === 'RESULT_TRUNCATED'));
 });
 
-test('R1 业务失败、证据不足、权限阻断与仅加载 Skill 分别落到确定分类', {timeout: 25000}, async () => {
-  const failed = await runScenario('business-failed');
-  assert.equal(failed.final?.status, 'FAILED');
-  assert.equal(failed.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+test('R1/R17-2 结构化失败、未完成自然语言、证据不足、权限阻断与仅加载 Skill 分别落到确定分类', {timeout: 30000}, async () => {
+  // R17-2：结构化显式负向状态（status=failed）直接落 FAILED / BUSINESS_FAILED。
+  const structuredFailed = await runScenario('structured-failed-with-query');
+  assert.equal(structuredFailed.final?.status, 'FAILED');
+  assert.equal(structuredFailed.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+
+  // R17-2：自然语言“查询失败，数据源不可用，未能完成排查”不得仅凭关键词判 FAILED，按排查未完成落 UNKNOWN。
+  const unfinishedText = await runScenario('business-failed');
+  assert.equal(unfinishedText.final?.status, 'UNKNOWN');
+  assert.equal(unfinishedText.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
 
   const insufficient = await runScenario('insufficient-evidence');
   assert.equal(insufficient.final?.status, 'UNKNOWN');
   assert.equal(insufficient.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
 
-  const blocked = await runScenario('no-evidence-conclusion');
-  assert.equal(blocked.final?.status, 'FAILED');
-  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  const noEvidence = await runScenario('no-evidence-conclusion');
+  assert.equal(noEvidence.final?.status, 'UNKNOWN');
+  assert.equal(noEvidence.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
 
   const permission = await runScenario('permission-required');
   assert.equal(permission.final?.status, 'FAILED');
@@ -526,10 +537,10 @@ test('R1 第二轮审核反例：结构化契约、证据校验与业务事实�
   assert.equal(blocked.final?.status, 'FAILED');
   assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
 
-  // status=found 与摘要“权限不足，未能完成排查”冲突时，失败信号优先。
+  // R17-2：status=found 但摘要写“未能完成排查”时，不得报成功（落 UNKNOWN / PARTIAL_EVIDENCE），不凭自然语言判 FAILED。
   const conflict = await runScenario('structured-found-conflict-blocked');
-  assert.equal(conflict.final?.status, 'FAILED');
-  assert.equal(conflict.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(conflict.final?.status, 'UNKNOWN');
+  assert.equal(conflict.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
 
   // 已完成查询并查出报文错误码与机构权限不足原因，属于成功查出业务事实。
   const finding = await runScenario('business-error-code-found');
@@ -564,16 +575,16 @@ test('R1 第三轮审核反例：部分取证成功后失败、权限阻断与�
   assert.equal(insufficient.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
   assert.equal(insufficient.prompts, 1);
 
-  // 反例 2：报文错误码但查询权限不足、未能完成排查 -> FAILED / BUSINESS_BLOCKED。
+  // R17-2 反例 2：报文错误码但摘要明确“未能完成排查” -> 不得报成功（落 UNKNOWN，不凭自然语言判 FAILED）。
   const blocked = await runScenario('partial-evidence-blocked');
-  assert.equal(blocked.final?.status, 'FAILED');
-  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.final?.status, 'UNKNOWN');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
   assert.equal(blocked.prompts, 1);
 
-  // 排查执行失败与证据不足分层：纯后续查询失败 -> FAILED / BUSINESS_FAILED。
+  // R17-2 反例 3：摘要明确“排查中断” -> 不得报成功（落 UNKNOWN，不凭自然语言判 FAILED）。
   const failed = await runScenario('partial-evidence-db-failure');
-  assert.equal(failed.final?.status, 'FAILED');
-  assert.equal(failed.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_FAILED);
+  assert.equal(failed.final?.status, 'UNKNOWN');
+  assert.equal(failed.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
   assert.equal(failed.prompts, 1);
 
   // 部分取证成功但排查未完整结束 -> UNKNOWN，不得对外报成功。
@@ -592,18 +603,26 @@ test('R1 合法业务事实成功仍保留：已完成排查并查出交易失�
   assert.equal(value.prompts, 1);
 });
 
-test('R1 业务仲裁分层：完整成功、部分取证、执行失败、证据不足与受阻', () => {
+test('R1/R17-2 业务仲裁分层：完整成功、目标业务失败、部分取证、证据不足与结构化负向状态', () => {
   assert.equal(detectBusinessOutcome('已完成排查，查出交易失败原因为机构权限不足。', true).outcome,
     BUSINESS_OUTCOME.SUCCESS);
   assert.equal(detectBusinessOutcome('已完成查询，报文返回错误码 E_ORG_PERMISSION，原因为机构权限不足。', true).outcome,
     BUSINESS_OUTCOME.SUCCESS);
+  // R17-2 核心正例：包含“下游系统查询失败”的已完成报告必须判为 SUCCESS，不得误判 FAILED。
+  assert.equal(detectBusinessOutcome(
+    '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。', true).outcome,
+    BUSINESS_OUTCOME.SUCCESS);
   assert.equal(detectBusinessOutcome('已查到报文返回错误码 E_ORG_PERMISSION，尚未核验其余记录。', true).outcome,
     BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('已查到报文返回错误码，但后续数据库查询失败，排查中断。', true).outcome,
-    BUSINESS_OUTCOME.FAILED);
+    BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('已查到报文返回错误码，后续数据库查询失败，证据不足，无法核实。', true).outcome,
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
   assert.equal(detectBusinessOutcome('报文返回错误码，但查询权限不足，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome('{"status":"failed","summary":"结构化任务失败"}', true).outcome,
+    BUSINESS_OUTCOME.FAILED);
+  assert.equal(detectBusinessOutcome('{"status":"blocked","summary":"结构化任务受阻"}', true).outcome,
     BUSINESS_OUTCOME.BLOCKED);
 });
 
@@ -704,11 +723,15 @@ test('R1 部分取证同类表达与优先级统一回归：不依赖错误报�
   assert.equal(detectBusinessOutcome(structuredPartial, true).outcome, BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome(structuredPartial, true).reason, 'PARTIAL_EVIDENCE');
 
-  // 明确执行失败、权限阻断与证据不足保持更高优先级。
-  assert.equal(detectBusinessOutcome('仅查到部分记录，但后续数据库查询失败，排查中断。', true).outcome,
+  // R17-2：结构化显式负向状态保持最高优先级；自然语言未完成/证据不足落 PARTIAL / INSUFFICIENT_EVIDENCE（均不得报成功）。
+  assert.equal(detectBusinessOutcome('{"status":"failed","summary":"仅查到部分记录"}', true).outcome,
     BUSINESS_OUTCOME.FAILED);
-  assert.equal(detectBusinessOutcome('仅查到部分记录，查询权限不足，未能完成排查。', true).outcome,
+  assert.equal(detectBusinessOutcome('{"status":"blocked","summary":"仅查到部分记录"}', true).outcome,
     BUSINESS_OUTCOME.BLOCKED);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，但后续数据库查询失败，排查中断。', true).outcome,
+    BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome('仅查到部分记录，查询权限不足，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('仅查到部分记录，证据不足，无法核实结论。', true).outcome,
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
 
@@ -735,9 +758,10 @@ test('R1 第五轮：被查询业务未完成与排查尚未完成严格区分�
     assert.equal(value.final?.status, 'SUCCEEDED', scenario);
     assert.equal(value.prompts, 1, scenario);
   }
+  // R17-2：自然语言“排查终止”不得报成功（落 UNKNOWN），不凭关键词判 FAILED。
   const blocked = await runScenario('partial-blocked-after-evidence');
-  assert.equal(blocked.final?.status, 'FAILED');
-  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.BUSINESS_BLOCKED);
+  assert.equal(blocked.final?.status, 'UNKNOWN');
+  assert.equal(blocked.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
   assert.equal(blocked.prompts, 1);
 });
 
@@ -774,13 +798,15 @@ test('R1 第五轮统一回归表：业务数据状态不干预排查仲裁，�
     assert.equal(detectBusinessOutcome(answer, true).outcome, BUSINESS_OUTCOME.PARTIAL, answer);
   }
 
-  // 已取得部分证据但查询权限不足导致排查终止 -> BLOCKED（状态机落 FAILED）。
+  // R17-2：自然语言未闭环（排查终止/中断）落 PARTIAL（UNKNOWN），结构化负向状态落 FAILED / BLOCKED。
   assert.equal(detectBusinessOutcome('已取得部分证据，后续查询权限不足导致排查终止。', true).outcome,
-    BUSINESS_OUTCOME.BLOCKED);
+    BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('仅查到部分记录，但后续数据库查询失败，排查中断。', true).outcome,
-    BUSINESS_OUTCOME.FAILED);
+    BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('仅查到部分记录，证据不足，无法核实结论。', true).outcome,
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
+  assert.equal(detectBusinessOutcome('{"status":"blocked","summary":"排查终止"}', true).outcome,
+    BUSINESS_OUTCOME.BLOCKED);
 });
 
 test('R1 第六轮：业务载荷中的数据/过程描述不影响执行状态，原始完整结果完整保留', {timeout: 45000}, async () => {
@@ -847,12 +873,14 @@ test('R1 第六轮公共语义输入单测：叙述提取、阶段性回复与�
     assert.equal(detectBusinessOutcome(answer, true).reason, 'STAGE_ONLY_REPLY', answer);
   }
 
-  // 无匹配数据成功、部分取证、证据不足、明确失败保持既有口径。
+  // 无匹配数据成功、部分取证、证据不足、结构化失败保持确定口径（自然语言不直接判 FAILED）。
   assert.equal(finalizeEvidence(base, '{"status":"no_match","summary":"已完成查询，未查询到匹配报文"}').noMatchConfirmed,
     true);
   assert.equal(detectBusinessOutcome('仅查到部分记录，排查尚未完成。', true).outcome, BUSINESS_OUTCOME.PARTIAL);
   assert.equal(detectBusinessOutcome('证据不足，无法核实结论。', true).outcome,
     BUSINESS_OUTCOME.INSUFFICIENT_EVIDENCE);
   assert.equal(detectBusinessOutcome('查询失败，数据源不可用，未能完成排查。', true).outcome,
+    BUSINESS_OUTCOME.PARTIAL);
+  assert.equal(detectBusinessOutcome('{"status":"failed","summary":"结构化执行失败"}', true).outcome,
     BUSINESS_OUTCOME.FAILED);
 });

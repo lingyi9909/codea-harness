@@ -125,11 +125,15 @@ test('R16-2/R16-6/R16-7 配置化查询脚本字段契约、顶层错误优先�
     outputText: 'INFO connecting...\nINFO initializing...', source: 'SNAPSHOT',
   }, policy).reason, 'QUERY_SCRIPT_PROGRESS_ONLY');
 
-  assert.equal(classifyToolObservation({
+  // R17-1：已配置查询脚本返回任意非空自定义 JSON（无失败/进度/截断信号）允许直接采纳为查询证据；
+  // 未配置的辅助脚本（如 parse_input.py）仍在下方被严格拒绝。
+  const customJson = classifyToolObservation({
     name: 'shell', status: 'completed',
     input: {command: 'python scripts/log_collector.py'},
     outputText: '{"input_type":"traceId"}', source: 'SNAPSHOT',
-  }, policy).reason, 'QUERY_SCRIPT_OUTPUT_UNVERIFIED');
+  }, policy);
+  assert.equal(customJson.isQuery, true);
+  assert.equal(customJson.reason, 'QUERY_RECOGNIZED');
 
   for (const helper of [
     'python scripts/parse_input.py --raw xxx',
@@ -601,7 +605,7 @@ test('R16 真实 Python 子进程验证：正常零条/非零条、顶层错误�
       };
     };
 
-    for (const mode of ['ok12', 'ok0'] as const) {
+    for (const mode of ['ok12', 'ok0', 'unrelated'] as const) {
       const proc = runPy('log_collector.py', [mode]);
       assert.equal(proc.exitCode, 0);
       const res = await runFullScenario({
@@ -616,7 +620,6 @@ test('R16 真实 Python 子进程验证：正常零条/非零条、顶层错误�
       {script: 'log_collector.py', args: ['err_str'], expectedReason: 'QUERY_SCRIPT_EXECUTION_FAILED'},
       {script: 'log_collector.py', args: ['err_obj'], expectedReason: 'QUERY_SCRIPT_EXECUTION_FAILED'},
       {script: 'log_collector.py', args: ['progress'], expectedReason: 'QUERY_SCRIPT_PROGRESS_ONLY'},
-      {script: 'log_collector.py', args: ['unrelated'], expectedReason: 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'},
       {script: 'log_collector.py', args: ['nonzero'], expectedReason: 'TOOL_FAILED'},
       {script: 'generate_query_report.py', args: [], expectedReason: 'QUERY_SCRIPT_NOT_RECOGNIZED'},
     ]) {
