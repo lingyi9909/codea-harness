@@ -50,6 +50,8 @@ type EffectiveResult = {
   verdict?: Verdict;
   businessKind?: ScriptOutputKind;
   emptyPayload?: boolean;
+  /** R16-17：状态信封自身是否携带业务结果；仅携带成功状态的信封不覆盖此前已确认的结果语义。 */
+  carriesPayload?: boolean;
 };
 type Verdict = 'SUCCESS' | 'FAILURE' | 'NOT_EXECUTED' | 'PROGRESS';
 type OutputRegion = {text: string; offset: number};
@@ -136,6 +138,17 @@ function configuredFieldsKind(
     }
   }
   return null;
+}
+
+/** 状态信封自身是否携带业务结果（业务数组、非空业务对象、计数字段或已配置结果字段）。 */
+function carriesBusinessResult(
+  obj: Record<string, unknown>,
+  contracts?: readonly ScriptFieldContract[],
+): boolean {
+  return businessArray(obj) !== undefined ||
+    BUSINESS_KEYS.some(key => isRecord(obj[key]) && Object.keys(obj[key] as Record<string, unknown>).length > 0) ||
+    obj.recordCount !== undefined || obj.total !== undefined ||
+    configuredFieldsKind(obj, contracts) !== null;
 }
 
 function envelopeVerdict(obj: Record<string, unknown>): Verdict | null {
@@ -331,6 +344,8 @@ export function assessScriptOutput(
   const lastRegion = regions[regions.length - 1];
   let lastEnvelope: EffectiveResult | undefined;
   let lastBusiness: EffectiveResult | undefined;
+  /** R16-17：记录同一次输出内最近一次已确认业务结果是否为空（遇失败/未执行则清空）。 */
+  let lastPayloadEmpty: {start: number; empty: boolean} | undefined;
   let lastEffectiveEnd = -1;
   let hasExplicitFailure = false;
   let lastFailureStart = -1;
@@ -348,18 +363,27 @@ export function assessScriptOutput(
       }
       if (item.standalone) {
         if (verdict) {
+          const carriesPayload = carriesBusinessResult(item.value, options.resultFields);
           const emptyPayload = verdict === 'SUCCESS' && (
             businessArray(item.value)?.length === 0 ||
             item.value.recordCount === 0 ||
             item.value.total === 0 ||
             configuredFieldsKind(item.value, options.resultFields) === 'VERIFIED_EMPTY_RESULT'
           );
-          lastEnvelope = {start: item.start, end: item.end, verdict, emptyPayload};
+          if (verdict === 'FAILURE' || verdict === 'NOT_EXECUTED') {
+            lastPayloadEmpty = undefined;
+          } else if (verdict === 'SUCCESS' && carriesPayload) {
+            lastPayloadEmpty = {start: item.start, empty: emptyPayload};
+          }
+          lastEnvelope = {
+            start: item.start, end: item.end, verdict, emptyPayload, carriesPayload,
+          };
           lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
         } else {
           const kind = businessObjectKind(item.value, options.resultFields);
           if (kind) {
             lastBusiness = {start: item.start, end: item.end, businessKind: kind};
+            lastPayloadEmpty = {start: item.start, empty: kind === 'VERIFIED_EMPTY_RESULT'};
             lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
           }
         }
@@ -369,6 +393,7 @@ export function assessScriptOutput(
       const kind = businessArrayKind(item.value, wholeOutput);
       if (kind) {
         lastBusiness = {start: item.start, end: item.end, businessKind: kind};
+        lastPayloadEmpty = {start: item.start, empty: kind === 'VERIFIED_EMPTY_RESULT'};
         lastEffectiveEnd = Math.max(lastEffectiveEnd, item.end);
       }
     }
@@ -395,6 +420,14 @@ export function assessScriptOutput(
       NOT_EXECUTED: 'QUERY_NOT_EXECUTED', PROGRESS: 'PROGRESS_ONLY',
     }[lastEnvelope.verdict] as ScriptOutputKind;
     isEmptyResult = Boolean(lastEnvelope.emptyPayload);
+    // R16-17：同一次调用中，末尾仅表示执行成功、不携带新业务结果的信封，
+    // 保留其前最近一次已确认业务结果的空结果语义（若中间出现非空业务结果、失败或 Traceback 则不继承）。
+    // 仅在同一次输出内判断，不跨工具调用或脚本拼接。
+    if (lastEnvelope.verdict === 'SUCCESS' && !lastEnvelope.carriesPayload &&
+      lastPayloadEmpty?.empty && lastPayloadEmpty.start < lastEnvelope.start &&
+      !(tracebackAt >= 0 && lastPayloadEmpty.start < tracebackAt)) {
+      isEmptyResult = true;
+    }
   } else if (lastBusiness && (lastBusiness.start ?? -1) > (lastEnvelope?.start ?? -1)) {
     finalKind = lastBusiness.businessKind ?? null;
     isEmptyResult = finalKind === 'VERIFIED_EMPTY_RESULT';

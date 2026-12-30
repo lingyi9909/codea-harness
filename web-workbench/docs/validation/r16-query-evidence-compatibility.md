@@ -63,3 +63,22 @@ HARNESS_INSTITUTION_REQUIRED_SCRIPTS=generate_report.py
    - 通过 B 平台分别提交：有数据查询（如 `total_logs > 0`）、无匹配数据查询（如 `total_logs = 0`）各 1 笔；
    - 在 `/institution-tasks` 展开任务详情中的「按调用诊断明细」表格，核对每次工具调用的执行状态、查询识别与证据判定是否准确，且日志中无敏感参数或业务报文泄露；
    - 如需验证故障拦截，可模拟查询脚本返回顶层 `{"error":"...","total_logs":0}` 或必要步骤返回非零退出码，确认不会被误判为 `SUCCEEDED`。
+
+## 6. 第三轮定向整改（R16-15 ～ R16-17）
+
+| 编号 | 问题 | 整改 |
+| :--- | :--- | :--- |
+| R16-15 | `recovery.ts` 误用不存在的错误码 `INTERRUPT_UNVERIFIABLE` 导致后端类型检查失败 | 恢复为原有 `INSTITUTION_ERROR_CODE.INTERRUPT_UNVERIFIED`，不新增错误码，保持原有错误码契约 |
+| R16-16 | `institution-outcome.test.ts` 的 AG05「单个工具失败允许恢复」用例中，两次独立工具调用复用同一 `callID`，且模拟消息顺序与 OpenCode 实际 `order:'desc'` 不一致 | 仅修正测试数据：两次调用使用不同且稳定的 part ID / callID，消息按 `desc` 返回并以投递时间基准明确先失败后成功，并补充「仅执行失败、无有效查询证据不得判成功」反例；原 `SUCCEEDED`、Prompt 仅投递一次及业务结论断言保持不变，未改动生产判断 |
+| R16-17 | 同一次查询脚本调用输出多段 JSON（如 `{"input_type":..}` / `{"total_logs":0}` / `{"success":true}`）时，末尾仅含成功状态的信封覆盖此前已确认的结构化空结果，导致无数据场景被误判为 `REQUIRED_STEP_MISSING` | `query-script-output.ts`：仅表示执行成功且自身不携带业务结果（无业务数组、非空业务对象、`recordCount`/`total` 及已配置结果字段）的成功信封，保留其前最近一次已确认业务结果的空结果语义；信封携带结果、其后出现新业务数据、或中间出现非空业务结果/失败/Traceback 时按最新有效结果更新；明确失败、非零退出、截断等否决规则不变；只在同一次输出内判断，不跨工具调用或脚本拼接；不硬编码任何业务字段名，继续复用 `HARNESS_INSTITUTION_QUERY_SCRIPTS` 字段契约 |
+
+R16-17 回归：`tests/api/institution-query-evidence-r17.test.ts`（分类器 + 正常执行 + 重启恢复，覆盖 `state.output` / `state.content`）：
+
+| 场景 | 预期 |
+| :--- | :--- |
+| 零条业务结果 + 独立成功信封 + 明确无匹配结论（配置必要步骤） | `SUCCEEDED` |
+| 零条业务结果 + 后续非空业务结果 + 必要步骤缺失 | `UNKNOWN`（`REQUIRED_STEP_MISSING`） |
+| 非零条业务结果 + 独立成功信封 + 必要步骤缺失 | `UNKNOWN`（`REQUIRED_STEP_MISSING`） |
+| 只有成功信封，未确认结构化空结果，必要步骤缺失 | `UNKNOWN`（`REQUIRED_STEP_MISSING`） |
+| 明确失败 / 非零退出 | 不采纳为成功查询证据（`evidenceCount=0`） |
+| 未配置必要步骤 | 保持现有兼容行为（`SUCCEEDED`） |

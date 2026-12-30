@@ -34,6 +34,7 @@ type Scenario =
   | 'no-evidence-conclusion'
   | 'binary-error'
   | 'tool-recovery'
+  | 'tool-failed-no-recovery'
   | 'no-match-with-evidence'
   | 'form-required'
   | 'sensitive-form-required'
@@ -112,8 +113,8 @@ async function runScenario(scenario: Scenario) {
   let nativeEventsEmitted = 0;
   let formListAttempts = 0;
   let submitted = false;
-  // 固定的消息时间基准，使多次轮询读取到的工具调用先后顺序稳定一致。
-  const toolRecoveryBase = Date.now();
+  // 投递时间戳基准：在 prompt() 被调用时更新，保证多次轮询读取到的工具调用先后顺序稳定且处于本轮时间窗内。
+  let submittedAt = 0;
 
   const native = {
     event: {subscribe: async function* ({signal}: {signal: AbortSignal}) {
@@ -169,6 +170,7 @@ async function runScenario(scenario: Scenario) {
       prompt: async () => {
         prompts++;
         submitted = true;
+        submittedAt = Date.now();
         return {id: 'accepted'};
       },
       active: async () => scenario === 'interrupt-unverified'
@@ -228,12 +230,28 @@ async function runScenario(scenario: Scenario) {
         }));
       } else if (scenario === 'tool-recovery') {
         // OpenCode 的 message.list 使用 order:'desc'（最新消息在前）：
-        // 先执行的失败调用（base+10）在后，重试成功并给出结论的消息（base+20）在前。
-        messages.push(assistantMessage('已核验 3 条异常报文，原因如下：网关超时。',
-          {time: {completed: toolRecoveryBase + 20}}));
+        // 先执行的失败调用（base+10）在后，重试成功并给出结论的消息（base+20）在前；
+        // 两次独立工具调用使用不同且稳定的 part ID 与 callID，避免被按同一 callID 合并。
+        const base = submittedAt || Date.now();
+        messages.push(assistantMessage('已核验 3 条异常报文，原因如下：网关超时。', {
+          time: {created: base + 20, completed: base + 25},
+          content: [
+            {type: 'text', text: '已核验 3 条异常报文，原因如下：网关超时。'},
+            queryToolPart('dbhub_execute_sql', 'success', 'dbhub_execute_sql-ok-2'),
+          ],
+        }));
         messages.push({id: 'tool-failed-msg', type: 'assistant', finish: 'tool-calls',
-          time: {completed: toolRecoveryBase + 10},
+          time: {created: base + 10, completed: base + 15},
           content: [queryToolPart('dbhub_execute_sql', 'error', 'dbhub_execute_sql-failed-1')]});
+      } else if (scenario === 'tool-failed-no-recovery') {
+        // R16-16 反例：仅查询工具执行失败且没有后续有效查询恢复时，不得判定成功。
+        const base = submittedAt || Date.now();
+        messages.push({id: 'tool-failed-only-answer', type: 'assistant', finish: 'stop',
+          time: {created: base + 20, completed: base + 25},
+          content: [{type: 'text', text: '已核验 3 条异常报文，原因如下：网关超时。'}]});
+        messages.push({id: 'tool-failed-only-msg', type: 'assistant', finish: 'tool-calls',
+          time: {created: base + 10, completed: base + 15},
+          content: [queryToolPart('dbhub_execute_sql', 'error', 'dbhub_execute_sql-failed-only')]});
       } else if (scenario === 'no-match-with-evidence') {
         messages.push(assistantMessage('已完成查询，未查询到匹配报文，共 0 条。'));
       } else if (scenario === 'truncated-result') {
@@ -426,6 +444,13 @@ test('AG05 单个工具失败允许恢复，有查询证据时判定成功', {ti
   assert.equal(value.final?.status, 'SUCCEEDED');
   assert.equal(value.prompts, 1);
   assert.match(value.final?.result?.summary ?? '', /网关超时/);
+});
+
+test('AG05 仅查询工具执行失败且无有效查询证据时不得判定成功', {timeout: 20000}, async () => {
+  const value = await runScenario('tool-failed-no-recovery');
+  assert.equal(value.final?.status, 'UNKNOWN');
+  assert.equal(value.final?.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+  assert.equal(value.prompts, 1);
 });
 
 test('AG05 已查询且确无匹配报文是合法的无数据成功', {timeout: 20000}, async () => {
