@@ -246,23 +246,37 @@ test('R17-1/R17-2/R17-3/R17-5 负例、重试恢复与六类判定来源诊断�
     assert.ok(parseDecisionDetails(partial).some(d =>
       d.decisionSource === DECISION_SOURCE.FINAL_ANSWER && d.reason === 'PARTIAL_EVIDENCE'));
 
-    // 8. Agent 原生执行失败 -> FAILED（NATIVE_EXECUTION）
-    const nativeFail = await runFullScenario({
-      name: 'r17-native-fail',
-      env: SCRIPT_NAME_ONLY_ENV,
-      answer: '排查已完成，查到 1 条报文。',
-      parts: [{name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'ok output'}],
-      nativeEvents: [{
-        id: 'evt-native-fail',
-        type: 'session.execution.failed',
-        created: Date.now(),
-        data: {sessionID: 'p2-root-r17-native-fail'},
-      }],
-    });
-    assert.equal(nativeFail.status, 'FAILED');
-    assert.equal(nativeFail.errorCode, INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED);
-    assert.ok(parseDecisionDetails(nativeFail).some(d =>
-      d.decisionSource === DECISION_SOURCE.NATIVE_EXECUTION && d.reason === 'NATIVE_EXECUTION_FAILED'));
+    // 8. Agent 原生执行失败与权限阻断 -> FAILED（NATIVE_EXECUTION）
+    for (const nativeCase of [
+      {
+        id: 'native-fail',
+        eventType: 'session.execution.failed',
+        errorCode: INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED,
+        reason: 'NATIVE_EXECUTION_FAILED',
+      },
+      {
+        id: 'perm-block',
+        eventType: 'permission.asked',
+        errorCode: INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED,
+        reason: 'PERMISSION_REQUIRED',
+      },
+    ]) {
+      const res = await runFullScenario({
+        name: `r17-${nativeCase.id}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        answer: '排查已完成，查到 1 条报文。',
+        parts: [{name: 'shell', id: `q-${nativeCase.id}`, input: {command: 'python scripts/log_collector.py'}, text: 'ok output'}],
+        nativeEvents: [{
+          id: `evt-${nativeCase.id}`,
+          type: nativeCase.eventType,
+          data: {sessionID: `p2-root-r17-${nativeCase.id}`},
+        }],
+      });
+      assert.equal(res.status, 'FAILED', nativeCase.id);
+      assert.equal(res.errorCode, nativeCase.errorCode, nativeCase.id);
+      assert.ok(parseDecisionDetails(res).some(d =>
+        d.decisionSource === DECISION_SOURCE.NATIVE_EXECUTION && d.reason === nativeCase.reason), nativeCase.id);
+    }
   });
 
 // ---------------------------------------------------------------------------
