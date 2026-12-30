@@ -66,8 +66,6 @@ test('T01–T03/T15 脚本正向业务契约：明确数据、明确无数据、
     {command: 'python query_message.py',
       output: JSON.stringify({success: true,
         records: [{tradeStatus: 'FAILED', errorCode: 'E02', message: '交易未完成'}]})},
-    // 旧版明确 success:true 契约（向后兼容内网已有脚本）
-    {command: 'python query_message.py', output: '{"success":true}'},
     // 无信封但含明确业务负载的 JSON（不强制现有脚本同步改造）
     {command: 'python query_message.py', output: '{"records":[{"msgSn":"A1","code":"E403"}]}'},
     // 明确无数据负载与纯文本明确结果语义
@@ -81,6 +79,19 @@ test('T01–T03/T15 脚本正向业务契约：明确数据、明确无数据、
     }, policy);
     assert.equal(result.isQuery, true, `应识别为查询证据: ${item.output} (${result.reason})`);
   }
+  // R17-10：仅凭名称推测（INFERRED）的脚本不可仅凭裸 {"success":true} 冒充业务查询；
+  // 显式配置 HARNESS_INSTITUTION_QUERY_SCRIPTS 的可信脚本仍允许采纳裸 {"success":true}。
+  const bareSuccessInferred = classifyToolObservation({
+    name: 'bash', status: 'completed', input: {command: 'python query_message.py'},
+    outputText: '{"success":true}', source: 'SNAPSHOT',
+  }, policy);
+  assert.equal(bareSuccessInferred.isQuery, false);
+  assert.equal(bareSuccessInferred.reason, 'QUERY_SCRIPT_OUTPUT_UNVERIFIED');
+  const bareSuccessConfigured = classifyToolObservation({
+    name: 'bash', status: 'completed', input: {command: 'python query_message.py'},
+    outputText: '{"success":true}', source: 'SNAPSHOT',
+  }, buildQueryEvidencePolicy({env: {HARNESS_INSTITUTION_QUERY_SCRIPTS: 'query_message.py'}}));
+  assert.equal(bareSuccessConfigured.isQuery, true);
   assert.equal(assessScriptOutput('{"data":[],"recordCount":0}').kind, 'VERIFIED_EMPTY_RESULT');
   assert.equal(assessScriptOutput('{"records":[{"tradeStatus":"FAILED"}]}').kind, 'VERIFIED_BUSINESS_DATA');
 });

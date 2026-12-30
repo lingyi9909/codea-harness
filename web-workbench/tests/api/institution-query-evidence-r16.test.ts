@@ -72,10 +72,18 @@ test('R16-2/R16-6/R16-7 配置化查询脚本字段契约、顶层错误优先�
     assert.equal(cls.reason, 'QUERY_RECOGNIZED');
   }
 
-  assert.equal(classifyToolObservation({
+  // R17-10：未配置脚本名的推测脚本不得仅凭裸 {"success":true} 冒充业务查询，须携带业务结果或显式配置脚本名。
+  const bareInferred = classifyToolObservation({
     name: 'shell', status: 'completed',
     input: {command: 'python scripts/query_packet.py'},
     outputText: '{"success":true}', source: 'SNAPSHOT',
+  }, defaultPolicy);
+  assert.equal(bareInferred.isQuery, false);
+  assert.equal(bareInferred.reason, 'QUERY_SCRIPT_OUTPUT_UNVERIFIED');
+  assert.equal(classifyToolObservation({
+    name: 'shell', status: 'completed',
+    input: {command: 'python scripts/query_packet.py'},
+    outputText: '{"success":true,"records":[]}', source: 'SNAPSHOT',
   }, defaultPolicy).isQuery, true);
   assert.equal(classifyToolObservation({
     name: 'shell', status: 'completed',
@@ -431,7 +439,8 @@ test('R16 完整集成矩阵：T01–T18 + R16-6/R16-7/R16-8 端到端终态、S
       out: '{"total_logs":0}', answer: '已完成排查，未查询到匹配报文。'},
     {id: 'r16-t03', env: CONFIGURED_ENV, cmd: 'python scripts/biz_detail.py --id M001',
       out: '{"detail_info":{"retCode":"E02"}}', answer: '已完成排查，报文返回错误码 E02，原因为交易未完成。'},
-    {id: 'r16-t04', env: {}, cmd: 'python scripts/query_message.py',
+    // R17-10：历史仅返回裸 {"success":true} 的脚本需通过 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置脚本名。
+    {id: 'r16-t04', env: {HARNESS_INSTITUTION_QUERY_SCRIPTS: 'query_message.py'}, cmd: 'python scripts/query_message.py',
       out: '{"success":true}', answer: '已完成排查，查到目标报文。'},
   ]) {
     const res = await runFullScenario({

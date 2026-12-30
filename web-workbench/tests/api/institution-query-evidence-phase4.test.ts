@@ -99,8 +99,9 @@ const B_CASES: ScenarioCase[] = [
   {id: 'B06', command: QUERY_CMD,
     output: '{"success":false}\n... (output truncated)', expectStatus: 'UNKNOWN',
     expectedReason: 'QUERY_SCRIPT_EXECUTION_FAILED'},
+  // R17-10：未配置脚本名的推测脚本需携带实际业务结果（保留 4000 行前置日志的尾部读取验证）
   {id: 'B07', command: QUERY_CMD,
-    output: 'INFO progress tick\n'.repeat(4000) + '{"success":true}',
+    output: 'INFO progress tick\n'.repeat(4000) + '{"success":true,"records":[{"msgSn":"R4-B07"}]}',
     expectStatus: 'SUCCEEDED'},
   {id: 'B08', command: QUERY_CMD,
     output: '{"success":false}\n{"success":true,"records":[{"msgSn":"M1"}]}',
@@ -276,7 +277,7 @@ test('真实 Python 进程输出：A09/B01–B08 输出契约驱动完整任务�
       'query_failed_marker.py': 'import json\nprint(json.dumps({"success": False}))\n' +
         'print("... (output truncated)")\n',
       'query_long_tail_ok.py': 'import json\nfor _ in range(4000): print("INFO progress tick")\n' +
-        'print(json.dumps({"success": True}))\n',
+        'print(json.dumps({"success": True, "records": [{"msgSn": "R4-B07"}]}))\n',
     };
     for (const [name, code] of Object.entries(scripts)) {
       await writeFile(join(root, name), code, 'utf8');

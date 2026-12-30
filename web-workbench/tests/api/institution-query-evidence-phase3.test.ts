@@ -288,9 +288,10 @@ test('集成 R14-4.1/4.2/6.1 正向回归与多次独立工具调用按 callId �
     {name: '41-empty-records', command: CMD, output: '{"success":true,"records":[]}'},
     {name: '41-trade-failed-detail', command: CMD,
       output: '{"success":true,"records":[{"tradeStatus":"FAILED","errorCode":"E02"}]}'},
+    // R17-10：未配置脚本名的推测脚本需携带实际业务结果（保留 120KB 尾部读取与单调用失败后重试验证）
     {name: '42-long-tail-ok', command: CMD,
-      output: 'INFO progress tick\n'.repeat(4000) + '{"success":true}', useStateOutput: true},
-    {name: '61-single-retry-ok', command: CMD, output: '{"success":false}\n{"success":true}'},
+      output: 'INFO progress tick\n'.repeat(4000) + '{"success":true,"records":[{"msgSn":"M1"}]}', useStateOutput: true},
+    {name: '61-single-retry-ok', command: CMD, output: '{"success":false}\n{"success":true,"records":[]}'},
     {name: '61-single-data-ok', command: CMD, output: '{"records":[{"id":"M1"}]}'},
     {name: '61-cd-single-ok', command: 'cd scripts && python3 query_message.py',
       output: '{"success":true,"records":[{"id":"M1"}]}'},
