@@ -239,7 +239,7 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
       if (assessment.verdict !== EXECUTION_VERDICT.CONTINUE && !queryEvidenceDiagnosticLogged) {
         queryEvidenceDiagnosticLogged = true;
         context.note(row.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC,
-          assessment.evidence?.hasCompletedQueryTool ? 'INFO' : 'WARN',
+          assessment.verdict === EXECUTION_VERDICT.SUCCEEDED ? 'INFO' : 'WARN',
           serializeQueryEvidenceDiagnostics(
             assessment.evidence?.queryEvidence ?? state.queryDiagnostics()));
       }
@@ -260,6 +260,10 @@ export async function reconcileDispatchedTask(row: TaskRow, context: RecoveryCon
         return;
       }
       if (assessment.verdict === EXECUTION_VERDICT.SUCCEEDED && assessment.answer !== undefined) {
+        context.note(row.id, DIAGNOSTIC_EVENT.FINAL_RESULT_RECEIVED, 'INFO',
+          decisionDiagnosticDetail(undefined,
+            assessment.decisionSource ?? DECISION_SOURCE.QUERY_EVIDENCE,
+            assessment.reason ?? 'VERIFIED_QUERY_EVIDENCE'));
         const answer = assessment.answer;
         if (answer.length > INSTITUTION_LIMITS.MAX_RESULT_LENGTH) {
           context.note(row.id, DIAGNOSTIC_EVENT.RESULT_TRUNCATED, 'WARN',

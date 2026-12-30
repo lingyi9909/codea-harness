@@ -57,6 +57,10 @@ const SOURCE_PRIORITY: Record<EvidenceSource, number> = {
 
 export type QueryEvidenceSummary = {
   hasCompletedQueryTool: boolean;
+  /** R18：存在真实完成的业务脚本/查询执行（用于默认零配置下与严格查询证据解耦）。 */
+  hasCompletedBusinessExecution: boolean;
+  /** R18：存在已执行 Python 脚本最终失败且未在后续重试中恢复。 */
+  hasUnrecoveredScriptFailure: boolean;
   /** R16-8：存在显式配置的必要步骤脚本执行失败且后续未成功恢复。 */
   hasFailedRequiredStep: boolean;
   /** R16-12：存在显式配置的必要步骤脚本在本轮完全未找到调用记录。 */
@@ -124,7 +128,9 @@ function compareEntryOrder(a: RecordEntry, b: RecordEntry): number {
 function shouldPreferIncoming(existing: RecordEntry, incoming: RecordEntry): boolean {
   if (incoming.priority < existing.priority) return false;
   if (incoming.hasVeto) return true;
-  if (existing.classification.isQuery && !incoming.classification.isQuery) {
+  const existingAdopted = existing.classification.isQuery || Boolean(existing.classification.isBusinessExecution);
+  const incomingAdopted = incoming.classification.isQuery || Boolean(incoming.classification.isBusinessExecution);
+  if (existingAdopted && !incomingAdopted) {
     const reason = incoming.classification.reason;
     const incompleteSnapshot =
       reason === TOOL_IGNORE_REASON.TOOL_NOT_COMPLETED ||
@@ -141,13 +147,17 @@ function mergeSameCallEntry(existing: RecordEntry, incoming: RecordEntry): Recor
   const chosen = shouldPreferIncoming(existing, incoming) ? incoming : existing;
   const stepId = chosen.classification.requiredStepId ??
     incoming.classification.requiredStepId ?? existing.classification.requiredStepId;
+  const scriptId = chosen.classification.scriptId ??
+    incoming.classification.scriptId ?? existing.classification.scriptId;
   const snapshotPos = incoming.orderMsg >= 0 ? incoming : (existing.orderMsg >= 0 ? existing : undefined);
   const orderTime = snapshotPos?.orderTime ?? incoming.orderTime ?? existing.orderTime;
   return {
     ...chosen,
-    classification: stepId && !chosen.classification.requiredStepId
-      ? {...chosen.classification, requiredStepId: stepId}
-      : chosen.classification,
+    classification: {
+      ...chosen.classification,
+      ...(stepId ? {requiredStepId: stepId} : {}),
+      ...(scriptId ? {scriptId} : {}),
+    },
     orderTime,
     orderMsg: snapshotPos?.orderMsg ?? chosen.orderMsg,
     orderPart: snapshotPos?.orderPart ?? chosen.orderPart,
@@ -313,7 +323,9 @@ export class ToolEvidenceAccumulator {
     const sources = new Set<EvidenceSource>();
     const callRecords: ToolCallDiagnostic[] = [];
     const requiredStepOutcome = new Map<string, boolean>();
+    const scriptFinalOutcome = new Map<string, boolean>();
     let evidenceCount = 0;
+    let businessExecutionCount = 0;
     let emptyQueryCount = 0;
 
     for (const {entry, sources: entrySources} of ordered) {
@@ -327,13 +339,26 @@ export class ToolEvidenceAccumulator {
           requiredStepOutcome.set(classification.requiredStepId, false);
         }
       }
+      if (classification.scriptId) {
+        if (classification.statusKind === 'SUCCEEDED') {
+          scriptFinalOutcome.set(classification.scriptId, true);
+        } else if (classification.statusKind === 'FAILED' || !scriptFinalOutcome.has(classification.scriptId)) {
+          scriptFinalOutcome.set(classification.scriptId, false);
+        }
+      }
+      const adopted = classification.isQuery || Boolean(classification.isBusinessExecution);
       callRecords.push({
         seq: callRecords.length + 1,
         tool: classification.toolName,
         status: classification.statusKind,
         queryRecognized: classification.queryRecognized,
+        recognitionSource: classification.recognitionSource,
+        adopted,
         verdict: classification.reason,
       });
+      if (adopted) {
+        businessExecutionCount++;
+      }
       if (classification.isQuery) {
         evidenceCount++;
         if (classification.isEmptyQueryResult) emptyQueryCount++;
@@ -357,6 +382,7 @@ export class ToolEvidenceAccumulator {
     const requiredIds = this.policy.requiredScriptIdentifiers ?? [];
     const hasFailedRequiredStep = [...requiredStepOutcome.values()].some(ok => !ok);
     const hasMissingRequiredStep = requiredIds.some(id => !requiredStepOutcome.has(id));
+    const hasUnrecoveredScriptFailure = [...scriptFinalOutcome.values()].some(ok => !ok);
     const allQueryResultsEmpty = evidenceCount > 0 && emptyQueryCount === evidenceCount;
     const blockMissingInSummary = !hasFailedRequiredStep && evidenceCount > 0 &&
       hasMissingRequiredStep && !allQueryResultsEmpty;
@@ -378,6 +404,8 @@ export class ToolEvidenceAccumulator {
 
     return {
       hasCompletedQueryTool: evidenceCount > 0,
+      hasCompletedBusinessExecution: businessExecutionCount > 0,
+      hasUnrecoveredScriptFailure,
       hasFailedRequiredStep,
       hasMissingRequiredStep,
       allQueryResultsEmpty,

@@ -363,7 +363,10 @@ async function waitForOutcome(
         host.note(task.id, DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK, 'INFO',
           assessment.evidence?.queryToolNames.join(','));
       }
-      host.note(task.id, DIAGNOSTIC_EVENT.FINAL_RESULT_RECEIVED);
+      host.note(task.id, DIAGNOSTIC_EVENT.FINAL_RESULT_RECEIVED, 'INFO',
+        decisionDiagnosticDetail(undefined,
+          assessment.decisionSource ?? DECISION_SOURCE.QUERY_EVIDENCE,
+          assessment.reason ?? 'VERIFIED_QUERY_EVIDENCE'));
       const answer = assessment.answer;
       if (answer.length > INSTITUTION_LIMITS.MAX_RESULT_LENGTH) {
         host.note(task.id, DIAGNOSTIC_EVENT.RESULT_TRUNCATED, 'WARN',

@@ -34,6 +34,7 @@ import {
   finalizeEvidence,
   findRoundFinalAnswer,
   findRoundIdleOutcome,
+  hasEffectiveBusinessExecution,
   type BusinessEvidence,
   type SnapshotMessage,
 } from './result-evidence.ts';
@@ -411,6 +412,8 @@ export class InstitutionExecutionState {
     const parsedContract = final ? parseBusinessContract(final.answer) : null;
     const evidence = finalizeEvidence({
       hasCompletedQueryTool: toolSummary.hasCompletedQueryTool,
+      hasCompletedBusinessExecution: toolSummary.hasCompletedBusinessExecution,
+      hasUnrecoveredScriptFailure: toolSummary.hasUnrecoveredScriptFailure,
       hasFailedRequiredStep: toolSummary.hasFailedRequiredStep,
       hasMissingRequiredStep: toolSummary.hasMissingRequiredStep,
       allQueryResultsEmpty: toolSummary.allQueryResultsEmpty,
@@ -419,10 +422,10 @@ export class InstitutionExecutionState {
       noMatchConfirmed: false,
       queryEvidence: toolSummary.diagnostics,
     }, final?.answer ?? '', parsedContract);
-    // 业务结果仲裁以「已完成的业务查询工具证据」为前提，
-    // 结构化 status 仅声明业务结论，不能代替真实查询记录。
+    // R18：区分工具执行事实、查询证据与任务终态；结构化 status 仍不得替代真实业务执行。
+    const hasEffective = hasEffectiveBusinessExecution(evidence);
     const business = final
-      ? detectBusinessOutcome(final.answer, evidence.hasCompletedQueryTool, parsedContract)
+      ? detectBusinessOutcome(final.answer, hasEffective, parsedContract)
       : null;
     if (final?.hasError) {
       // 已完成的原生 assistant 错误回复属于整轮失败，不能被中间成功文本掩盖。
@@ -588,11 +591,12 @@ export class InstitutionExecutionState {
         evidence,
       });
     }
-    if (!evidence.hasCompletedQueryTool) {
+    if (!hasEffectiveBusinessExecution(evidence)) {
       const stageOnly = isStageOnlyReply(answer, contract);
-      const hadToolFailure = !stageOnly && Boolean(evidence.queryEvidence?.ignoredTools.some(item =>
-        item.reason === TOOL_IGNORE_REASON.TOOL_FAILED ||
-        item.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED));
+      const hadToolFailure = !stageOnly && (Boolean(evidence.hasUnrecoveredScriptFailure) ||
+        Boolean(evidence.queryEvidence?.ignoredTools.some(item =>
+          item.reason === TOOL_IGNORE_REASON.TOOL_FAILED ||
+          item.reason === TOOL_IGNORE_REASON.QUERY_SCRIPT_EXECUTION_FAILED)));
       return this.decide({
         verdict: EXECUTION_VERDICT.UNKNOWN,
         errorCode: INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED,
@@ -643,6 +647,12 @@ export class InstitutionExecutionState {
     }
     return this.decide({
       verdict: EXECUTION_VERDICT.SUCCEEDED,
+      decisionSource: evidence.hasCompletedQueryTool
+        ? DECISION_SOURCE.QUERY_EVIDENCE
+        : DECISION_SOURCE.TOOL_EXECUTION,
+      reason: evidence.hasCompletedQueryTool
+        ? 'VERIFIED_QUERY_EVIDENCE'
+        : 'BUSINESS_EXECUTION_COMPLETED',
       answer,
       evidence,
       legacyFallback,

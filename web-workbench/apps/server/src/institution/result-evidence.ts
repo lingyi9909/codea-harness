@@ -51,8 +51,12 @@ export type SnapshotMessage = {
 };
 
 export type BusinessEvidence = {
-  /** 本轮存在已完成的业务查询工具调用。 */
+  /** 本轮存在已完成的业务查询工具调用（严格查询证据）。 */
   hasCompletedQueryTool: boolean;
+  /** R18：默认零配置下本轮存在真实完成的业务脚本执行（与严格查询证据解耦）。 */
+  hasCompletedBusinessExecution?: boolean;
+  /** R18：本轮存在已执行 Python 脚本最终失败且未在后续重试中恢复。 */
+  hasUnrecoveredScriptFailure?: boolean;
   /** R16-8：显式配置的必要步骤脚本执行失败且未在后续重试中恢复。 */
   hasFailedRequiredStep?: boolean;
   /** R16-12：显式配置的必要步骤脚本在本轮完全未找到调用记录。 */
@@ -63,11 +67,23 @@ export type BusinessEvidence = {
   queryToolNames: string[];
   /** Skill 返回了可识别的结构化业务结果。 */
   hasStructuredResult: boolean;
-  /** 有查询记录，且结论明确表示无匹配报文（合法的无数据成功场景）。 */
+  /** 有查询记录或有效业务执行，且结论明确表示无匹配报文（合法的无数据成功场景）。 */
   noMatchConfirmed: boolean;
   /** R14-3：观测工具、采纳/忽略原因与证据来源诊断（仅固定标识与原因码）。 */
   queryEvidence?: QueryEvidenceDiagnostics;
 };
+
+/**
+ * R18：判断本轮是否具备足以支撑最终成功判定的真实业务执行事实。
+ * - 具备严格查询证据（DBHub / 显式配置脚本 / 配置 MCP / 结构化业务数据查询）直接通过；
+ * - 未命中严格查询证据但存在默认业务脚本执行且无未恢复脚本失败时，允许按真实业务执行放行。
+ */
+export function hasEffectiveBusinessExecution(
+  evidence: Pick<BusinessEvidence, 'hasCompletedQueryTool' | 'hasCompletedBusinessExecution' | 'hasUnrecoveredScriptFailure'>,
+): boolean {
+  return evidence.hasCompletedQueryTool ||
+    (Boolean(evidence.hasCompletedBusinessExecution) && !evidence.hasUnrecoveredScriptFailure);
+}
 
 /** 明确表示无匹配报文的结论；必须同时有查询证据才允许判定为无数据成功。 */
 const NO_MATCH_REPLY =
@@ -85,11 +101,11 @@ export function finalizeEvidence(
 ): BusinessEvidence {
   const parsed = contract === undefined ? parseBusinessContract(answer) : contract;
   const narrative = investigationNarrative(answer, parsed);
-  const hasQuery = evidence.hasCompletedQueryTool;
+  const hasEffective = hasEffectiveBusinessExecution(evidence);
   return {
     ...evidence,
     hasStructuredResult: parsed !== null,
-    noMatchConfirmed: hasQuery && NO_MATCH_REPLY.test(narrative) &&
+    noMatchConfirmed: hasEffective && NO_MATCH_REPLY.test(narrative) &&
       !isStageOnlyReply(answer, parsed),
   };
 }
