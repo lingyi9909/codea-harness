@@ -1,4 +1,4 @@
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {stat} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {networkInterfaces} from 'node:os';
@@ -27,6 +27,91 @@ export function parsePort(value){
   if(!/^\d{4,5}$/.test(portText))return null;
   const port=Number(portText);
   return port>=1024&&port<=65535?port:null;
+}
+
+/** R18-23：规范化用户手动输入或拖入窗口的目录文本（去除外层成对引号，不擅自回退默认目录）。 */
+export function normalizeWorkspaceInput(value){
+  const trimmed=String(value??'').trim();
+  if((trimmed.startsWith('"')&&trimmed.endsWith('"'))||(trimmed.startsWith('\'')&&trimmed.endsWith('\''))){
+    return trimmed.slice(1,-1).trim();
+  }
+  return trimmed;
+}
+
+function pickDirectoryWindows(){
+  const script=[
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+    '$dialog.Description = "请选择智能工作台业务工作目录"',
+    '$dialog.ShowNewFolderButton = $false',
+    'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }',
+  ].join('; ');
+  const proc=spawnSync('powershell.exe',['-NoProfile','-STA','-Command',script],{
+    encoding:'utf8',windowsHide:false,
+  });
+  if(proc.status!==0)return '';
+  return String(proc.stdout??'').trim();
+}
+
+/**
+ * R18-23：解析并校验启动工作目录。
+ * - 带参数启动：直接校验传入目录存在后返回，完全兼容原有命令行与 CI 冒烟流程；
+ * - 无参数双击启动（TTY）：提示用户输入/拖入目录路径或输入 browse 调用系统目录选择框，
+ *   校验目录存在后再继续原有启动流程，绝不擅自指定默认目录，也不引入额外配置文件。
+ */
+export async function resolveWorkspaceDirectory(argvWorkspace,{
+  input=process.stdin,
+  output=process.stdout,
+  questions,
+  browseDirectory,
+  platform=process.platform,
+}={}){
+  const direct=normalizeWorkspaceInput(argvWorkspace);
+  if(direct){
+    const workspace=resolve(direct);
+    if(!(await stat(workspace).catch(()=>null))?.isDirectory()){
+      throw new Error('工作目录不存在：'+workspace);
+    }
+    return workspace;
+  }
+  if(!input.isTTY&&!questions){
+    throw new Error('未指定工作目录，请按以下方式启动：启动工作台.cmd "D:\\teamai"');
+  }
+  const rl=questions
+    ?{question:async()=>questions.length?questions.shift():undefined,close(){}}
+    :createInterface({input,output});
+  const picker=browseDirectory??(platform==='win32'?pickDirectoryWindows:undefined);
+  try{
+    output.write('\n========== 智能工作台 ==========\n');
+    output.write('未传入工作目录参数，请指定已存在的业务工作目录（不会自动使用默认目录）。\n');
+    output.write('提示：可直接输入目录路径、将文件夹拖入窗口后回车'
+      +(picker?'；输入 browse 打开文件夹选择框':'')
+      +'；输入 q 取消启动。\n');
+    while(true){
+      const raw=await rl.question('请输入工作目录路径：');
+      if(raw===undefined)throw new Error('未提供有效工作目录，已取消启动');
+      let candidate=normalizeWorkspaceInput(raw);
+      if(!candidate){
+        output.write('工作目录不能为空，请输入已存在的文件夹路径（或输入 q 取消启动）。\n');
+        continue;
+      }
+      if(/^(?:q|quit|exit)$/i.test(candidate))throw new Error('已取消启动');
+      if(/^browse$/i.test(candidate)){
+        if(!picker){
+          output.write('当前环境不支持图形目录选择框，请手动输入或拖入文件夹路径。\n');
+          continue;
+        }
+        candidate=normalizeWorkspaceInput(await picker());
+        if(!candidate){
+          output.write('未选择目录，请重新输入或拖入文件夹路径。\n');
+          continue;
+        }
+      }
+      const workspace=resolve(candidate);
+      if((await stat(workspace).catch(()=>null))?.isDirectory())return workspace;
+      output.write('工作目录不存在或不是文件夹：'+workspace+'，请重新输入。\n');
+    }
+  }finally{rl.close();}
 }
 
 export function launchEnvironment(env,{scope='local',address,allowShell=false,port}={}){
@@ -146,9 +231,8 @@ function openBrowserOnMac(port){
 }
 
 async function main(){
-  if(process.argv.length!==3)throw Error('用法：启动工作台.cmd "D:\\teamai"');
-  const workspace=resolve(process.argv[2]);
-  if(!(await stat(workspace).catch(()=>null))?.isDirectory())throw Error('工作目录不存在：'+workspace);
+  if(process.argv.length>3)throw Error('用法：启动工作台.cmd "D:\\teamai"');
+  const workspace=await resolveWorkspaceDirectory(process.argv[2]);
   process.stdout.write('\n========== 智能工作台 =========='+'\n工作目录：'+workspace+'\n');
   const env=await chooseEnvironment(process.env);
   const port=parsePort(env.HARNESS_HTTP_PORT??4176);

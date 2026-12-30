@@ -38,13 +38,17 @@ R18 将**工具执行事实**、**严格查询证据（用于诊断）**与**任
   - 显式配置环境变量（`HARNESS_INSTITUTION_QUERY_SCRIPTS` / `REQUIRED_SCRIPTS` / `QUERY_MCP_TOOLS` / `QUERY_COMMANDS`）作为可选增强能力保留；
   - 目标系统业务失败报告（如下游查询失败、认证失败、交易失败）继续正常返回 `SUCCEEDED`。
 
-## 4. R18-16 ～ R18-20 定向加固要点
+## 4. R18-16 ～ R18-23 定向加固要点
 
-- **R18-16（无效重试不得清除失败）**：聚合器更新同脚本最终状态时，仅当该次调用实际形成有效查询证据或有效默认业务执行（`adopted === true`）才记为成功/恢复；退出码 0 但空输出、`{"queryExecuted":false}`、仅进度日志或不可核验截断均不得清除历史失败，也不得由后续报告脚本替代。
+- **R18-16 / R18-22（三态脚本结果追踪）**：聚合器通过 `unrecoveredFailedScripts` 明确区分三类调用：
+  1. 有效查询或默认业务执行成功（`adopted === true`）：采纳，并清除同一规范化脚本的历史失败；
+  2. 明确执行失败（`statusKind === 'FAILED'`）、明确声明未执行（`{"queryExecuted":false}`）或不可核验截断（`QUERY_OUTPUT_TRUNCATED`）：记录为未恢复失败，等待同一脚本的有效重试恢复；
+  3. 正常退出但未形成查询证据（如 `save_report.py` 退出码 0 且无 stdout、纯过程日志）：不新增失败，也不清除已有失败，从而兼顾「查询成功 + 静默辅助脚本 → `SUCCEEDED`」与「查询失败 + 空输出/进度重试 + 报告成功 → `UNKNOWN`」。
 - **R18-17（Python 准备操作拦截）**：在零配置默认业务执行入口，仅接受明确的 `.py` 脚本执行，拒绝 `python --version` / `-V` / `--help` / `-h` 及未显式配置的 `python -m <module>`（如 `pip`、`venv`、`site` 等版本、环境与依赖检查命令），归类为 `PREPARATION_ONLY`（`recognitionSource: 'NONE'`，`adopted: false`）。
-- **R18-18（不同目录同名脚本隔离）**：内存重试标识改为规范化脚本路径（统一 `/` 分隔符、小写、合并前置 `cd` 目录与 `./`/`..` 规范化），`collector/run.py` 与 `report/run.py` 互相隔离、不交叉清除失败，且脚本路径绝不写入 SQLite 或诊断事件。
+- **R18-18 / R18-21（OpenCode `input.workdir`、`cd /d` 与路径统一规范化）**：读取 OpenCode 2.4.2 原生 `shell.input.workdir`（回退会话/子会话工作目录），串联命令内 `cd`/`cd /d`/`chdir`/`pushd`/`Set-Location`，通过统一 `resolveNormalizedPath` 规范化 Windows 盘符、UNC、POSIX、大小写、斜杠与相对/绝对路径。同一脚本以 `workdir` + 相对路径失败后改用绝对路径成功可正常恢复，不同目录同名脚本严格隔离；路径仅用于内存判定，绝不落库。
 - **R18-19（任务判定与诊断展示统一）**：默认零配置业务脚本被采纳时，单次调用明细 `verdict` 记录为 `BUSINESS_EXECUTION_ACCEPTED`、`diagnostics.rejectionReason` 置为 `NONE`、`QUERY_EVIDENCE_DIAGNOSTIC` 以 `INFO` 级别落库；管理页明确区分「业务执行已确认」与「严格查询证据已识别」，同一调用行绝不同时展示“采纳：是”与“不采纳”，也不在 `SUCCEEDED` 任务上把严格证据为 0 展示成失败原因。
 - **R18-20（OMITTED 占位记录测试修复）**：`tests/api/institution-r18-default-compat.test.ts` 排除压缩占位行 `status === 'OMITTED'` 后校验至少存在 1 条真实调用且全部 `adopted === false`。
+- **R18-23（Windows 原始启动文件双击体验完善）**：保留 `启动工作台.cmd "D:\teamai"` / `start-chat.cmd "D:\teamai"` 带参数启动及多参数报错行为；无参数双击启动进入交互式目录输入/拖入（支持输入 `browse` 调用 Windows 原生文件夹选择框），校验目录存在后再继续原有启动菜单，绝不擅自指定默认工作目录，不新增任何启动配置文件。
 
 ## 5. 协议边界、独立辅助脚本与 Windows 双击启动复核
 
@@ -59,9 +63,9 @@ OpenCode 当前 `shell` 工具协议仅提供 `{command, exitCode, stdout}`，�
   2. 对需要严格限定可信查询脚本范围的现场，可按需配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS`（白名单开启后未配置辅助脚本立即拦截）；
   3. 后续如需在零配置下严格区分脚本角色，建议在 Skill 或 OpenCode 工具扩展元数据中提供可选的脚本角色声明，由工作台直接读取。
 
-### 5.2 Windows 双击启动体验复核
+### 5.2 Windows 双击启动体验（R18-23）
 
-核对 `启动工作台.cmd` 与 `start-chat.cmd` 当前实现：`启动工作台.cmd` 直接透传参数到 `start-chat.cmd`，而 `start-chat.cmd` 在未传入工作目录参数（`%~1` 为空）时会打印提示并立即 `exit /b 2`（无 `pause`，也未回退到默认/交互输入目录），因此在 Windows 资源管理器中直接双击 `启动工作台.cmd` 会闪退。本轮按「仅做 R18-16～R18-20 定向整改、不扩大范围」原则未改动启动脚本；建议后续由运维/发布专项补充交互式目录选择或双击暂停提示。
+`启动工作台.cmd` 与 `start-chat.cmd` 已在保留原有带参数启动方式的基础上补齐无参数双击交互能力：无参数启动时由 `scripts/launch-workbench.mjs` 的 `resolveWorkspaceDirectory()` 提示用户输入/拖入目录路径或输入 `browse` 打开文件夹选择框，校验目录存在后再继续原有启动流程；非交互环境无参数启动仍直接报错退出，绝不擅自回退默认目录，也不新增启动配置文件。
 
 ## 6. 与新设计直接冲突的旧测试调整说明
 

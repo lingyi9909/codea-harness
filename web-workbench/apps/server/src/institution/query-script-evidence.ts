@@ -21,6 +21,7 @@ import {
   isStaticNeutralEcho,
   matchRequiredScriptSegment,
   matchScriptSegment,
+  resolveNormalizedPath,
   type CommandSourceClass,
   type ConfiguredQueryScriptRule,
   type ScriptSegmentMatch,
@@ -50,6 +51,8 @@ export type ShellClassification = {
   isQuery: boolean;
   /** R18：默认零配置下确定性业务脚本已真实执行且输出无失败/进度/截断异常（用于与严格查询证据解耦）。 */
   isBusinessExecution?: boolean;
+  /** R18-22：脚本明确声明未执行查询（如 {"queryExecuted":false}），需记录为未恢复状态直至同脚本有效执行。 */
+  explicitNotExecuted?: boolean;
   isEmptyQueryResult?: boolean;
   queryRecognized: QueryRecognitionStatus;
   recognitionSource: QueryRecognitionSource;
@@ -206,8 +209,16 @@ function mapOutputToClassification(
     recognitionSource: options.recognitionSource,
     ...(options.scriptId ? {scriptId: options.scriptId} : {}),
   };
-  const rejected = (reason: string, succeeded = true, isBusinessExecution = false): ShellClassification =>
-    ({succeeded, isQuery: false, isBusinessExecution, ...base, reason});
+  const rejected = (
+    reason: string,
+    succeeded = true,
+    isBusinessExecution = false,
+    explicitNotExecuted = false,
+  ): ShellClassification => ({
+    succeeded, isQuery: false, isBusinessExecution,
+    ...(explicitNotExecuted ? {explicitNotExecuted: true} : {}),
+    ...base, reason,
+  });
   const accepted = (isEmptyResult?: boolean): ShellClassification => ({
     succeeded: true, isQuery: true, isBusinessExecution: true, ...base,
     reason: 'QUERY_RECOGNIZED', ...(isEmptyResult ? {isEmptyQueryResult: true} : {}),
@@ -228,8 +239,9 @@ function mapOutputToClassification(
     case 'NO_OUTPUT':
       return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_NO_OUTPUT);
     case 'PROGRESS_ONLY':
-    case 'QUERY_NOT_EXECUTED':
       return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY);
+    case 'QUERY_NOT_EXECUTED':
+      return rejected(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY, true, false, true);
     case 'TRUNCATED_UNVERIFIED':
       return rejected(TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED);
     case 'UNVERIFIED_OUTPUT':
@@ -322,14 +334,17 @@ function classifyNonQueryReason(
   return TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED;
 }
 
-/** 计算每一段生效的目录切换上下文（供 R18-18 规范化相对脚本路径，仅内存使用）。 */
-function segmentWorkingDirs(segments: readonly CommandSegment[]): Array<string | undefined> {
+/** 计算每一段生效的目录切换上下文（R18-18 / R18-21：串联初始 workdir 与命令内 cd，仅内存使用）。 */
+function segmentWorkingDirs(
+  segments: readonly CommandSegment[],
+  initialWorkdir?: string,
+): Array<string | undefined> {
   const dirs: Array<string | undefined> = [];
-  let current: string | undefined;
+  let current = initialWorkdir?.trim() ? resolveNormalizedPath(initialWorkdir) : undefined;
   for (const seg of segments) {
     dirs.push(current);
     const nextDir = extractWorkingDir(seg.tokens);
-    if (nextDir) current = nextDir;
+    if (nextDir) current = resolveNormalizedPath(nextDir, current);
   }
   return dirs;
 }
@@ -389,14 +404,16 @@ function resolveSegmentsIdentity(
   return {queryRecognized: 'NO', recognitionSource: 'NONE'};
 }
 
-/** 识别失败/未完成 Shell 调用的查询来源与脚本标识（R16-5 / R18-5，绝不落库脚本名）。 */
+/** 识别失败/未完成 Shell 调用的查询来源与脚本标识（R16-5 / R18-5 / R18-21，绝不落库脚本名）。 */
 export function inspectShellScriptIdentity(
   command: string,
   policy: ShellScriptPolicy,
+  workdir?: string,
 ): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
   const trimmed = command.trim();
-  return trimmed ? resolveSegmentsIdentity(parseShellCommand(trimmed).segments, policy)
-    : {queryRecognized: 'UNKNOWN', recognitionSource: 'NONE'};
+  if (!trimmed) return {queryRecognized: 'UNKNOWN', recognitionSource: 'NONE'};
+  const segments = parseShellCommand(trimmed).segments;
+  return resolveSegmentsIdentity(segments, policy, segmentWorkingDirs(segments, workdir));
 }
 
 /** 识别命令中命中的显式配置必要步骤脚本标识（R16-8）。 */
@@ -413,15 +430,16 @@ export function matchRequiredShellScript(
 }
 
 export function classifyShellQueryCommand(
-  input: {command: string; outputText?: string; outputTruncated?: boolean},
+  input: {command: string; workdir?: string; outputText?: string; outputTruncated?: boolean},
   policy: ShellScriptPolicy,
 ): ShellClassification {
   const reject = (
     reason: string,
-    opts: {succeeded?: boolean; queryRecognized?: QueryRecognitionStatus;
+    opts: {succeeded?: boolean; explicitNotExecuted?: boolean; queryRecognized?: QueryRecognitionStatus;
       recognitionSource?: QueryRecognitionSource; scriptId?: string} = {},
   ): ShellClassification => ({
     succeeded: opts.succeeded ?? true, isQuery: false, isBusinessExecution: false,
+    ...(opts.explicitNotExecuted ? {explicitNotExecuted: true} : {}),
     queryRecognized: opts.queryRecognized ?? 'UNKNOWN',
     recognitionSource: opts.recognitionSource ?? 'NONE',
     ...(opts.scriptId ? {scriptId: opts.scriptId} : {}),
@@ -437,7 +455,7 @@ export function classifyShellQueryCommand(
     return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED);
   }
   const {segments, reliable} = parseShellCommand(command);
-  const workingDirs = segmentWorkingDirs(segments);
+  const workingDirs = segmentWorkingDirs(segments, input.workdir);
   const execution = analyzeCommandExecution(segments, policy);
   const matchedIndex = segments.findIndex((segment, index) =>
     execution.guaranteedExec[index] &&
@@ -465,7 +483,10 @@ export function classifyShellQueryCommand(
   if (generalScriptId) {
     const meta = {queryRecognized: 'NO' as const, recognitionSource: 'SCRIPT_EXECUTION' as const, scriptId: generalScriptId};
     if (output.kind === 'TRUNCATED_UNVERIFIED') return reject(TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED, meta);
-    if (output.kind === 'PROGRESS_ONLY' || output.kind === 'QUERY_NOT_EXECUTED') {
+    if (output.kind === 'QUERY_NOT_EXECUTED') {
+      return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY, {...meta, explicitNotExecuted: true});
+    }
+    if (output.kind === 'PROGRESS_ONLY') {
       return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_PROGRESS_ONLY, meta);
     }
     return {

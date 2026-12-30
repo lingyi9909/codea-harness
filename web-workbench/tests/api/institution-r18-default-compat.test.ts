@@ -13,7 +13,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync, type SpawnSyncReturns} from 'node:child_process';
-import {rm, writeFile} from 'node:fs/promises';
+import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {realTempDir} from '../support/temp-dir.ts';
 import {
@@ -593,4 +593,252 @@ test('R18-18 不同目录同名脚本不得互相清除失败状态；等价路�
       ],
     });
     assert.equal(sameScriptEquiv.status, 'SUCCEEDED', 'Windows 分隔符与大小写等价路径应识别为同一脚本并允许恢复');
+  });
+
+// ---------------------------------------------------------------------------
+// 5. R18-21 ～ R18-22 独立审核第二轮反例专项回归（含真实 Python 子进程、子 Agent、重启恢复）
+// ---------------------------------------------------------------------------
+
+test('R18-21 统一 OpenCode input.workdir、Windows cd /d 与绝对/相对路径识别（含重启恢复与子 Agent）',
+  {timeout: 180000}, async t => {
+    // 1. OpenCode 原生 input.workdir：同命令不同 workdir 必须隔离，且路径不得落库
+    for (const preDispatch of [false, true]) {
+      const diffWorkdir = await runFullScenario({
+        name: `r18-21-workdir-diff-${preDispatch ? 'rec' : 'run'}`,
+        env: ZERO_CONFIG_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已生成。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'wd-fail', input: {command: 'python run.py', workdir: 'D:\\collector'},
+              exitCode: 1, text: 'db err'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'wd-ok', input: {command: 'python run.py', workdir: 'D:\\report'},
+              text: '报告已生成'},
+          ]},
+        ],
+      });
+      assert.equal(diffWorkdir.status, 'UNKNOWN',
+        `R18-21 preDispatch=${preDispatch} 不同 workdir 下同名脚本不得互相清除失败`);
+      for (const raw of diffWorkdir.rawEventDetails) {
+        assert.ok(!raw.toLowerCase().includes('collector') && !raw.toLowerCase().includes('report'),
+          'workdir 规范化路径绝不得写入诊断日志');
+      }
+
+      // 2. 同一实际脚本：先 workdir+相对路径失败，再绝对路径成功 -> 应识别为同一脚本并允许恢复
+      const workdirThenAbs = await runFullScenario({
+        name: `r18-21-workdir-to-abs-${preDispatch ? 'rec' : 'run'}`,
+        env: ZERO_CONFIG_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，定位到 6 条异常报文。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'wd-rel-fail', input: {command: 'python run.py', workdir: 'D:\\collector'},
+              exitCode: 1, text: 'timeout'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'abs-ok', input: {command: 'python D:\\collector\\run.py'},
+              text: '{"total_logs":6}'},
+          ]},
+        ],
+      });
+      assert.equal(workdirThenAbs.status, 'SUCCEEDED',
+        `R18-21 preDispatch=${preDispatch} 同脚本 workdir+相对路径失败后改用绝对路径重试成功应恢复`);
+    }
+
+    // 3. Windows `cd /d`：正确解析盘符目录切换（不再错解为 /d/run.py）
+    const cdSlashD = await runFullScenario({
+      name: 'r18-21-cd-slash-d-diff',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，报告已生成。',
+      toolMessages: [
+        {id: 'm1', createdOffsetMs: 5, parts: [
+          {name: 'shell', id: 'cdd-fail', input: {command: 'cd /d D:\\collector && python run.py'},
+            exitCode: 1, text: 'db down'},
+        ]},
+        {id: 'm2', createdOffsetMs: 15, parts: [
+          {name: 'shell', id: 'cdd-ok', input: {command: 'cd /d D:\\report && python run.py'},
+            text: '报告已生成'},
+        ]},
+      ],
+    });
+    assert.equal(cdSlashD.status, 'UNKNOWN', 'Windows cd /d 不同目录同名脚本不得互相清除失败');
+
+    const cdSlashDToWorkdir = await runFullScenario({
+      name: 'r18-21-cd-slash-d-to-workdir',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，查到 3 条异常报文。',
+      toolMessages: [
+        {id: 'm1', createdOffsetMs: 5, parts: [
+          {name: 'shell', id: 'cdd-fail-2', input: {command: 'cd /d D:\\collector && python run.py'},
+            exitCode: 1, text: 'timeout'},
+        ]},
+        {id: 'm2', createdOffsetMs: 15, parts: [
+          {name: 'shell', id: 'wd-retry-ok', input: {command: 'python run.py', workdir: 'D:\\collector'},
+            text: '{"total_logs":3}'},
+        ]},
+      ],
+    });
+    assert.equal(cdSlashDToWorkdir.status, 'SUCCEEDED', 'cd /d 与 input.workdir 指向同一目录的同脚本应允许重试恢复');
+
+    // 4. 子 Agent 路径：input.workdir 同样隔离不同目录同名脚本
+    const subDiffWorkdir = await runFullScenario({
+      name: 'r18-21-subagent-workdir-diff',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，报告已生成。',
+      parts: [{name: 'task', id: 'wrap', input: {description: 'inspect'}, text: 'delegated'}],
+      children: [{
+        id: 'r18-21-child',
+        parentID: 'p2-root-r18-21-subagent-workdir-diff',
+        directory: '$SCENE_DIR',
+        toolParts: [
+          {name: 'shell', id: 'sub-wd-fail', input: {command: 'python run.py', workdir: 'D:\\collector'},
+            exitCode: 1, text: 'err'},
+          {name: 'shell', id: 'sub-wd-ok', input: {command: 'python run.py', workdir: 'D:\\report'},
+            text: '报告已生成'},
+        ],
+      }],
+    });
+    assert.equal(subDiffWorkdir.status, 'UNKNOWN', '子 Agent 不同 workdir 同名脚本不得互相清除失败');
+
+    // 5. 真实 Python 子进程验证（两目录同名 run.py 隔离 + workdir 失败后绝对路径重试成功）
+    if (!PYTHON_BIN) {
+      t.skip('本机缺少 Python 解释器');
+      return;
+    }
+    const baseDir = await realTempDir('inst-r18-21-py-');
+    const collectorDir = join(baseDir, 'collector');
+    const reportDir = join(baseDir, 'report');
+    try {
+      await mkdir(collectorDir, {recursive: true});
+      await mkdir(reportDir, {recursive: true});
+      await writeFile(join(collectorDir, 'run.py'),
+        'import sys\n' +
+        'if len(sys.argv) > 1 and sys.argv[1] == "ok": print(\'{"total_logs":8}\')\n' +
+        'else: print("collector db error"); sys.exit(1)\n',
+        'utf8');
+      await writeFile(join(reportDir, 'run.py'), 'print("report saved ok")\n', 'utf8');
+      const pyEnv = {...process.env, PYTHONIOENCODING: 'utf-8'};
+      const failProc: SpawnSyncReturns<string> = spawnSync(
+        PYTHON_BIN, ['run.py'], {cwd: collectorDir, encoding: 'utf8', env: pyEnv});
+      const repProc: SpawnSyncReturns<string> = spawnSync(
+        PYTHON_BIN, ['run.py'], {cwd: reportDir, encoding: 'utf8', env: pyEnv});
+      const retryProc: SpawnSyncReturns<string> = spawnSync(
+        PYTHON_BIN, [join(collectorDir, 'run.py'), 'ok'], {cwd: baseDir, encoding: 'utf8', env: pyEnv});
+      assert.equal(failProc.status, 1);
+      assert.equal(repProc.status, 0);
+      assert.equal(retryProc.status, 0);
+
+      const isolated = await runFullScenario({
+        name: 'r18-21-real-py-diff-workdir',
+        env: ZERO_CONFIG_ENV,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已生成。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [{
+            name: 'shell', id: 'py-c-fail',
+            input: {command: `${PYTHON_BIN} run.py`, workdir: collectorDir},
+            text: (failProc.stdout ?? '').replace(/\r\n/g, '\n'), exitCode: 1,
+          }]},
+          {id: 'm2', createdOffsetMs: 15, parts: [{
+            name: 'shell', id: 'py-r-ok',
+            input: {command: `${PYTHON_BIN} run.py`, workdir: reportDir},
+            text: (repProc.stdout ?? '').replace(/\r\n/g, '\n'),
+          }]},
+        ],
+      });
+      assert.equal(isolated.status, 'UNKNOWN', '真实 Python 不同 workdir 同名 run.py 不得互相清除失败');
+
+      const recoveredAbs = await runFullScenario({
+        name: 'r18-21-real-py-workdir-to-abs',
+        env: ZERO_CONFIG_ENV,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到 8 条日志。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [{
+            name: 'shell', id: 'py-c-fail2',
+            input: {command: `${PYTHON_BIN} run.py`, workdir: collectorDir},
+            text: (failProc.stdout ?? '').replace(/\r\n/g, '\n'), exitCode: 1,
+          }]},
+          {id: 'm2', createdOffsetMs: 15, parts: [{
+            name: 'shell', id: 'py-c-abs-ok',
+            input: {command: `${PYTHON_BIN} "${join(collectorDir, 'run.py')}" ok`, workdir: baseDir},
+            text: (retryProc.stdout ?? '').replace(/\r\n/g, '\n'),
+          }]},
+        ],
+      });
+      assert.equal(recoveredAbs.status, 'SUCCEEDED', '真实 Python 同脚本 workdir+相对路径失败后改用绝对路径成功应恢复');
+    } finally {
+      await rm(baseDir, {recursive: true, force: true});
+    }
+  });
+
+test('R18-22 三态区分：查询成功+无输出辅助脚本正常 SUCCEEDED；仅有无输出辅助脚本不得成功（含重启恢复与子 Agent）',
+  {timeout: 180000}, async () => {
+    // 1. 独立复现主场景：query_logs.py 返回 {"total_logs":12} + save_report.py 正常退出无 stdout -> SUCCEEDED
+    for (const preDispatch of [false, true]) {
+      const queryThenSilentHelper = await runFullScenario({
+        name: `r18-22-query-plus-silent-helper-${preDispatch ? 'rec' : 'run'}`,
+        env: ZERO_CONFIG_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，共查到 12 条异常日志，报告已写入本地文件。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'q-ok', input: {command: 'python scripts/query_logs.py'}, text: '{"total_logs":12}'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'save-silent', input: {command: 'python scripts/save_report.py'}, text: ''},
+          ]},
+        ],
+      });
+      assert.equal(queryThenSilentHelper.status, 'SUCCEEDED',
+        `R18-22 preDispatch=${preDispatch} 查询成功 + 无输出辅助脚本必须 SUCCEEDED`);
+      assert.equal(queryThenSilentHelper.diag?.rejectionReason, 'NONE');
+    }
+
+    // 2. 子 Agent 路径：查询成功 + 辅助脚本仅打印过程日志或无 stdout -> SUCCEEDED
+    const subSilentHelper = await runFullScenario({
+      name: 'r18-22-subagent-silent-helper',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，共查到 12 条异常日志并写入报告。',
+      parts: [{name: 'task', id: 'wrap', input: {description: 'inspect'}, text: 'delegated'}],
+      children: [{
+        id: 'r18-22-child',
+        parentID: 'p2-root-r18-22-subagent-silent-helper',
+        directory: '$SCENE_DIR',
+        toolParts: [
+          {name: 'shell', id: 'sub-q-ok', input: {command: 'python scripts/query_logs.py'}, text: '{"total_logs":12}'},
+          {name: 'shell', id: 'sub-save-silent', input: {command: 'python scripts/save_report.py'}, text: ''},
+          {name: 'shell', id: 'sub-log-info', input: {command: 'python scripts/notify_helper.py'}, text: 'INFO connecting...'},
+        ],
+      }],
+    });
+    assert.equal(subSilentHelper.status, 'SUCCEEDED', '子 Agent 查询成功 + 正常无输出/进度日志辅助脚本应 SUCCEEDED');
+
+    // 3. 反例：仅有无输出辅助脚本且没有有效业务执行 -> 不得成功（UNKNOWN）
+    for (const preDispatch of [false, true]) {
+      const onlySilent = await runFullScenario({
+        name: `r18-22-only-silent-helper-${preDispatch ? 'rec' : 'run'}`,
+        env: ZERO_CONFIG_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已保存。',
+        parts: [{
+          name: 'shell', id: 'only-silent',
+          input: {command: 'python scripts/save_report.py'},
+          text: '',
+        }],
+      });
+      assert.equal(onlySilent.status, 'UNKNOWN',
+        `R18-22 preDispatch=${preDispatch} 仅有无输出辅助脚本且无有效业务执行不得成功`);
+      assert.equal(onlySilent.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+    }
   });

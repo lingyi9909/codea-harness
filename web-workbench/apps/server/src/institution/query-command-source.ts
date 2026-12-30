@@ -65,11 +65,30 @@ export function isDirectoryOrEnvSegment(tokens: readonly string[]): boolean {
   return tokens.every(token => ENV_ASSIGN.test(token));
 }
 
-/** 提取 cd/chdir/pushd/set-location 的目标目录（仅用于内存级路径规范化，绝不落库）。 */
+/**
+ * 提取 cd/chdir/pushd/set-location 的目标目录（仅用于内存级路径规范化，绝不落库）。
+ * R18-21：兼容 Windows `cd /d <dir>`、PowerShell `-Path`/`-LiteralPath` 及 POSIX `-L`/`-P`/`--`。
+ */
 export function extractWorkingDir(tokens: readonly string[]): string | undefined {
   if (tokens.length < 2 || !DIR_NAV.has(normalizeWord(tokens[0]))) return undefined;
-  const target = tokens.slice(1).find(arg => !arg.startsWith('-'));
-  return target?.trim() || undefined;
+  let endOfFlags = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i];
+    if (!arg) continue;
+    if (!endOfFlags) {
+      if (arg === '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (/^\/d$/i.test(arg)) continue;
+      const psInline = /^-(?:literal)?path=(.+)$/i.exec(arg);
+      if (psInline) return psInline[1].trim() || undefined;
+      if (arg === '-') return undefined;
+      if (arg.startsWith('-')) continue;
+    }
+    return arg.trim() || undefined;
+  }
+  return undefined;
 }
 
 function isHelpOrVersionFlag(token: string): boolean {
@@ -77,13 +96,35 @@ function isHelpOrVersionFlag(token: string): boolean {
   return lower === '--help' || lower === '-h' || lower === '--version' || token === '-V' || token === '-VV';
 }
 
-function normalizeScriptPath(scriptPath: string, workingDir?: string): string {
-  const clean = scriptPath.replace(/\\/g, '/').trim().toLowerCase();
-  const isAbs = clean.startsWith('/') || /^[a-z]:\//.test(clean);
-  const joined = !isAbs && workingDir?.trim()
-    ? `${workingDir.replace(/\\/g, '/').trim().toLowerCase()}/${clean}`
-    : clean;
-  return posix.normalize(joined).replace(/^\.\//, '');
+/**
+ * R18-21：统一规范化 Windows 盘符、UNC、POSIX、相对路径与目录分隔符（仅内存判定，绝不落库）。
+ * 同一脚本以 workdir+相对路径、cd+相对路径或绝对路径调用时产出一致标识；不同目录同名脚本严格隔离。
+ */
+export function resolveNormalizedPath(rawPath: string, baseDir?: string): string {
+  const clean = rawPath.replace(/\\/g, '/').trim().toLowerCase();
+  const base = baseDir ? baseDir.replace(/\\/g, '/').trim().toLowerCase() : '';
+  if (!clean) return base ? resolveNormalizedPath(base) : '';
+  const cleanDrive = /^[a-z]:$/.test(clean) ? `${clean}/` : clean;
+  const baseDrive = /^[a-z]:$/.test(base) ? `${base}/` : base;
+  let combined: string;
+  if (/^[a-z]:\//.test(cleanDrive) || cleanDrive.startsWith('//')) {
+    combined = cleanDrive;
+  } else if (cleanDrive.startsWith('/')) {
+    combined = /^[a-z]:\//.test(baseDrive) ? `${baseDrive.slice(0, 2)}${cleanDrive}` : cleanDrive;
+  } else if (baseDrive) {
+    combined = `${baseDrive}/${cleanDrive}`;
+  } else {
+    combined = cleanDrive;
+  }
+  if (/^[a-z]:\//.test(combined)) {
+    const drive = combined.slice(0, 2);
+    const rest = posix.normalize(combined.slice(2));
+    return `${drive}${rest.startsWith('/') ? rest : '/' + rest}`;
+  }
+  if (combined.startsWith('//')) {
+    return '//' + posix.normalize(combined.slice(2)).replace(/^\/+/, '');
+  }
+  return posix.normalize(combined).replace(/^\.\//, '');
 }
 
 function isPythonExecutable(token: string): boolean {
@@ -149,8 +190,8 @@ function canonicalPythonScriptId(
   if (!base.endsWith('.py') || base.startsWith('test_') || base.endsWith('_test.py') || base.includes('__')) {
     return null;
   }
-  // R18-18：保留规范化相对/绝对路径（统一分隔符与大小写），防止不同目录同名脚本互相清除失败状态。
-  return normalizeScriptPath(scriptArg.value, workingDir);
+  // R18-18 / R18-21：保留规范化相对/绝对路径（结合 workdir 与 cd 上下文），防止不同目录同名脚本互相清除失败状态。
+  return resolveNormalizedPath(scriptArg.value, workingDir);
 }
 
 /**

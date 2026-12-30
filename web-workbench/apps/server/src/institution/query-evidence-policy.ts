@@ -26,6 +26,7 @@ import {
   type ScriptFieldContract,
   type ScriptFieldType,
 } from './query-script-evidence.ts';
+import {resolveNormalizedPath} from './query-command-source.ts';
 
 /** 查询证据识别策略：不硬编码具体机构脚本名或业务字段名。 */
 export type QueryEvidencePolicy = {
@@ -57,6 +58,8 @@ export type ToolObservation = {
   exitCode?: number | null;
   /** R16-11：调用所属事件或消息的时间戳（毫秒），仅用于还原真实执行顺序。 */
   observedAt?: number;
+  /** R18-21：会话默认工作目录（如场景目录/子会话目录），仅用于内存路径规范化，绝不落库。 */
+  defaultWorkdir?: string;
   source: EvidenceSource;
 };
 
@@ -66,6 +69,8 @@ export type ToolClassification = {
   isQuery: boolean;
   /** R18：默认零配置下确定性业务脚本已执行成功（用于区分诊断级查询证据与任务最终状态）。 */
   isBusinessExecution?: boolean;
+  /** R18-22：脚本明确声明未执行查询（如 {"queryExecuted":false}）。 */
+  explicitNotExecuted?: boolean;
   isEmptyQueryResult?: boolean;
   statusKind: ToolCallStatus;
   queryRecognized: QueryRecognitionStatus;
@@ -219,15 +224,27 @@ function extractShellCommand(input: unknown): string {
   return '';
 }
 
+/** R18-21：读取 OpenCode 2.4.2 原生 shell.input.workdir（回退 cwd 与会话默认目录），仅内存使用。 */
+function extractShellWorkdir(input: unknown, defaultWorkdir?: string): string | undefined {
+  const base = defaultWorkdir?.trim() || undefined;
+  if (isRecord(input)) {
+    const raw = typeof input.workdir === 'string' ? input.workdir
+      : typeof input.cwd === 'string' ? input.cwd : '';
+    if (raw.trim()) return resolveNormalizedPath(raw, base);
+  }
+  return base ? resolveNormalizedPath(base) : undefined;
+}
+
 function inferToolIdentity(
   lower: string,
   rawCommand: string,
   policy: QueryEvidencePolicy,
+  workdir?: string,
 ): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
   if (PREPARATION_TOOLS.has(lower) || WRITE_FILE_TOOLS.has(lower) || ORCHESTRATION_TOOLS.has(lower)) {
     return {queryRecognized: 'NO', recognitionSource: 'NONE'};
   }
-  if (SHELL_TOOLS.has(lower)) return inspectShellScriptIdentity(rawCommand, policy);
+  if (SHELL_TOOLS.has(lower)) return inspectShellScriptIdentity(rawCommand, policy, workdir);
   if (lower.startsWith('dbhub') || lower.includes('__dbhub')) {
     const isQuery = classifyDbHubTool(lower, policy) === 'QUERY';
     return {queryRecognized: isQuery ? 'YES' : 'NO', recognitionSource: isQuery ? 'DBHUB_SQL' : 'NONE'};
@@ -249,6 +266,7 @@ export function classifyToolObservation(
   const lower = toolName.toLowerCase();
   const isShell = SHELL_TOOLS.has(lower);
   const rawCommand = isShell ? extractShellCommand(observation.input) : '';
+  const rawWorkdir = isShell ? extractShellWorkdir(observation.input, observation.defaultWorkdir) : undefined;
   const requiredStepId = isShell
     ? matchRequiredShellScript(rawCommand, policy.requiredScriptIdentifiers) : undefined;
   const withStep = (base: ToolClassification): ToolClassification =>
@@ -260,7 +278,7 @@ export function classifyToolObservation(
   }
   const toolFailed = observation.status === 'error' || observation.status === 'failed';
   if (toolFailed || !isSuccessfulToolStatus(observation.status)) {
-    const identity = inferToolIdentity(lower, rawCommand, policy);
+    const identity = inferToolIdentity(lower, rawCommand, policy, rawWorkdir);
     return withStep({
       toolName, succeeded: false, isQuery: false,
       statusKind: toolFailed ? 'FAILED' : 'INCOMPLETE',
@@ -287,7 +305,7 @@ export function classifyToolObservation(
       queryRecognized: 'NO', recognitionSource: 'NONE', reason: TOOL_IGNORE_REASON.ORCHESTRATION_WRAPPER_ONLY};
   }
   if (!processOk) {
-    const identity = inferToolIdentity(lower, rawCommand, policy);
+    const identity = inferToolIdentity(lower, rawCommand, policy, rawWorkdir);
     return withStep({
       toolName, succeeded: false, isQuery: false, statusKind: 'FAILED',
       ...identity,
@@ -297,7 +315,7 @@ export function classifyToolObservation(
 
   if (isShell) {
     const result = classifyShellQueryCommand(
-      {command: rawCommand, outputText: observation.outputText, outputTruncated: observation.outputTruncated},
+      {command: rawCommand, workdir: rawWorkdir, outputText: observation.outputText, outputTruncated: observation.outputTruncated},
       policy);
     const failedRequired = Boolean(requiredStepId && !result.succeeded);
     return withStep({

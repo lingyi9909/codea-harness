@@ -186,7 +186,8 @@ export class InstitutionExecutionState {
       this.seenNativeEventIds.add(eventId);
     }
     this.accumulator = new ToolEvidenceAccumulator(
-      options.queryPolicy ?? defaultQueryEvidencePolicy());
+      options.queryPolicy ?? defaultQueryEvidencePolicy(),
+      baseline.expectedDirectory?.trim() || undefined);
     this.pendingToolInputs.clear();
     this.childSessionIDs.clear();
     this.expectedSceneDirectory = baseline.expectedDirectory?.trim() || undefined;
@@ -380,7 +381,8 @@ export class InstitutionExecutionState {
       }
       this.childSessionIDs.add(child.sessionID);
       this.accumulator.recordSubagentSnapshot(
-        child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS, child.messageOrder);
+        child.sessionID, child.messages, this.baseline.submittedAt, EVENT_TIME_SKEW_MS,
+        child.messageOrder, child.directory);
     }
     this.lastChildRejections = [...childRejections];
     this.accumulator.setContextRejections(this.lastChildRejections);
@@ -463,7 +465,7 @@ export class InstitutionExecutionState {
 
     // 2. 旧版 OpenCode 缺少 idle/execution.succeeded 信号时的兼容兜底：
     //    仅当事件能力明确为 UNSUPPORTED 或 UNAVAILABLE 时允许；
-    //    CONNECTING（首条事件未到达）和 ONLINE 禁止用快照推断提前确认成功。
+    //    CONNECTING（首条事件尚未到达）和 ONLINE 禁止用快照推断提前确认成功。
     const capability = facts.eventCapability ?? NATIVE_EVENT_CAPABILITY.UNSUPPORTED;
     const legacyInferenceAllowed = capability === NATIVE_EVENT_CAPABILITY.UNSUPPORTED ||
       capability === NATIVE_EVENT_CAPABILITY.UNAVAILABLE;

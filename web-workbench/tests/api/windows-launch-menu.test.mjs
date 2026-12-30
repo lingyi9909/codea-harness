@@ -1,6 +1,18 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {privateLanInterfaces,launchEnvironment,menuChoice,chooseEnvironment,parsePort} from '../../scripts/launch-workbench.mjs';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {
+  privateLanInterfaces,
+  launchEnvironment,
+  menuChoice,
+  chooseEnvironment,
+  parsePort,
+  normalizeWorkspaceInput,
+  resolveWorkspaceDirectory,
+} from '../../scripts/launch-workbench.mjs';
 
 const interfaces={
   'Wi-Fi':[{family:'IPv4',internal:false,address:'192.168.1.66'}],
@@ -94,4 +106,48 @@ test('noninteractive ZIP smoke launch retains preexisting configuration and neve
 test('LAN selection fails closed without a private IP',async()=>{
   await assert.rejects(chooseEnvironment({},{interfaces:{},questions:['2']}),/找不到可用的私有 IPv4/);
   assert.throws(()=>launchEnvironment({},{scope:'lan',address:'8.8.8.8'}),/私有 IPv4/);
+});
+
+test('R18-23 workspace resolution preserves arg launch, prompts interactively when omitted, and never picks a default directory',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'launch-ws-'));
+  const filePath=join(root,'not-a-dir.txt');
+  const sink={write(){}};
+  try{
+    await writeFile(filePath,'demo','utf8');
+    assert.equal(normalizeWorkspaceInput(`  "${root}"  `),root);
+    assert.equal(await resolveWorkspaceDirectory(root,{input:{isTTY:false},output:sink}),resolve(root));
+    await assert.rejects(
+      resolveWorkspaceDirectory(join(root,'missing'),{input:{isTTY:false},output:sink}),
+      /工作目录不存在/);
+    await assert.rejects(
+      resolveWorkspaceDirectory(undefined,{input:{isTTY:false},output:sink}),
+      /未指定工作目录/);
+    // 交互式无参数启动：依次拒绝空输入、不存在目录、普通文件，最终接受带引号的真实目录
+    const chosen=await resolveWorkspaceDirectory(undefined,{
+      output:sink,
+      questions:['',join(root,'missing'),filePath,`"${root}"`],
+    });
+    assert.equal(chosen,resolve(root));
+    // 支持 browse 调用系统目录选择框（取消后回退继续输入，选中有效目录后通过）
+    let calls=0;
+    const browsed=await resolveWorkspaceDirectory(undefined,{
+      output:sink,
+      questions:['browse','browse'],
+      browseDirectory:()=>++calls===1?'':root,
+    });
+    assert.equal(browsed,resolve(root));
+    // 输入 q 取消启动，绝不回退默认目录
+    await assert.rejects(
+      resolveWorkspaceDirectory(undefined,{output:sink,questions:['q']}),
+      /已取消启动/);
+    // 检查 start-chat.cmd 保留带参数路径且无参数时进入交互式启动而非直接 exit 2
+    const cmdPath=fileURLToPath(new URL('../../start-chat.cmd',import.meta.url));
+    const cmdText=await readFile(cmdPath,'utf8');
+    assert.match(cmdText,/if "%~1"=="" goto :prompt_workspace/i);
+    assert.match(cmdText,/set "projectDir=%~f1"/i);
+    assert.match(cmdText,/node --experimental-strip-types scripts\/launch-workbench\.mjs "%projectDir%\\\."/i);
+    assert.match(cmdText,/:prompt_workspace[\r\n]+node --experimental-strip-types scripts\/launch-workbench\.mjs/i);
+  }finally{
+    await rm(root,{recursive:true,force:true});
+  }
 });

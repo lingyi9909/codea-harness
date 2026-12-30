@@ -168,6 +168,9 @@ function mergeSameCallEntry(existing: RecordEntry, incoming: RecordEntry): Recor
 /** 单轮工具证据聚合器：合并事件流、主会话快照与已验证子会话快照。 */
 export class ToolEvidenceAccumulator {
   private readonly policy: QueryEvidencePolicy;
+  /** R18-21：主会话及已验证子会话的默认工作目录（仅内存路径规范化，绝不落库）。 */
+  private readonly defaultWorkdir?: string;
+  private readonly childWorkdirs = new Map<string, string>();
   private eventRecords = new Map<string, RecordEntry>();
   private snapshotRecords = new Map<string, RecordEntry>();
   private subagentRecords = new Map<string, RecordEntry>();
@@ -175,14 +178,16 @@ export class ToolEvidenceAccumulator {
   private contextRejections = new Set<string>();
   private seqCounter = 0;
 
-  constructor(policy: QueryEvidencePolicy = defaultQueryEvidencePolicy()) {
+  constructor(policy: QueryEvidencePolicy = defaultQueryEvidencePolicy(), defaultWorkdir?: string) {
     this.policy = policy;
+    this.defaultWorkdir = defaultWorkdir?.trim() || undefined;
   }
 
   reset(): void {
     this.eventRecords.clear();
     this.snapshotRecords.clear();
     this.subagentRecords.clear();
+    this.childWorkdirs.clear();
     this.contextRejections.clear();
     this.seqCounter = 0;
   }
@@ -202,9 +207,14 @@ export class ToolEvidenceAccumulator {
   private makeEntry(
     observation: ToolObservation,
     scope = '',
-    position: {time?: number; msgIndex?: number; partIndex?: number} = {},
+    position: {time?: number; msgIndex?: number; partIndex?: number; defaultWorkdir?: string} = {},
   ): RecordEntry {
-    const classification = classifyToolObservation(observation, this.policy);
+    const resolvedWorkdir = observation.defaultWorkdir ?? position.defaultWorkdir ??
+      (scope ? this.childWorkdirs.get(scope) : undefined) ?? this.defaultWorkdir;
+    const effectiveObs = resolvedWorkdir && !observation.defaultWorkdir
+      ? {...observation, defaultWorkdir: resolvedWorkdir}
+      : observation;
+    const classification = classifyToolObservation(effectiveObs, this.policy);
     const hasVeto = Boolean(observation.outputTruncated) ||
       classification.statusKind === 'FAILED' ||
       classification.reason === TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED ||
@@ -270,8 +280,11 @@ export class ToolEvidenceAccumulator {
     submittedAt: number,
     timeSkewMs: number,
     messageOrder: MessageOrder = 'asc',
+    childDirectory?: string,
   ): void {
     const scope = `sub:${childSessionID}`;
+    const effectiveDir = childDirectory?.trim() || undefined;
+    if (effectiveDir) this.childWorkdirs.set(scope, effectiveDir);
     for (const {message, msgIndex, timestamp} of chronologicalMessages(messages, messageOrder)) {
       if (message.type !== 'assistant' ||
         (typeof message.time?.created === 'number' &&
@@ -285,7 +298,7 @@ export class ToolEvidenceAccumulator {
         const entry = this.makeEntry(
           observationFromToolPart(part, 'SUBAGENT'),
           scope,
-          {time: timestamp, msgIndex, partIndex},
+          {time: timestamp, msgIndex, partIndex, defaultWorkdir: effectiveDir},
         );
         const previous = this.subagentRecords.get(entry.key);
         this.subagentRecords.set(entry.key, previous ? mergeSameCallEntry(previous, entry) : entry);
@@ -323,7 +336,7 @@ export class ToolEvidenceAccumulator {
     const sources = new Set<EvidenceSource>();
     const callRecords: ToolCallDiagnostic[] = [];
     const requiredStepOutcome = new Map<string, boolean>();
-    const scriptFinalOutcome = new Map<string, boolean>();
+    const unrecoveredFailedScripts = new Set<string>();
     let evidenceCount = 0;
     let businessExecutionCount = 0;
     let emptyQueryCount = 0;
@@ -341,9 +354,19 @@ export class ToolEvidenceAccumulator {
       }
       const adopted = classification.isQuery || Boolean(classification.isBusinessExecution);
       if (classification.scriptId) {
-        // R18-16：仅当本次调用实际形成有效查询证据或有效业务执行时才记为成功/恢复；
-        // 进程失败、空输出、queryExecuted:false、纯进度或截断均不得清除历史失败，也不得被其他脚本替代。
-        scriptFinalOutcome.set(classification.scriptId, adopted);
+        // R18-16 / R18-22 三态区分：
+        // 1. 有效查询或业务执行成功：采纳，并恢复同一脚本的历史失败；
+        // 2. 明确执行失败、明确声明未执行（queryExecuted:false）或不可核验截断：记录未恢复失败；
+        // 3. 正常退出但未形成查询证据（如无 stdout 辅助脚本、纯过程日志）：不新增失败，也不清除已有失败。
+        if (adopted) {
+          unrecoveredFailedScripts.delete(classification.scriptId);
+        } else if (
+          classification.statusKind === 'FAILED' ||
+          classification.explicitNotExecuted ||
+          classification.reason === TOOL_IGNORE_REASON.QUERY_OUTPUT_TRUNCATED
+        ) {
+          unrecoveredFailedScripts.add(classification.scriptId);
+        }
       }
       callRecords.push({
         seq: callRecords.length + 1,
@@ -383,7 +406,7 @@ export class ToolEvidenceAccumulator {
     const requiredIds = this.policy.requiredScriptIdentifiers ?? [];
     const hasFailedRequiredStep = [...requiredStepOutcome.values()].some(ok => !ok);
     const hasMissingRequiredStep = requiredIds.some(id => !requiredStepOutcome.has(id));
-    const hasUnrecoveredScriptFailure = [...scriptFinalOutcome.values()].some(ok => !ok);
+    const hasUnrecoveredScriptFailure = unrecoveredFailedScripts.size > 0;
     const defaultBusinessAccepted = evidenceCount === 0 &&
       businessExecutionCount > 0 && !hasUnrecoveredScriptFailure;
     const allQueryResultsEmpty = evidenceCount > 0 && emptyQueryCount === evidenceCount;

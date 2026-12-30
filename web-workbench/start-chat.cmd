@@ -4,13 +4,16 @@ if not "%~2"=="" (
   echo Usage: start-chat.cmd "project directory"
   exit /b 2
 )
-if "%~1"=="" (
-  echo Please specify the existing startup workspace: start-chat.cmd "D:\projects\workspace"
-  exit /b 2
-)
-set "projectDir=%~f1"
 pushd "%~dp0" || exit /b 1
+if "%~1"=="" goto :prompt_workspace
+set "projectDir=%~f1"
 node --experimental-strip-types scripts/launch-workbench.mjs "%projectDir%\."
+goto :finish
+
+:prompt_workspace
+node --experimental-strip-types scripts/launch-workbench.mjs
+
+:finish
 set "workbenchStatus=%errorlevel%"
 popd
 if not "%workbenchStatus%"=="0" pause
