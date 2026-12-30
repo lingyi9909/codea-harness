@@ -13,8 +13,10 @@ import {
 import {
   classifyCommandSource,
   extractPythonScriptIdentifier,
+  extractWorkingDir,
   isDirectoryOrEnvSegment,
   isPureStdinFilter,
+  isPythonPreparationSegment,
   isRecognizedScriptSegment,
   isStaticNeutralEcho,
   matchRequiredScriptSegment,
@@ -309,6 +311,9 @@ function classifyNonQueryReason(
     segment.tokens.some(token => /\.py$/i.test(token)))) {
     return TOOL_IGNORE_REASON.SCRIPT_HELP_ONLY;
   }
+  if (nonWrapper.length && nonWrapper.every(segment => isPythonPreparationSegment(segment.tokens))) {
+    return TOOL_IGNORE_REASON.PREPARATION_ONLY;
+  }
   const readonlyName = (segment: CommandSegment) =>
     READ_ONLY_COMMAND.has(segment.tokens[0]?.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? '');
   if (!nonWrapper.length || nonWrapper.every(readonlyName)) {
@@ -317,15 +322,28 @@ function classifyNonQueryReason(
   return TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED;
 }
 
+/** 计算每一段生效的目录切换上下文（供 R18-18 规范化相对脚本路径，仅内存使用）。 */
+function segmentWorkingDirs(segments: readonly CommandSegment[]): Array<string | undefined> {
+  const dirs: Array<string | undefined> = [];
+  let current: string | undefined;
+  for (const seg of segments) {
+    dirs.push(current);
+    const nextDir = extractWorkingDir(seg.tokens);
+    if (nextDir) current = nextDir;
+  }
+  return dirs;
+}
+
 /**
  * R18：未配置 HARNESS_INSTITUTION_QUERY_SCRIPTS 时，识别单一确定性 Python 脚本执行（含安全前置 cd/环境赋值与纯 stdin 管道过滤），
- * 不依赖脚本名关键词，也不放行多脚本拼接、条件分支或普通非脚本 Shell 命令。
+ * 不依赖脚本名关键词，也不放行多脚本拼接、条件分支、python -m 环境工具或普通非脚本 Shell 命令。
  */
 function matchGeneralPythonExecution(
   segments: readonly CommandSegment[],
   guaranteedExec: readonly boolean[],
   reliable: boolean,
   policy: ShellScriptPolicy,
+  workingDirs: readonly (string | undefined)[],
 ): string | null {
   if (!reliable || policy.scriptIdentifiers.length > 0) return null;
   let scriptIndex = -1;
@@ -334,7 +352,7 @@ function matchGeneralPythonExecution(
     const seg = segments[i];
     if (classifyCommandSource(seg, segments, i, policy) === 'NEUTRAL_WRAPPER' ||
       isStaticNeutralEcho(seg.tokens)) continue;
-    const candidate = extractPythonScriptIdentifier(seg.tokens);
+    const candidate = extractPythonScriptIdentifier(seg.tokens, workingDirs[i]);
     if (candidate) {
       if (!guaranteedExec[i] || scriptIndex >= 0) return null;
       scriptIndex = i;
@@ -353,18 +371,19 @@ function matchGeneralPythonExecution(
 function resolveSegmentsIdentity(
   segments: readonly CommandSegment[],
   policy: ShellScriptPolicy,
+  workingDirs: readonly (string | undefined)[] = segmentWorkingDirs(segments),
 ): {queryRecognized: QueryRecognitionStatus; recognitionSource: QueryRecognitionSource; scriptId?: string} {
   if (!segments.length) return {queryRecognized: 'UNKNOWN', recognitionSource: 'NONE'};
-  for (const segment of segments) {
-    const matched = matchScriptSegment(segment.tokens, policy);
+  for (let i = 0; i < segments.length; i++) {
+    const matched = matchScriptSegment(segments[i].tokens, policy, workingDirs[i]);
     if (matched) {
       const scriptId = matched.kind === 'COMMAND_PREFIX' ? undefined : matched.scriptId;
       return {queryRecognized: 'YES', recognitionSource: recognitionSourceForMatch(matched),
         ...(scriptId ? {scriptId} : {})};
     }
   }
-  for (const segment of segments) {
-    const scriptId = extractPythonScriptIdentifier(segment.tokens);
+  for (let i = 0; i < segments.length; i++) {
+    const scriptId = extractPythonScriptIdentifier(segments[i].tokens, workingDirs[i]);
     if (scriptId) return {queryRecognized: 'NO', recognitionSource: 'SCRIPT_EXECUTION', scriptId};
   }
   return {queryRecognized: 'NO', recognitionSource: 'NONE'};
@@ -418,14 +437,16 @@ export function classifyShellQueryCommand(
     return reject(TOOL_IGNORE_REASON.QUERY_SCRIPT_NOT_RECOGNIZED);
   }
   const {segments, reliable} = parseShellCommand(command);
+  const workingDirs = segmentWorkingDirs(segments);
   const execution = analyzeCommandExecution(segments, policy);
   const matchedIndex = segments.findIndex((segment, index) =>
     execution.guaranteedExec[index] &&
     classifyCommandSource(segment, segments, index, policy) === 'QUERY_SCRIPT');
-  const matched = matchedIndex >= 0 ? matchScriptSegment(segments[matchedIndex].tokens, policy) : null;
+  const matched = matchedIndex >= 0
+    ? matchScriptSegment(segments[matchedIndex].tokens, policy, workingDirs[matchedIndex]) : null;
   const generalScriptId = !matched && !execution.uncertainBranch
-    ? matchGeneralPythonExecution(segments, execution.guaranteedExec, reliable, policy) : null;
-  const identity = resolveSegmentsIdentity(segments, policy);
+    ? matchGeneralPythonExecution(segments, execution.guaranteedExec, reliable, policy, workingDirs) : null;
+  const identity = resolveSegmentsIdentity(segments, policy, workingDirs);
   const resultFields = matched?.kind === 'CONFIGURED_SCRIPT' && matched.resultFields.length
     ? matched.resultFields : undefined;
   const output = assessScriptOutput(input.outputText, {

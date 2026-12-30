@@ -243,6 +243,7 @@ async function waitForOutcome(
   let lastQueryEvidenceLogText = '';
   const logQueryEvidenceDiagnostic = (
     diagnostics: Parameters<typeof serializeQueryEvidenceDiagnostics>[0],
+    taskSucceeded = false,
   ) => {
     const text = serializeQueryEvidenceDiagnostics(diagnostics);
     if (text === lastQueryEvidenceLogText) {
@@ -250,7 +251,7 @@ async function waitForOutcome(
     }
     lastQueryEvidenceLogText = text;
     host.note(task.id, DIAGNOSTIC_EVENT.QUERY_EVIDENCE_DIAGNOSTIC,
-      diagnostics.rejectionReason === 'NONE' ? 'INFO' : 'WARN', text);
+      taskSucceeded || diagnostics.rejectionReason === 'NONE' ? 'INFO' : 'WARN', text);
   };
 
   while (!host.isClosed() && Date.now() < end) {
@@ -358,7 +359,7 @@ async function waitForOutcome(
             {decisionSource: confirmed.decisionSource, reason: confirmed.reason});
         }
       }
-      logQueryEvidenceDiagnostic(state.queryDiagnostics());
+      logQueryEvidenceDiagnostic(state.queryDiagnostics(), true);
       if (assessment.legacyFallback) {
         host.note(task.id, DIAGNOSTIC_EVENT.LEGACY_TERMINAL_FALLBACK, 'INFO',
           assessment.evidence?.queryToolNames.join(','));

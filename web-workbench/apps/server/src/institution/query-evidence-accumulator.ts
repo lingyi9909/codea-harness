@@ -339,14 +339,12 @@ export class ToolEvidenceAccumulator {
           requiredStepOutcome.set(classification.requiredStepId, false);
         }
       }
-      if (classification.scriptId) {
-        if (classification.statusKind === 'SUCCEEDED') {
-          scriptFinalOutcome.set(classification.scriptId, true);
-        } else if (classification.statusKind === 'FAILED' || !scriptFinalOutcome.has(classification.scriptId)) {
-          scriptFinalOutcome.set(classification.scriptId, false);
-        }
-      }
       const adopted = classification.isQuery || Boolean(classification.isBusinessExecution);
+      if (classification.scriptId) {
+        // R18-16：仅当本次调用实际形成有效查询证据或有效业务执行时才记为成功/恢复；
+        // 进程失败、空输出、queryExecuted:false、纯进度或截断均不得清除历史失败，也不得被其他脚本替代。
+        scriptFinalOutcome.set(classification.scriptId, adopted);
+      }
       callRecords.push({
         seq: callRecords.length + 1,
         tool: classification.toolName,
@@ -354,7 +352,10 @@ export class ToolEvidenceAccumulator {
         queryRecognized: classification.queryRecognized,
         recognitionSource: classification.recognitionSource,
         adopted,
-        verdict: classification.reason,
+        // R18-19：已被采纳为默认业务执行时不再复用未采纳原因码，避免同一行同时显示“采纳”与“不采纳”。
+        verdict: !classification.isQuery && classification.isBusinessExecution
+          ? 'BUSINESS_EXECUTION_ACCEPTED'
+          : classification.reason,
       });
       if (adopted) {
         businessExecutionCount++;
@@ -383,8 +384,11 @@ export class ToolEvidenceAccumulator {
     const hasFailedRequiredStep = [...requiredStepOutcome.values()].some(ok => !ok);
     const hasMissingRequiredStep = requiredIds.some(id => !requiredStepOutcome.has(id));
     const hasUnrecoveredScriptFailure = [...scriptFinalOutcome.values()].some(ok => !ok);
+    const defaultBusinessAccepted = evidenceCount === 0 &&
+      businessExecutionCount > 0 && !hasUnrecoveredScriptFailure;
     const allQueryResultsEmpty = evidenceCount > 0 && emptyQueryCount === evidenceCount;
-    const blockMissingInSummary = !hasFailedRequiredStep && evidenceCount > 0 &&
+    const blockMissingInSummary = !hasFailedRequiredStep &&
+      (evidenceCount > 0 || defaultBusinessAccepted) &&
       hasMissingRequiredStep && !allQueryResultsEmpty;
     if (blockMissingInSummary) {
       ignoredMap.set(`${REQUIRED_STEP_DIAGNOSTIC_NAME}:${TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING}`, {
@@ -394,13 +398,15 @@ export class ToolEvidenceAccumulator {
     }
 
     const evidenceSource = (['EVENT', 'SNAPSHOT', 'SUBAGENT'] as const).filter(src => sources.has(src));
+    // R18-19：默认零配置业务脚本已被采纳且无未恢复失败时，严格查询证据数量允许为 0，
+    // rejectionReason 置为 NONE，避免在成功任务中把 QUERY_EVIDENCE_MISSING 展示成失败原因。
     const rejectionReason = hasFailedRequiredStep
       ? TOOL_IGNORE_REASON.REQUIRED_STEP_FAILED
-      : evidenceCount === 0
-        ? 'QUERY_EVIDENCE_MISSING'
-        : blockMissingInSummary
-          ? TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING
-          : 'NONE';
+      : blockMissingInSummary
+        ? TOOL_IGNORE_REASON.REQUIRED_STEP_MISSING
+        : evidenceCount > 0 || defaultBusinessAccepted
+          ? 'NONE'
+          : 'QUERY_EVIDENCE_MISSING';
 
     return {
       hasCompletedQueryTool: evidenceCount > 0,

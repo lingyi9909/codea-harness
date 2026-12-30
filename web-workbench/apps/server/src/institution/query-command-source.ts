@@ -10,6 +10,7 @@
  * 入口判定只消除经过验证的启动包装（前置环境赋值、PowerShell 调用运算符 `&`），
  * 绝不在任意 token 位置搜索解释器或脚本名。
  */
+import {posix} from 'node:path';
 import {isNeutralEchoText, type ScriptFieldContract} from './query-script-output.ts';
 
 /** 显式配置的业务查询脚本规则：绑定脚本标识与可选的约定结果字段声明（R16-2）。 */
@@ -64,6 +65,27 @@ export function isDirectoryOrEnvSegment(tokens: readonly string[]): boolean {
   return tokens.every(token => ENV_ASSIGN.test(token));
 }
 
+/** 提取 cd/chdir/pushd/set-location 的目标目录（仅用于内存级路径规范化，绝不落库）。 */
+export function extractWorkingDir(tokens: readonly string[]): string | undefined {
+  if (tokens.length < 2 || !DIR_NAV.has(normalizeWord(tokens[0]))) return undefined;
+  const target = tokens.slice(1).find(arg => !arg.startsWith('-'));
+  return target?.trim() || undefined;
+}
+
+function isHelpOrVersionFlag(token: string): boolean {
+  const lower = token.toLowerCase();
+  return lower === '--help' || lower === '-h' || lower === '--version' || token === '-V' || token === '-VV';
+}
+
+function normalizeScriptPath(scriptPath: string, workingDir?: string): string {
+  const clean = scriptPath.replace(/\\/g, '/').trim().toLowerCase();
+  const isAbs = clean.startsWith('/') || /^[a-z]:\//.test(clean);
+  const joined = !isAbs && workingDir?.trim()
+    ? `${workingDir.replace(/\\/g, '/').trim().toLowerCase()}/${clean}`
+    : clean;
+  return posix.normalize(joined).replace(/^\.\//, '');
+}
+
 function isPythonExecutable(token: string): boolean {
   const base = normalizeWord(token);
   return /^python(?:3(?:\.\d+)?|w)?$/.test(base) || base === 'py';
@@ -115,24 +137,38 @@ function matchesScriptArg(scriptArg: {kind: 'script' | 'module'; value: string},
     : matchesOneIdentifier(scriptArg.value, identifier);
 }
 
-function canonicalPythonScriptId(scriptArg: {kind: 'script' | 'module'; value: string}): string | null {
+function canonicalPythonScriptId(
+  scriptArg: {kind: 'script' | 'module'; value: string},
+  workingDir?: string,
+): string | null {
   if (scriptArg.kind === 'module') {
     const mod = scriptArg.value.toLowerCase();
     return !mod || mod.startsWith('test_') || mod.includes('__') ? null : `module:${mod}`;
   }
   const base = (scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '').toLowerCase();
-  if (!base.endsWith('.py') || base.startsWith('test_') || base.includes('__')) return null;
-  return base;
+  if (!base.endsWith('.py') || base.startsWith('test_') || base.endsWith('_test.py') || base.includes('__')) {
+    return null;
+  }
+  // R18-18：保留规范化相对/绝对路径（统一分隔符与大小写），防止不同目录同名脚本互相清除失败状态。
+  return normalizeScriptPath(scriptArg.value, workingDir);
 }
 
 /**
- * 提取单段命令中的确定性 Python 脚本标识（仅用于内存级失败/重试归属与 R18 默认兼容，绝不落库）。
- * 排除 --help/-h、test_*.py 与非 Python 命令，避免把查看帮助或普通命令当成业务脚本。
+ * 提取单段命令中的确定性 Python 脚本路径标识（仅用于内存级失败/重试归属与 R18 默认兼容，绝不落库）。
+ * R18-17：排除帮助/版本检查（--help/-h/--version/-V）、`python -m` 工具模块与测试脚本。
  */
-export function extractPythonScriptIdentifier(tokens: readonly string[]): string | null {
-  if (!tokens.length || tokens.includes('--help') || tokens.includes('-h')) return null;
+export function extractPythonScriptIdentifier(tokens: readonly string[], workingDir?: string): string | null {
+  if (!tokens.length || tokens.some(isHelpOrVersionFlag)) return null;
   const scriptArg = pythonScriptArg(commandEntry(tokens));
-  return scriptArg ? canonicalPythonScriptId(scriptArg) : null;
+  return scriptArg?.kind === 'script' ? canonicalPythonScriptId(scriptArg, workingDir) : null;
+}
+
+/** R18-17：识别 Python 版本/帮助/依赖/环境检查等准备类调用（不得认定为业务执行）。 */
+export function isPythonPreparationSegment(tokens: readonly string[]): boolean {
+  const entry = commandEntry(tokens);
+  if (!entry.length || !isPythonExecutable(entry[0])) return false;
+  if (entry.length === 1 || tokens.some(isHelpOrVersionFlag)) return true;
+  return pythonScriptArg(entry)?.kind === 'module';
 }
 
 /**
@@ -143,13 +179,14 @@ export function extractPythonScriptIdentifier(tokens: readonly string[]): string
 export function matchScriptSegment(
   tokens: readonly string[],
   policy: ShellScriptPolicy,
+  workingDir?: string,
 ): ScriptSegmentMatch | null {
-  if (!tokens.length || tokens.includes('--help') || tokens.includes('-h')) return null;
+  if (!tokens.length || tokens.some(isHelpOrVersionFlag)) return null;
   const entry = commandEntry(tokens);
   if (!entry.length) return null;
   const scriptArg = pythonScriptArg(entry);
   if (scriptArg) {
-    const scriptId = canonicalPythonScriptId(scriptArg) ?? undefined;
+    const scriptId = canonicalPythonScriptId(scriptArg, workingDir) ?? undefined;
     const rules = policy.scriptRules?.length
       ? policy.scriptRules
       : policy.scriptIdentifiers.map(identifier => ({identifier, resultFields: []}));

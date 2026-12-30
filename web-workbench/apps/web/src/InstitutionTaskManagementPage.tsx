@@ -18,7 +18,7 @@
 import {useEffect,useRef,useState} from 'react';
 import Markdown from 'react-markdown';
 import {createDetailRefreshControl} from './institutionDetailRefresh.ts';
-import {api,ApiError,type InstitutionAccessOverview,type InstitutionAdminTaskDetail,type InstitutionTaskPage,type InstitutionTaskLogPage,type InstitutionTaskStatus,type QueryEvidenceDiagnostics} from './api/client.ts';
+import {api,ApiError,type InstitutionAccessOverview,type InstitutionAdminTaskDetail,type InstitutionDecisionSummary,type InstitutionTaskPage,type InstitutionTaskLogPage,type InstitutionTaskStatus,type QueryEvidenceDiagnostics,type ToolCallDiagnostic} from './api/client.ts';
 import {ProfileLogin} from './ProfileLogin.tsx';
 import {InstitutionConcurrencyControl,InstitutionUserGroupsView} from './InstitutionTaskOperations.tsx';
 import './institution-tasks.css';
@@ -194,47 +194,83 @@ const queryRecognizedLabels:Record<string,string>={
   YES:'是',NO:'否',UNKNOWN:'未确认',
 };
 function describeIgnoredReason(reason:string):string{
-  if(reason==='QUERY_RECOGNIZED')return '有效查询证据';
+  if(reason==='QUERY_RECOGNIZED')return '已识别为严格查询证据并采纳';
+  if(reason==='BUSINESS_EXECUTION_ACCEPTED')return '默认业务脚本已执行并采纳（不要求固定输出契约）';
   if(reason.startsWith('OMITTED_CALLS:')){
     return `为控制存储长度已省略 ${reason.slice('OMITTED_CALLS:'.length)} 条非关键调用（优先保留关键查询与失败记录）`;
   }
   return ignoredToolReasonLabels[reason]??'其他原因未采纳（请结合工具名称核对执行记录）';
+}
+/** R18-19：单次调用明细的采纳类型与判定说明，禁止在同一行同时展示“采纳：是”和“不采纳”。 */
+function describeCallAdoption(row:ToolCallDiagnostic):string{
+  if(row.status==='OMITTED')return '—';
+  if(row.verdict==='QUERY_RECOGNIZED')return '严格查询证据';
+  if(row.verdict==='BUSINESS_EXECUTION_ACCEPTED')return '默认业务执行';
+  if(typeof row.adopted==='boolean')return row.adopted?'已采纳':'未采纳';
+  return '未采纳';
+}
+function describeCallVerdict(row:ToolCallDiagnostic):string{
+  if(row.status==='OMITTED')return describeIgnoredReason(row.verdict);
+  if(row.adopted===true&&row.verdict!=='QUERY_RECOGNIZED'){
+    return '默认业务脚本已执行并采纳（未要求严格查询字段契约）';
+  }
+  return describeIgnoredReason(row.verdict);
 }
 function ToolNameTags({names,emptyText}:{names:string[];emptyText:string}){
   if(!names.length)return <span className="institution-evidence-empty">{emptyText}</span>;
   return <span className="institution-evidence-tags">{names.map(name=><code key={name}>{name}</code>)}</span>;
 }
 /**
- * 查询证据诊断面板：把七个诊断字段与未采纳原因翻译成中文，
- * 让现场人员直接区分「没有调用工具」「工具失败」「脚本未被识别」与「子会话未归属」。
+ * 查询证据与业务执行诊断面板（R18-19）：
+ * 明确区分「业务执行已确认」与「严格查询证据已识别」，
+ * 对已正常成功的任务展示实际成功依据，绝不把严格证据为 0 展示成任务失败原因。
  */
-function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiagnostics;compact?:boolean}){
+function QueryEvidencePanel({evidence,compact=false,taskStatus,decisionSummary}:{
+  evidence:QueryEvidenceDiagnostics;compact?:boolean;
+  taskStatus?:InstitutionTaskStatus;decisionSummary?:InstitutionDecisionSummary|null;
+}){
+  const hasAcceptedDefaultExec=Boolean(evidence.callRecords?.some(
+    row=>row.verdict==='BUSINESS_EXECUTION_ACCEPTED'||(row.adopted===true&&row.verdict!=='QUERY_RECOGNIZED')));
+  const succeededTask=taskStatus==='SUCCEEDED'||
+    decisionSummary?.reason==='VERIFIED_QUERY_EVIDENCE'||
+    decisionSummary?.reason==='BUSINESS_EXECUTION_COMPLETED';
+  const confirmedByDefaultExec=(succeededTask||evidence.rejectionReason==='NONE')&&
+    evidence.evidenceCount===0&&(hasAcceptedDefaultExec||succeededTask);
+  const verdictText=evidence.evidenceCount>0&&evidence.rejectionReason==='NONE'
+    ?'严格查询证据已识别，业务查询核验通过'
+    :confirmedByDefaultExec
+      ?'业务执行已确认（默认零配置业务脚本已正常完成，严格查询证据允许为 0）'
+      :(rejectionReasonLabels[evidence.rejectionReason]??evidence.rejectionReason);
+  const showRejectionCode=!confirmedByDefaultExec&&evidence.rejectionReason!=='NONE';
   const body=<dl className="institution-evidence-fields">
     <dt>实际观测到的工具</dt>
     <dd><ToolNameTags names={evidence.observedTools} emptyText="未观测到任何工具调用"/></dd>
     <dt>成功执行的工具</dt>
     <dd><ToolNameTags names={evidence.successfulTools} emptyText="无成功执行的工具"/></dd>
-    <dt>识别为业务查询的工具</dt>
-    <dd><ToolNameTags names={evidence.recognizedQueryTools} emptyText="未识别出业务查询工具"/></dd>
-    <dt>未采纳的工具及原因</dt>
+    <dt>严格识别的查询工具</dt>
+    <dd><ToolNameTags names={evidence.recognizedQueryTools}
+      emptyText={confirmedByDefaultExec?'未配置/未命中严格查询契约（已由默认业务脚本执行确认）':'未识别出严格业务查询工具'}/></dd>
+    <dt>{confirmedByDefaultExec?'未计入严格查询证据的说明':'未采纳的工具及原因'}</dt>
     <dd>{evidence.ignoredTools.length
       ?<ul className="institution-evidence-ignored">{evidence.ignoredTools.map((item,index)=>
           <li key={`${item.name}:${item.reason}:${index}`}><code>{item.name}</code><span>{describeIgnoredReason(item.reason)}</span><small>{item.reason}</small></li>)}
         </ul>
       :<span className="institution-evidence-empty">无被忽略的工具</span>}</dd>
-    <dt>有效证据来源</dt>
+    <dt>严格查询证据来源</dt>
     <dd>{evidence.evidenceSource.length
       ?evidence.evidenceSource.map(src=>evidenceSourceLabels[src]??src).join('、')
-      :'无有效查询证据来源'}</dd>
-    <dt>有效查询证据数量</dt>
-    <dd><strong>{evidence.evidenceCount}</strong> 条（按工具调用 ID 去重，事件与快照同源只计一次）</dd>
-    <dt>证据校验未通过原因</dt>
-    <dd>{rejectionReasonLabels[evidence.rejectionReason]??evidence.rejectionReason}
-      {evidence.rejectionReason!=='NONE'&&<code className="institution-evidence-code">{evidence.rejectionReason}</code>}</dd>
+      :(confirmedByDefaultExec?'默认业务脚本执行（无需严格查询契约来源）':'无严格查询证据来源')}</dd>
+    <dt>严格查询证据数量</dt>
+    <dd><strong>{evidence.evidenceCount}</strong> 条{confirmedByDefaultExec
+      ?'（本次任务已通过默认业务脚本执行完成，严格查询证据允许为 0）'
+      :'（按工具调用 ID 去重，事件与快照同源只计一次）'}</dd>
+    <dt>执行与证据核验结论</dt>
+    <dd>{verdictText}
+      {showRejectionCode&&<code className="institution-evidence-code">{evidence.rejectionReason}</code>}</dd>
     {evidence.callRecords&&evidence.callRecords.length>0&&<>
       <dt>按调用诊断明细</dt>
       <dd><table className="institution-evidence-calls">
-        <thead><tr><th>调用</th><th>工具</th><th>执行状态</th><th>识别来源</th><th>证据采纳</th><th>判定说明</th></tr></thead>
+        <thead><tr><th>调用</th><th>工具</th><th>执行状态</th><th>识别来源</th><th>采纳结论</th><th>判定说明</th></tr></thead>
         <tbody>{evidence.callRecords.map(row=><tr key={`${row.seq}:${row.tool}:${row.verdict}`}>
           <td>{row.seq>0?row.seq:'—'}</td>
           <td>{row.status==='OMITTED'?'—':<code>{row.tool}</code>}</td>
@@ -242,23 +278,21 @@ function QueryEvidencePanel({evidence,compact=false}:{evidence:QueryEvidenceDiag
           <td>{row.status==='OMITTED'?'—':(row.recognitionSource
             ?(recognitionSourceLabels[row.recognitionSource]??row.recognitionSource)
             :(queryRecognizedLabels[row.queryRecognized]??row.queryRecognized))}</td>
-          <td>{row.status==='OMITTED'?'—':(typeof row.adopted==='boolean'
-            ?(row.adopted?'是':'否')
-            :(row.verdict==='QUERY_RECOGNIZED'?'是':'否'))}</td>
-          <td>{describeIgnoredReason(row.verdict)}</td>
+          <td>{describeCallAdoption(row)}</td>
+          <td>{describeCallVerdict(row)}</td>
         </tr>)}</tbody>
       </table></dd>
     </>}
   </dl>;
   if(compact){
     return <section className="institution-evidence-card" aria-label="最新查询证据诊断">
-      <h3>业务查询证据识别结果</h3>
+      <h3>业务执行与查询证据识别结果</h3>
       {body}
-      <p className="institution-evidence-hint">提示：默认启动方式即可开箱兼容既有 Python 业务查询脚本，不限制 JSON 字段名、字段值或文本格式，也无需配置额外环境变量；仅加载 Skill、读取文件、查看目录或存在未恢复脚本失败时仍会拦截。如需对特定脚本开启严格白名单或显式空结果契约，可选配 HARNESS_INSTITUTION_QUERY_SCRIPTS；必要后置步骤可选配 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可选配 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。</p>
+      <p className="institution-evidence-hint">提示：默认启动方式即可开箱兼容既有 Python 业务查询脚本，不限制 JSON 字段名、字段值或文本格式，也无需配置额外环境变量；仅加载 Skill、读取文件、查看目录、版本/环境检查或存在未恢复脚本失败时仍会拦截。如需对特定脚本开启严格白名单或显式空结果契约，可选配 HARNESS_INSTITUTION_QUERY_SCRIPTS；必要后置步骤可选配 HARNESS_INSTITUTION_REQUIRED_SCRIPTS，自定义 MCP 查询工具可选配 HARNESS_INSTITUTION_QUERY_MCP_TOOLS。</p>
     </section>;
   }
   return <details className="institution-evidence-detail" open>
-    <summary>查看查询证据识别明细（共 {evidence.observedTools.length} 种工具，有效证据 {evidence.evidenceCount} 条）</summary>
+    <summary>查看执行与查询证据明细（共 {evidence.observedTools.length} 种工具，严格查询证据 {evidence.evidenceCount} 条{confirmedByDefaultExec?'，业务执行已确认':''}）</summary>
     {body}
   </details>;
 }
@@ -588,7 +622,8 @@ export function InstitutionTaskManagementPage(){
             {detail.errorCode&&<p className="institution-tasks-error" role="alert">
               异常代码：{detail.errorCode}。{describeTaskFailure(detail.errorCode)}
             </p>}
-            {detail.queryEvidence&&<QueryEvidencePanel evidence={detail.queryEvidence} compact/>}
+            {detail.queryEvidence&&<QueryEvidencePanel evidence={detail.queryEvidence} compact
+              taskStatus={detail.status} decisionSummary={detail.decisionSummary??null}/>}
             <div className="institution-tasks-answer"><h3>最终返回结果</h3>
               {detail.result?.summary?<div className="institution-tasks-markdown"><Markdown>{detail.result.summary}</Markdown></div>:
                 <p className="institution-tasks-empty">{active(detail.status)?'任务尚未完成，完成后会自动显示最终结论。':
@@ -603,7 +638,8 @@ export function InstitutionTaskManagementPage(){
                   <time dateTime={item.at}>{formatTime(item.at)}</time>
                   <strong>{diagnosticLabels[item.eventType]??item.eventType}</strong>
                   {item.eventType==='QUERY_EVIDENCE_DIAGNOSTIC'&&item.queryEvidence
-                    ?<QueryEvidencePanel evidence={item.queryEvidence}/>
+                    ?<QueryEvidencePanel evidence={item.queryEvidence}
+                      taskStatus={detail.status} decisionSummary={detail.decisionSummary??null}/>
                     :item.detail&&<code>{formatDecisionDetail(item.detail)??item.detail}</code>}
                   {item.failure&&<details className="institution-task-failure-detail">
                     <summary>查看失败原因与排查建议</summary>
