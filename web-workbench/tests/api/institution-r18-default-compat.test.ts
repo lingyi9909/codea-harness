@@ -1,0 +1,393 @@
+/**
+ * R18 机构报文排查执行判定机制（零额外环境变量开箱即用）专项回归（R18-01 ～ R18-15）。
+ *
+ * 所有默认场景严格保证 env={}（不配置 HARNESS_INSTITUTION_QUERY_SCRIPTS / COMMANDS / MCP_TOOLS），
+ * 使用真实 InstitutionIntegration + InstitutionTaskStore + SQLite 与真实 Python 子进程验证：
+ * - R18-01 ～ R18-09：默认启动、自定义 JSON、普通中文文本、多行混合输出、不同字段名/值、
+ *   不含 query/search/trace 的脚本名、前四次 Shell 失败第五次成功、无匹配数据、目标系统查询失败报告；
+ * - R18-10 ～ R18-12：仅加载 Skill/读文件/列目录、查询全失败仅报告脚本成功、Agent 声明无法完成本次排查；
+ * - R18-13 ～ R18-15：子 Agent 完成查询、服务重启恢复、原生执行失败/权限阻断；
+ * - R18-5：诊断明确区分识别来源、采纳状态、任务最终判定原因、工作台构建版本，且零敏感泄露。
+ */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync, type SpawnSyncReturns} from 'node:child_process';
+import {rm, writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {realTempDir} from '../support/temp-dir.ts';
+import {
+  DECISION_SOURCE,
+  INSTITUTION_ERROR_CODE,
+  workbenchBuildInfo,
+} from '../../apps/server/src/institution/constants.ts';
+import {
+  buildQueryEvidencePolicy,
+  classifyToolObservation,
+} from '../../apps/server/src/institution/query-evidence.ts';
+import {
+  assertSevenDiagnosticFields,
+  runFullScenario,
+  type FullScenarioResult,
+} from '../support/institution-evidence-fixture.ts';
+
+const PYTHON_BIN = ['python3', 'python'].find(bin =>
+  spawnSync(bin, ['--version'], {stdio: 'ignore'}).status === 0);
+
+/** 显式清空全部查询脚本相关环境变量，保证真实零配置开箱即用验证。 */
+const ZERO_CONFIG_ENV: Record<string, string> = {
+  HARNESS_INSTITUTION_QUERY_SCRIPTS: '',
+  HARNESS_INSTITUTION_QUERY_COMMANDS: '',
+  HARNESS_INSTITUTION_QUERY_MCP_TOOLS: '',
+  HARNESS_INSTITUTION_REQUIRED_SCRIPTS: '',
+};
+
+function parseDecisions(result: FullScenarioResult): Array<{
+  decisionSource?: string;
+  reason?: string;
+  errorCode?: string;
+}> {
+  const list: Array<{decisionSource?: string; reason?: string; errorCode?: string}> = [];
+  for (const raw of result.rawEventDetails) {
+    if (!raw.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(raw) as {decisionSource?: string; reason?: string; errorCode?: string};
+      if (parsed.decisionSource) list.push(parsed);
+    } catch {
+      // 忽略非 JSON 事件详情。
+    }
+  }
+  return list;
+}
+
+// ---------------------------------------------------------------------------
+// 1. R18-01 ～ R18-09：默认零配置正例矩阵（含正常执行 + 重启恢复）
+// ---------------------------------------------------------------------------
+
+test('R18-01～R18-09 默认零配置正例矩阵：无需环境变量、不限制脚本名与输出格式',
+  {timeout: 180000}, async () => {
+    const cases: Array<{
+      id: string;
+      command: string;
+      output: string;
+      answer: string;
+      expectSource: 'INFERRED_SCRIPT' | 'SCRIPT_EXECUTION';
+    }> = [
+      {
+        id: 'r18-01-default-normal',
+        command: 'python scripts/query_logs.py --msgSn 000123 --token secret-r18-01',
+        output: '{"total_logs":12,"gateway":"gw-01"}',
+        answer: '已完成排查，共定位 12 条相关日志，原因为网关连接超时。',
+        expectSource: 'INFERRED_SCRIPT',
+      },
+      {
+        id: 'r18-02-custom-json',
+        command: 'python scripts/query_packets.py --id 000123',
+        output: '{"input_type":"traceId","custom_flag":"hit","node":"node-a"}',
+        answer: '已完成排查，节点 node-a 命中报文记录。',
+        expectSource: 'INFERRED_SCRIPT',
+      },
+      {
+        id: 'r18-03-chinese-text',
+        command: 'python scripts/query_gateway.py --sn 000123',
+        output: '查询日期：2026-12-20，定位到网关流水 000123，状态为超时',
+        answer: '已完成排查，网关流水 000123 状态为超时。',
+        expectSource: 'INFERRED_SCRIPT',
+      },
+      {
+        id: 'r18-04-multiline-mixed',
+        command: 'python scripts/trace_flow.py',
+        output: '步骤1：解析输入完成\n{"input_type":"msgSn"}\n共命中节点 2 个\n耗时 1850ms，返回码 E05',
+        answer: '已完成排查，共命中 2 个节点，返回码 E05，耗时 1850ms。',
+        expectSource: 'INFERRED_SCRIPT',
+      },
+      {
+        id: 'r18-05-varying-fields',
+        command: 'python scripts/query_msg.py',
+        output: '{"logCount":"17","summary_text":"3 warnings","ext":{"biz":"ok"}}',
+        answer: '已完成排查，查到 17 条日志含 3 条告警。',
+        expectSource: 'INFERRED_SCRIPT',
+      },
+      {
+        id: 'r18-06-no-keyword-script-name',
+        command: 'python scripts/log_collector.py --sn 000123 --pwd secret-pwd-r18',
+        output: '{"total_logs":9,"channel":"cips"}',
+        answer: '已完成排查，渠道 cips 查到 9 条日志记录。',
+        expectSource: 'SCRIPT_EXECUTION',
+      },
+      {
+        id: 'r18-08-no-match-data',
+        command: 'python scripts/packet_collector.py --sn 000999',
+        output: '{"total_logs":0,"checked":true}',
+        answer: '已完成排查，未查询到匹配报文。',
+        expectSource: 'SCRIPT_EXECUTION',
+      },
+      {
+        id: 'r18-09-downstream-failure-report',
+        command: 'python scripts/gateway_check.py --sn 000123',
+        output: '网关返回码: E01\n下游系统查询失败，连接池耗尽',
+        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败。',
+        expectSource: 'SCRIPT_EXECUTION',
+      },
+    ];
+
+    for (const item of cases) {
+      const res = await runFullScenario({
+        name: item.id,
+        env: ZERO_CONFIG_ENV,
+        messageOrder: 'desc',
+        answer: item.answer,
+        parts: [{
+          name: 'shell',
+          id: `call-${item.id}`,
+          input: {command: item.command},
+          text: item.output,
+        }],
+      });
+      assert.equal(res.status, 'SUCCEEDED', `${item.id} 零配置应 SUCCEEDED`);
+      assert.equal(res.resultText, item.answer);
+      assert.equal(res.promptCount, 1);
+      assertSevenDiagnosticFields(res.diag);
+      const record = res.diag?.callRecords?.[0];
+      assert.equal(record?.status, 'SUCCEEDED', item.id);
+      assert.equal(record?.recognitionSource, item.expectSource, item.id);
+      assert.equal(record?.adopted, true, item.id);
+      assert.ok(parseDecisions(res).some(d =>
+        d.decisionSource === DECISION_SOURCE.TOOL_EXECUTION &&
+        d.reason === 'BUSINESS_EXECUTION_COMPLETED'), `${item.id} 应记录任务最终判定原因`);
+      for (const raw of res.rawEventDetails) {
+        assert.ok(!raw.includes('secret-r18-01') && !raw.includes('secret-pwd-r18'), '不得落库敏感参数');
+        assert.ok(!raw.includes('log_collector.py') && !raw.includes('packet_collector.py'), '不得落库脚本路径');
+        assert.ok(!raw.includes('连接池耗尽') && !raw.includes('custom_flag'), '不得落库脚本原始输出');
+      }
+    }
+
+    // R18-07：前四次 Shell 失败，第五次实际查询成功并完成排查 -> SUCCEEDED（覆盖同脚本重试与前置非脚本失败）
+    const retrySameScript = await runFullScenario({
+      name: 'r18-07-four-fails-then-ok',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，第五次调用成功并查到 6 条异常日志。',
+      toolMessages: [
+        {id: 'm1', createdOffsetMs: 5, parts: [
+          {name: 'shell', id: 'f1', input: {command: 'where python3'}, exitCode: 1, text: 'not found'},
+          {name: 'shell', id: 'f2', input: {command: 'python scripts/log_collector.py --bad'}, exitCode: 2, text: 'arg err'},
+        ]},
+        {id: 'm2', createdOffsetMs: 15, parts: [
+          {name: 'shell', id: 'f3', input: {command: 'python scripts/log_collector.py --sn 1'}, exitCode: 1, text: 'timeout'},
+          {name: 'shell', id: 'f4', input: {command: 'python scripts/log_collector.py --sn 1'},
+            text: '{"success":false,"error":"temporary busy"}'},
+        ]},
+        {id: 'm3', createdOffsetMs: 25, parts: [
+          {name: 'shell', id: 'ok5', input: {command: 'python scripts/log_collector.py --sn 1'},
+            text: '{"total_logs":6,"status_note":"ok"}'},
+        ]},
+      ],
+    });
+    assert.equal(retrySameScript.status, 'SUCCEEDED', 'R18-07 前四次失败第五次重试成功应 SUCCEEDED');
+    assert.equal(retrySameScript.promptCount, 1);
+  });
+
+// ---------------------------------------------------------------------------
+// 2. R18-10 ～ R18-12：零配置核心异常保护（严禁放宽全部 Shell）
+// ---------------------------------------------------------------------------
+
+test('R18-10～R18-12 零配置异常保护：仅准备动作、查询全失败仅报告脚本成功、声明无法完成排查均不得成功',
+  {timeout: 180000}, async () => {
+    // R18-10：仅加载 Skill、读取文件、查看目录、脚本 --help -> 不得成功
+    const prepOnly = await runFullScenario({
+      name: 'r18-10-prep-and-dir-only',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，查到 3 条异常报文。',
+      parts: [
+        {name: 'skill', id: 'p1', input: {name: 'institution-log-query'}, text: 'loaded'},
+        {name: 'read', id: 'p2', input: {filePath: 'SKILL.md'}, text: 'guide'},
+        {name: 'shell', id: 'p3', input: {command: 'ls -la scripts'}, text: 'log_collector.py\ngenerate_report.py'},
+        {name: 'shell', id: 'p4', input: {command: 'python scripts/log_collector.py --help'}, text: 'usage: ...'},
+      ],
+    });
+    assert.equal(prepOnly.status, 'UNKNOWN');
+    assert.equal(prepOnly.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+    assert.ok(prepOnly.diag?.callRecords?.every(item => item.adopted === false));
+
+    // R18-11：查询全部失败，仅报告生成脚本成功（即使脚本名不含 query/search/trace）-> 不得成功
+    for (const preDispatch of [false, true]) {
+      const onlyReportOk = await runFullScenario({
+        name: `r18-11-query-fail-report-only-${preDispatch ? 'rec' : 'run'}`,
+        env: ZERO_CONFIG_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已生成。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'q-fail-1', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'db down'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'rep-ok-1', input: {command: 'python scripts/build_report.py'},
+              text: '报告已保存至 output/report.md'},
+          ]},
+        ],
+      });
+      assert.equal(onlyReportOk.status, 'UNKNOWN', `R18-11 preDispatch=${preDispatch} 查询失败仅报告成功不得 SUCCEEDED`);
+      assert.equal(onlyReportOk.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+      assert.ok(parseDecisions(onlyReportOk).some(d =>
+        d.decisionSource === DECISION_SOURCE.TOOL_EXECUTION && d.reason === 'TOOL_EXECUTION_FAILED'));
+    }
+
+    // R18-12：Agent 明确表示无法完成本次排查 -> 不得成功
+    const cannotFinish = await runFullScenario({
+      name: 'r18-12-agent-cannot-finish',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已执行脚本，但下游日志缺失，无法完成本次排查。',
+      parts: [{
+        name: 'shell', id: 's-ok',
+        input: {command: 'python scripts/log_collector.py'},
+        text: '{"total_logs":2}',
+      }],
+    });
+    assert.equal(cannotFinish.status, 'UNKNOWN');
+    assert.equal(cannotFinish.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+    assert.ok(parseDecisions(cannotFinish).some(d =>
+      d.decisionSource === DECISION_SOURCE.FINAL_ANSWER && d.reason === 'PARTIAL_EVIDENCE'));
+  });
+
+// ---------------------------------------------------------------------------
+// 3. R18-13 ～ R18-15 + 真实 Python 子进程 + 诊断识别来源与版本信息
+// ---------------------------------------------------------------------------
+
+test('R18-13～R18-15 子 Agent、重启恢复、原生异常与真实 Python 子进程验证（零配置）',
+  {timeout: 180000}, async t => {
+    // R18-13：子 Agent 零配置完成业务查询 -> SUCCEEDED
+    const sub = await runFullScenario({
+      name: 'r18-13-subagent',
+      env: ZERO_CONFIG_ENV,
+      messageOrder: 'desc',
+      answer: '已完成排查，子 Agent 查到目标报文返回 E02。',
+      parts: [{name: 'task', id: 'wrap', input: {description: 'inspect'}, text: 'delegated'}],
+      children: [{
+        id: 'r18-child',
+        parentID: 'p2-root-r18-13-subagent',
+        directory: '$SCENE_DIR',
+        toolParts: [{
+          name: 'shell', id: 'sub-py',
+          input: {command: 'python scripts/log_collector.py --sn 000123'},
+          text: '网关查询完成\n返回码：E02',
+        }],
+      }],
+    });
+    assert.equal(sub.status, 'SUCCEEDED');
+    assert.equal(sub.diag?.callRecords?.some(item =>
+      item.recognitionSource === 'SCRIPT_EXECUTION' && item.adopted === true), true);
+
+    // R18-14：服务重启后恢复已正常完成的任务 -> SUCCEEDED（且不重投 Prompt）
+    const recovered = await runFullScenario({
+      name: 'r18-14-restart-recovery',
+      env: ZERO_CONFIG_ENV,
+      preDispatch: true,
+      messageOrder: 'desc',
+      answer: '已完成排查，重启恢复读取到原会话完整结论。',
+      parts: [{
+        name: 'shell', id: 'rec-py',
+        input: {command: 'python scripts/packet_collector.py --sn 000123'},
+        text: '{"matched_entries":4,"gateway":"gw-02"}',
+      }],
+    });
+    assert.equal(recovered.status, 'SUCCEEDED');
+    assert.equal(recovered.promptCount, 0, '重启恢复绝不得重投 Prompt');
+
+    // R18-15：原生执行失败与权限阻断 -> 正确返回对应 FAILED 错误码
+    for (const item of [
+      {id: 'native-fail', eventType: 'session.execution.failed', code: INSTITUTION_ERROR_CODE.NATIVE_EXECUTION_FAILED},
+      {id: 'perm-block', eventType: 'permission.asked', code: INSTITUTION_ERROR_CODE.PERMISSION_REQUIRED},
+    ]) {
+      const res = await runFullScenario({
+        name: `r18-15-${item.id}`,
+        env: ZERO_CONFIG_ENV,
+        answer: '已完成排查。',
+        parts: [{name: 'shell', id: `q-${item.id}`, input: {command: 'python scripts/log_collector.py'}, text: 'ok'}],
+        nativeEvents: [{
+          id: `evt-r18-${item.id}`,
+          type: item.eventType,
+          data: {sessionID: `p2-root-r18-15-${item.id}`},
+        }],
+      });
+      assert.equal(res.status, 'FAILED', item.id);
+      assert.equal(res.errorCode, item.code, item.id);
+    }
+
+    // R18-5：识别来源枚举区分（显式配置 / 名称推测 / 命令前缀 / DBHub / 默认脚本执行 / 非查询工具）+ 版本信息
+    assert.equal(classifyToolObservation({
+      name: 'shell', status: 'completed', input: {command: 'python scripts/log_collector.py'},
+      outputText: '{"x":1}', source: 'SNAPSHOT',
+    }, buildQueryEvidencePolicy({env: {HARNESS_INSTITUTION_QUERY_SCRIPTS: 'log_collector.py'}})).recognitionSource,
+    'CONFIGURED_SCRIPT');
+    assert.equal(classifyToolObservation({
+      name: 'shell', status: 'completed', input: {command: 'python scripts/query_logs.py'},
+      outputText: '{"x":1}', source: 'SNAPSHOT',
+    }, buildQueryEvidencePolicy({env: ZERO_CONFIG_ENV})).recognitionSource, 'INFERRED_SCRIPT');
+    assert.equal(classifyToolObservation({
+      name: 'shell', status: 'completed', input: {command: 'query-cli --id 1'},
+      outputText: '{"records":[]}', source: 'SNAPSHOT',
+    }, buildQueryEvidencePolicy({env: {HARNESS_INSTITUTION_QUERY_COMMANDS: 'query-cli'}})).recognitionSource,
+    'COMMAND_PREFIX');
+    assert.equal(classifyToolObservation({
+      name: 'dbhub_execute_sql', status: 'completed', input: {sql: 'select 1'}, source: 'SNAPSHOT',
+    }, buildQueryEvidencePolicy({env: ZERO_CONFIG_ENV})).recognitionSource, 'DBHUB_SQL');
+    assert.equal(classifyToolObservation({
+      name: 'read', status: 'completed', input: {filePath: 'a.md'}, source: 'SNAPSHOT',
+    }, buildQueryEvidencePolicy({env: ZERO_CONFIG_ENV})).recognitionSource, 'NONE');
+    const buildInfo = workbenchBuildInfo();
+    assert.ok(buildInfo.version.length > 0);
+
+    // 真实 Python 子进程零配置验证（显式 SpawnSyncReturns<string> + PYTHONIOENCODING=utf-8）
+    if (!PYTHON_BIN) {
+      t.skip('本机缺少 Python 解释器');
+      return;
+    }
+    const dir = await realTempDir('inst-r18-py-');
+    try {
+      await writeFile(join(dir, 'biz_collector.py'),
+        'import sys\n' +
+        'mode = sys.argv[1]\n' +
+        'if mode == "json": print(\'{"input_type":"traceId","total_logs":12}\')\n' +
+        'elif mode == "cn": print("查询日期: 2026-12-20\\n结果: 下游系统查询失败(E01)")\n' +
+        'elif mode == "fail": print("db error"); sys.exit(1)\n',
+        'utf8');
+      const pyEnv = {...process.env, PYTHONIOENCODING: 'utf-8'};
+      for (const mode of ['json', 'cn'] as const) {
+        const proc: SpawnSyncReturns<string> = spawnSync(
+          PYTHON_BIN, [join(dir, 'biz_collector.py'), mode], {encoding: 'utf8', env: pyEnv});
+        assert.equal(proc.status, 0,
+          `mode=${mode} status=${String(proc.status)} error=${String(proc.error ?? '')} stderr=${proc.stderr ?? ''}`);
+        const res = await runFullScenario({
+          name: `r18-py-${mode}`,
+          env: ZERO_CONFIG_ENV,
+          answer: '排查已完成，共查到 12 条日志，原因为下游系统查询失败。',
+          parts: [{
+            name: 'shell', id: `py-${mode}`,
+            input: {command: `${PYTHON_BIN} biz_collector.py ${mode}`},
+            text: (proc.stdout ?? '').replace(/\r\n/g, '\n'),
+          }],
+        });
+        assert.equal(res.status, 'SUCCEEDED', mode);
+      }
+      const failProc: SpawnSyncReturns<string> = spawnSync(
+        PYTHON_BIN, [join(dir, 'biz_collector.py'), 'fail'], {encoding: 'utf8', env: pyEnv});
+      assert.equal(failProc.status, 1);
+      const failRes = await runFullScenario({
+        name: 'r18-py-fail',
+        env: ZERO_CONFIG_ENV,
+        answer: '已完成排查。',
+        parts: [{
+          name: 'shell', id: 'py-fail',
+          input: {command: `${PYTHON_BIN} biz_collector.py fail`},
+          text: (failProc.stdout ?? '').replace(/\r\n/g, '\n'),
+          exitCode: 1,
+        }],
+      });
+      assert.equal(failRes.status, 'UNKNOWN');
+    } finally {
+      await rm(dir, {recursive: true, force: true});
+    }
+  });

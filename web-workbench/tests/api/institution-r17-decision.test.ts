@@ -426,10 +426,12 @@ test('R17-7 仅显式配置查询脚本允许通用非空输出；名称推测�
       assert.ok(reportSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
     }
 
-    // 2. 未配置查询脚本：仅执行 parse_query_input.py 返回非契约 JSON -> 不得成功
+    // 2. R18 默认零配置兼容 vs 显式白名单边界：
+    //    - 零配置下，独立执行单一 Python 脚本输出自定义 JSON 且无未恢复失败时允许 SUCCEEDED（严格查询诊断仍诚实记录 QUERY_SCRIPT_OUTPUT_UNVERIFIED）；
+    //    - 开启可选 HARNESS_INSTITUTION_QUERY_SCRIPTS 白名单时，未配置辅助脚本继续被拦截为 UNKNOWN。
     for (const preDispatch of [false, true]) {
-      const parseSpoof = await runFullScenario({
-        name: `r17-7-inferred-parse-${preDispatch ? 'rec' : 'run'}`,
+      const parseDefault = await runFullScenario({
+        name: `r17-7-inferred-parse-default-${preDispatch ? 'rec' : 'run'}`,
         env: {},
         preDispatch,
         messageOrder: 'desc',
@@ -439,9 +441,23 @@ test('R17-7 仅显式配置查询脚本允许通用非空输出；名称推测�
           text: '{"input_type":"msgSn"}',
         }],
       });
-      assert.equal(parseSpoof.status, 'UNKNOWN', `preDispatch=${preDispatch} 未配置名称推测脚本非契约 JSON 不得成功`);
-      assert.equal(parseSpoof.diag?.evidenceCount, 0);
-      assert.ok(parseSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+      assert.equal(parseDefault.status, 'SUCCEEDED', `preDispatch=${preDispatch} R18 零配置独立 Python 自定义 JSON 应成功`);
+      assert.equal(parseDefault.diag?.evidenceCount, 0);
+      assert.ok(parseDefault.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+
+      const parseStrict = await runFullScenario({
+        name: `r17-7-inferred-parse-strict-${preDispatch ? 'rec' : 'run'}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到报文。',
+        parts: [{
+          name: 'shell', id: 'parse-json-strict', input: {command: 'python scripts/parse_query_input.py'},
+          text: '{"input_type":"msgSn"}',
+        }],
+      });
+      assert.equal(parseStrict.status, 'UNKNOWN', `preDispatch=${preDispatch} 显式配置脚本白名单后未配置脚本不得成功`);
+      assert.equal(parseStrict.diag?.evidenceCount, 0);
     }
 
     // 3. HARNESS_INSTITUTION_QUERY_COMMANDS 仅输出 done -> 拒绝；输出有效业务 JSON -> 正常成功

@@ -420,8 +420,9 @@ const SCENARIO_SETUP: Record<E2EScenario, {
   },
   'unrecognized-tool-diag': {
     answer: '已完成排查，找到 2 条异常报文。',
+    // R18：未配置的非 Python 普通命令仍不得认定为业务执行，保留七字段诊断与零脱敏泄露校验。
     parts: [{name: 'bash', id: 'c-unknown',
-      input: {command: 'python scripts/collect_helper.py --token top-secret-token-999 --msgSn M009'},
+      input: {command: 'custom-helper-cli scripts/collect_helper.sh --token top-secret-token-999 --msgSn M009'},
       text: 'ok'}],
     emitSuccessEvent: true,
   },
@@ -727,7 +728,7 @@ test('R14-3 工具成功但未识别：七字段诊断齐全、明确原因且�
 
     assert.ok(result.rawDetail.length > 0 && result.rawDetail.length <= 1024);
     assert.ok(JSON.parse(result.rawDetail));
-    for (const sensitive of ['top-secret-token-999', '--token', 'collect_helper.py', 'M009']) {
+    for (const sensitive of ['top-secret-token-999', '--token', 'collect_helper.sh', 'M009']) {
       assert.ok(!result.rawDetail.includes(sensitive), `诊断不应泄露 ${sensitive}`);
     }
   });
