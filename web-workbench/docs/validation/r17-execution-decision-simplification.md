@@ -25,4 +25,12 @@
 
 ## 4. 新增专项回归
 
-- `tests/api/institution-r17-decision.test.ts`：覆盖 R17-5 全部 13 类核心场景 + R17-3 六类判定来源诊断与脱敏断言 + 正常执行/重启恢复/子 Agent/事件快照混合/真实 Python 子进程。
+- `tests/api/institution-r17-decision.test.ts`：覆盖 R17-5 全部 13 类核心场景 + R17-3 六类判定来源诊断与脱敏断言 + R17-7/R17-8 独立审核反例 + 正常执行/重启恢复/子 Agent/事件快照混合/真实 Python 子进程。
+
+## 5. 独立审核反馈定向整改（R17-6 ～ R17-8）
+
+| 编号 | 模块 | 整改内容 |
+| :--- | :--- | :--- |
+| R17-6 | `tests/api/institution-r17-decision.test.ts` | 引入 `type SpawnSyncReturns`，为真实 Python 子进程调用的 `proc` / `failProc` 显式声明 `SpawnSyncReturns<string>`，修复后端 `tsc` TS7022 |
+| R17-7 | `query-command-source.ts`、`query-script-evidence.ts` | 将 `ScriptSegmentMatch` 明确拆分为 `CONFIGURED_SCRIPT`（显式配置脚本）、`INFERRED`（名称推测脚本）、`COMMAND_PREFIX`（命令前缀）三类；仅 `CONFIGURED_SCRIPT` 启用通用非空输出兼容，名称推测与命令前缀完整保留 R16 输出校验能力并恢复 `phase2` 回归通过 |
+| R17-8 | `business-contract.ts` | 在现有 `PARTIAL_SIGNAL` 中补齐明确指向排查/取证/核验动作的“无法完成排查”“无法继续排查”等表达，命中的未完成回答统一落 `UNKNOWN`（`FINAL_ANSWER` / `PARTIAL_EVIDENCE`），不恢复 `AGENT_FAILED_SIGNAL`，不影响“下游系统查询失败”完整报告及重试恢复场景 |

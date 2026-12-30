@@ -12,7 +12,7 @@
  */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {spawnSync, type SpawnSyncReturns} from 'node:child_process';
 import {rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {realTempDir} from '../support/temp-dir.ts';
@@ -356,7 +356,8 @@ test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验�
       'elif mode == "fail": print("fatal"); sys.exit(1)\n',
       'utf8');
     for (const mode of ['text', 'custom'] as const) {
-      const proc = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), mode], {encoding: 'utf8'});
+      const proc: SpawnSyncReturns<string> = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), mode],
+        {encoding: 'utf8'});
       assert.equal(proc.status, 0);
       const res = await runFullScenario({
         name: `r17-py-${mode}`,
@@ -370,7 +371,8 @@ test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验�
       });
       assert.equal(res.status, 'SUCCEEDED', mode);
     }
-    const failProc = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), 'fail'], {encoding: 'utf8'});
+    const failProc: SpawnSyncReturns<string> = spawnSync(PYTHON_BIN, [join(dir, 'log_collector.py'), 'fail'],
+      {encoding: 'utf8'});
     assert.equal(failProc.status, 1);
     const failRes = await runFullScenario({
       name: 'r17-py-fail',
@@ -389,3 +391,126 @@ test('R17-5 子 Agent、事件/快照混合与真实 Python 子进程兼容验�
     await rm(dir, {recursive: true, force: true});
   }
 });
+
+// ---------------------------------------------------------------------------
+// 3. R17-7 / R17-8 独立审核反例回归（正常执行 + 重启恢复）
+// ---------------------------------------------------------------------------
+
+test('R17-7 仅显式配置查询脚本允许通用非空输出；名称推测脚本与命令前缀保留输出校验（含重启恢复）',
+  {timeout: 180000}, async () => {
+    // 1. 未配置查询脚本：query_logs.py 失败，generate_query_report.py 仅输出普通文本 -> 不得成功
+    for (const preDispatch of [false, true]) {
+      const reportSpoof = await runFullScenario({
+        name: `r17-7-inferred-report-${preDispatch ? 'rec' : 'run'}`,
+        env: {},
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，报告已生成。',
+        parts: [
+          {name: 'shell', id: 'q-fail', input: {command: 'python scripts/query_logs.py'}, exitCode: 1, text: 'db err'},
+          {name: 'shell', id: 'rep-txt', input: {command: 'python scripts/generate_query_report.py'},
+            text: '报告已保存到 report.txt'},
+        ],
+      });
+      assert.equal(reportSpoof.status, 'UNKNOWN', `preDispatch=${preDispatch} 名称推测辅助脚本普通文本不得成功`);
+      assert.equal(reportSpoof.diag?.evidenceCount, 0);
+      assert.ok(reportSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+    }
+
+    // 2. 未配置查询脚本：仅执行 parse_query_input.py 返回非契约 JSON -> 不得成功
+    for (const preDispatch of [false, true]) {
+      const parseSpoof = await runFullScenario({
+        name: `r17-7-inferred-parse-${preDispatch ? 'rec' : 'run'}`,
+        env: {},
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到报文。',
+        parts: [{
+          name: 'shell', id: 'parse-json', input: {command: 'python scripts/parse_query_input.py'},
+          text: '{"input_type":"msgSn"}',
+        }],
+      });
+      assert.equal(parseSpoof.status, 'UNKNOWN', `preDispatch=${preDispatch} 未配置名称推测脚本非契约 JSON 不得成功`);
+      assert.equal(parseSpoof.diag?.evidenceCount, 0);
+      assert.ok(parseSpoof.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+    }
+
+    // 3. HARNESS_INSTITUTION_QUERY_COMMANDS 仅输出 done -> 拒绝；输出有效业务 JSON -> 正常成功
+    const prefixEnv = {HARNESS_INSTITUTION_QUERY_COMMANDS: 'query-cli --mode packet'};
+    for (const preDispatch of [false, true]) {
+      const prefixDone = await runFullScenario({
+        name: `r17-7-prefix-done-${preDispatch ? 'rec' : 'run'}`,
+        env: prefixEnv,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到报文。',
+        parts: [{name: 'shell', id: 'cli-done', input: {command: 'query-cli --mode packet -id 1'}, text: 'done'}],
+      });
+      assert.equal(prefixDone.status, 'UNKNOWN', `preDispatch=${preDispatch} 命令前缀仅输出 done 不得成功`);
+      assert.equal(prefixDone.diag?.evidenceCount, 0);
+      assert.ok(prefixDone.diag?.ignoredTools.some(item => item.reason === 'QUERY_SCRIPT_OUTPUT_UNVERIFIED'));
+
+      const prefixValid = await runFullScenario({
+        name: `r17-7-prefix-valid-${preDispatch ? 'rec' : 'run'}`,
+        env: prefixEnv,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '已完成排查，查到 1 条报文。',
+        parts: [{
+          name: 'shell', id: 'cli-ok', input: {command: 'query-cli --mode packet -id 1'},
+          text: '{"records":[{"id":"R1"}]}',
+        }],
+      });
+      assert.equal(prefixValid.status, 'SUCCEEDED', `preDispatch=${preDispatch} 命令前缀有效业务 JSON 应成功`);
+    }
+  });
+
+test('R17-8 明确无法完成/无法继续排查不得误报成功；目标系统业务失败报告与重试恢复仍正常成功（含重启恢复）',
+  {timeout: 180000}, async () => {
+    const incompleteAnswers = [
+      {id: 'cannot-finish', answer: '已取得流水号，后续数据库查询失败，无法完成排查。'},
+      {id: 'cannot-continue', answer: '已查到报文，但后续日志查询失败，无法继续排查。'},
+    ];
+    for (const preDispatch of [false, true]) {
+      for (const item of incompleteAnswers) {
+        const res = await runFullScenario({
+          name: `r17-8-${item.id}-${preDispatch ? 'rec' : 'run'}`,
+          env: SCRIPT_NAME_ONLY_ENV,
+          preDispatch,
+          messageOrder: 'desc',
+          answer: item.answer,
+          toolMessages: [
+            {id: 'm1', createdOffsetMs: 5, parts: [
+              {name: 'shell', id: 'q-ok', input: {command: 'python scripts/log_collector.py'}, text: 'trace=T001'},
+            ]},
+            {id: 'm2', createdOffsetMs: 15, parts: [
+              {name: 'shell', id: 'q-fail', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'db fail'},
+            ]},
+          ],
+        });
+        assert.equal(res.status, 'UNKNOWN', `${item.id} preDispatch=${preDispatch} 预期 UNKNOWN`);
+        assert.equal(res.errorCode, INSTITUTION_ERROR_CODE.RESULT_UNVERIFIED);
+        assert.ok(parseDecisionDetails(res).some(d =>
+          d.decisionSource === DECISION_SOURCE.FINAL_ANSWER && d.reason === 'PARTIAL_EVIDENCE'),
+          `${item.id} preDispatch=${preDispatch} 应记录 FINAL_ANSWER / PARTIAL_EVIDENCE`);
+      }
+
+      // 正例对照：已完成排查但指出目标系统业务失败（即使含“无法完成对账”等业务失败描述）仍正常 SUCCEEDED
+      const completedReport = await runFullScenario({
+        name: `r17-8-complete-ok-${preDispatch ? 'rec' : 'run'}`,
+        env: SCRIPT_NAME_ONLY_ENV,
+        preDispatch,
+        messageOrder: 'desc',
+        answer: '排查已完成，共查到 17 条日志，报文返回错误码 E01，原因为下游系统查询失败，无法完成对账。',
+        toolMessages: [
+          {id: 'm1', createdOffsetMs: 5, parts: [
+            {name: 'shell', id: 'q-retry-fail', input: {command: 'python scripts/log_collector.py'}, exitCode: 1, text: 'err'},
+          ]},
+          {id: 'm2', createdOffsetMs: 15, parts: [
+            {name: 'shell', id: 'q-retry-ok', input: {command: 'python scripts/log_collector.py'}, text: '17 logs E01'},
+          ]},
+        ],
+      });
+      assert.equal(completedReport.status, 'SUCCEEDED', `preDispatch=${preDispatch} 重试成功且已完成报告应 SUCCEEDED`);
+    }
+  });

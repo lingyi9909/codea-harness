@@ -338,7 +338,7 @@ export function classifyShellQueryCommand(
     execution.guaranteedExec[index] &&
     classifyCommandSource(segment, segments, index, policy) === 'QUERY_SCRIPT');
   const matched = matchedIndex >= 0 ? matchScriptSegment(segments[matchedIndex].tokens, policy) : null;
-  const resultFields = matched?.kind === 'CONFIGURED' && matched.resultFields.length
+  const resultFields = matched?.kind === 'CONFIGURED_SCRIPT' && matched.resultFields.length
     ? matched.resultFields : undefined;
   const output = assessScriptOutput(input.outputText, {
     truncated: input.outputTruncated,
@@ -365,7 +365,11 @@ export function classifyShellQueryCommand(
       reason: TOOL_IGNORE_REASON.QUERY_COMMAND_OUTPUT_AMBIGUOUS};
   }
   if (matched) {
-    return mapOutputToClassification(output, !outputIsOnlyNeutralEcho(input.outputText, segments));
+    // R17-7：仅 HARNESS_INSTITUTION_QUERY_SCRIPTS 显式配置的可信查询脚本允许通用非空输出兼容；
+    // 名称自动推测（INFERRED）与自定义命令前缀（COMMAND_PREFIX）继续保留 R16 输出校验能力。
+    const allowGeneralNonEmptyOutput = matched.kind === 'CONFIGURED_SCRIPT' &&
+      !outputIsOnlyNeutralEcho(input.outputText, segments);
+    return mapOutputToClassification(output, allowGeneralNonEmptyOutput);
   }
   if (execution.conditionalQuerySegmentFound) {
     return {succeeded: true, isQuery: false, queryRecognized: 'YES',

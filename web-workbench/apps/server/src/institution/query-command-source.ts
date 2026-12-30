@@ -24,9 +24,11 @@ export type ShellScriptPolicy = {
   readonly shellCommandPrefixes: readonly string[];
 };
 
+/** R17-7：明确区分显式配置查询脚本、名称推测脚本与自定义命令前缀三类来源。 */
 export type ScriptSegmentMatch =
-  | {readonly kind: 'CONFIGURED'; readonly resultFields: readonly ScriptFieldContract[]}
-  | {readonly kind: 'INFERRED'};
+  | {readonly kind: 'CONFIGURED_SCRIPT'; readonly resultFields: readonly ScriptFieldContract[]}
+  | {readonly kind: 'INFERRED'}
+  | {readonly kind: 'COMMAND_PREFIX'};
 
 export type CommandSourceClass = 'QUERY_SCRIPT' | 'NEUTRAL_WRAPPER' | 'STDIN_FILTER' | 'UNPROVEN';
 
@@ -139,7 +141,7 @@ export function matchScriptSegment(
           matchedFields.push(...rule.resultFields);
         }
       }
-      if (matched) return {kind: 'CONFIGURED', resultFields: matchedFields};
+      if (matched) return {kind: 'CONFIGURED_SCRIPT', resultFields: matchedFields};
     } else if (scriptArg.kind === 'script' &&
       hasQueryScriptName(scriptArg.value.split(/[\\/]/).filter(Boolean).pop() ?? '')) {
       return {kind: 'INFERRED'};
@@ -150,7 +152,7 @@ export function matchScriptSegment(
     return parts.length > 0 && parts.length <= entry.length &&
       parts.every((part, index) => entry[index] === part);
   });
-  return prefixMatched ? {kind: 'CONFIGURED', resultFields: []} : null;
+  return prefixMatched ? {kind: 'COMMAND_PREFIX'} : null;
 }
 
 /** 识别单段命令是否命中显式配置的必要步骤脚本（R16-8，复用同一入口解析逻辑）。 */
