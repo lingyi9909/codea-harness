@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createApp } from '../../apps/server/src/app.ts';
 import { LocalAuth } from '../../apps/server/src/auth.ts';
 import {profileKey} from '../../apps/server/src/local-profile.ts';
@@ -198,26 +199,115 @@ it('binds packaged operations to the one existing project selected at startup',a
     await assert.rejects(()=>openWorkspace(path),/Workspace directory.*does not exist or is not a directory/);
 });
 
-it('Windows launcher resolves quoted project paths before changing into the bundle',{skip:process.platform!=='win32'},async t=>{
-  const dir=await mkdtemp(join(tmpdir(),'workbench-launch-'));
+it('R18-24 launcher entrypoint handles interactive prompt/retry/cancel (W05-W07) and non-interactive failure (W08)',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'launch-r18-24-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const validDir=join(root,'中文 工作目录');
+  await mkdir(validDir,{recursive:true});
+
+  // 校验 start-chat.cmd 先解析调用方相对路径再 pushd 到程序目录
+  const cmdText=await readFile(new URL('../../start-chat.cmd',import.meta.url),'utf8');
+  const setIdx=cmdText.indexOf('set "projectDir=%~f1"');
+  const pushdIdx=cmdText.indexOf('pushd "%~dp0"');
+  assert.ok(setIdx>=0&&pushdIdx>=0&&setIdx<pushdIdx,'start-chat.cmd 必须在 pushd 之前完成 %~f1 路径解析');
+
+  // W08：非交互式无参数直接调用真实 scripts/launch-workbench.mjs -> 退出码 2 且明确提示未指定工作目录
+  const launcherScript=fileURLToPath(new URL('../../scripts/launch-workbench.mjs',import.meta.url));
+  const nonInteractive:SpawnSyncReturns<string>=spawnSync(
+    process.execPath,['--experimental-strip-types',launcherScript],{
+      cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000,
+    });
+  assert.equal(nonInteractive.status,2,nonInteractive.stderr+nonInteractive.stdout);
+  assert.match(nonInteractive.stderr,/未指定工作目录/);
+
+  // W05 / W06 / W07：通过真实 launch-workbench.mjs 导出校验交互提示、目录不存在重输与 q 取消
+  const moduleUrl=new URL('../../scripts/launch-workbench.mjs',import.meta.url).href;
+  const probeCode=
+    `import assert from 'node:assert/strict';\n`+
+    `import {resolveWorkspaceDirectory} from ${JSON.stringify(moduleUrl)};\n`+
+    `const validDir=${JSON.stringify(validDir)};\n`+
+    `const missingDir=${JSON.stringify(join(root,'does-not-exist'))};\n`+
+    `let out=''; const sink={write(s){out+=String(s);}};\n`+
+    `const got=await resolveWorkspaceDirectory(undefined,{output:sink,questions:[missingDir,validDir]});\n`+
+    `assert.equal(got,validDir);\n`+
+    `assert.match(out,/未传入工作目录参数/);\n`+
+    `assert.match(out,/工作目录不存在或不是文件夹/);\n`+
+    `await assert.rejects(resolveWorkspaceDirectory(undefined,{output:sink,questions:['q']}),/已取消启动/);\n`;
+  const interactiveCheck:SpawnSyncReturns<string>=spawnSync(
+    process.execPath,['--experimental-strip-types','--input-type=module','-e',probeCode],{
+      cwd:root,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000,
+    });
+  assert.equal(interactiveCheck.status,0,interactiveCheck.stderr+interactiveCheck.stdout);
+});
+
+it('R18-24 Windows CMD launcher covers W01-W05 & W08 (abs/rel/cross-dir/spaces+Chinese/no-arg)',{skip:process.platform!=='win32'},async t=>{
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'workbench-launch-')));
   t.after(()=>rm(dir,{recursive:true,force:true}));
-  const bundle=join(dir,'bundle'),entry=join(bundle,'scripts');
+  const bundle=join(dir,'bundle'),entry=join(bundle,'scripts'),callerDir=join(dir,'caller-cwd');
+  const spaceDir=join(dir,'project with spaces');
+  const cnSpaceDir=join(dir,'中文 项目 目录');
+  const relTarget=join(dir,'relative-target');
   await mkdir(entry,{recursive:true});
-  await mkdir(join(dir,'project with spaces'));
+  await mkdir(callerDir,{recursive:true});
+  await mkdir(spaceDir,{recursive:true});
+  await mkdir(cnSpaceDir,{recursive:true});
+  await mkdir(relTarget,{recursive:true});
   await copyFile(new URL('../../start-chat.cmd',import.meta.url),join(bundle,'start-chat.cmd'));
-  // The real CMD now delegates to the interactive/non-interactive Node menu.
-  // Stub only that entrypoint to verify quoting, resolved workspace and cwd.
+  await copyFile(new URL('../../启动工作台.cmd',import.meta.url),join(bundle,'启动工作台.cmd'));
   await writeFile(join(entry,'launch-workbench.mjs'),
     "import {writeFileSync} from 'node:fs';writeFileSync('argv.json',JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2)}))");
-  for(const arg of [' "project with spaces"','']){
-    const result=spawnSync('cmd.exe',['/d','/c','bundle\\start-chat.cmd'+arg],{
-      cwd:dir,encoding:'utf8',windowsVerbatimArguments:true,timeout:15000,
+
+  const runCmd=(commandLine:string,cwd:string):SpawnSyncReturns<string>=>spawnSync(
+    process.env.ComSpec??'cmd.exe',['/d','/s','/c',commandLine],{
+      cwd,encoding:'utf8',windowsVerbatimArguments:true,stdio:['ignore','pipe','pipe'],timeout:15000,
     });
-    if(!arg){assert.equal(result.status,2,result.stderr+result.stdout);continue;}
-    assert.equal(result.status,0,result.stderr+result.stdout);
-    const data=JSON.parse(await readFile(join(bundle,'argv.json'),'utf8'));
-    assert.equal(resolve(data.cwd),bundle);
-    assert.equal(data.args.length,1);
-    assert.equal(resolve(data.args[0]),join(dir,'project with spaces'));
+  const readCaptured=async()=>JSON.parse(await readFile(join(bundle,'argv.json'),'utf8')) as {cwd:string;args:string[]};
+
+  // W01：绝对路径启动
+  const w01=runCmd(`""${join(bundle,'start-chat.cmd')}" "${spaceDir}""`,dir);
+  assert.equal(w01.status,0,w01.stderr+w01.stdout);
+  const d01=await readCaptured();
+  assert.equal(resolve(d01.cwd),bundle);
+  assert.equal(d01.args.length,1);
+  assert.equal(resolve(d01.args[0]),spaceDir);
+
+  // W02：相对路径启动（必须基于调用方 cwd 而非 bundle 目录解析）
+  const w02=runCmd('""bundle\\start-chat.cmd" "project with spaces""',dir);
+  assert.equal(w02.status,0,w02.stderr+w02.stdout);
+  const d02=await readCaptured();
+  assert.equal(resolve(d02.cwd),bundle);
+  assert.equal(resolve(d02.args[0]),spaceDir);
+
+  // W03：从其他目录调用 启动工作台.cmd，使用 ..\relative-target
+  const w03=runCmd(`""${join(bundle,'启动工作台.cmd')}" "..\\relative-target""`,callerDir);
+  assert.equal(w03.status,0,w03.stderr+w03.stdout);
+  const d03=await readCaptured();
+  assert.equal(resolve(d03.cwd),bundle);
+  assert.equal(resolve(d03.args[0]),relTarget);
+
+  // W04：工作目录包含空格与中文（覆盖相对路径与绝对路径）
+  for(const arg of ['中文 项目 目录',cnSpaceDir]){
+    const w04=runCmd(`""${join(bundle,'启动工作台.cmd')}" "${arg}""`,dir);
+    assert.equal(w04.status,0,w04.stderr+w04.stdout);
+    const d04=await readCaptured();
+    assert.equal(resolve(d04.cwd),bundle);
+    assert.equal(resolve(d04.args[0]),cnSpaceDir);
   }
+
+  // W05：无参数调用 start-chat.cmd 正确切换至 bundle 并委托 launch-workbench.mjs（0 个位置参数，进入交互式提示）
+  const w05=runCmd(`""${join(bundle,'start-chat.cmd')}""`,callerDir);
+  assert.equal(w05.status,0,w05.stderr+w05.stdout);
+  const d05=await readCaptured();
+  assert.equal(resolve(d05.cwd),bundle);
+  assert.deepEqual(d05.args,[]);
+
+  // 多余参数仍明确返回退出码 2
+  const extra=runCmd(`""${join(bundle,'start-chat.cmd')}" "${spaceDir}" "extra""`,dir);
+  assert.equal(extra.status,2,extra.stderr+extra.stdout);
+
+  // W08：真实启动脚本（无桩）在非交互式无参数调用下必须明确报错退出（exit 2，绝不指定默认目录）
+  const realLauncher=fileURLToPath(new URL('../../启动工作台.cmd',import.meta.url));
+  const w08=runCmd(`""${realLauncher}""`,callerDir);
+  assert.equal(w08.status,2,w08.stderr+w08.stdout);
+  assert.match(w08.stderr+w08.stdout,/未指定工作目录/);
 });

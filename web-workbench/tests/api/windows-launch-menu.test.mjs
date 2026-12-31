@@ -108,10 +108,11 @@ test('LAN selection fails closed without a private IP',async()=>{
   assert.throws(()=>launchEnvironment({},{scope:'lan',address:'8.8.8.8'}),/私有 IPv4/);
 });
 
-test('R18-23 workspace resolution preserves arg launch, prompts interactively when omitted, and never picks a default directory',async()=>{
+test('R18-23/R18-24 workspace resolution preserves arg launch, prompts interactively when omitted, and never picks a default directory',async()=>{
   const root=await mkdtemp(join(tmpdir(),'launch-ws-'));
   const filePath=join(root,'not-a-dir.txt');
-  const sink={write(){}};
+  let outputText='';
+  const sink={write(chunk){outputText+=String(chunk);}};
   try{
     await writeFile(filePath,'demo','utf8');
     assert.equal(normalizeWorkspaceInput(`  "${root}"  `),root);
@@ -122,12 +123,15 @@ test('R18-23 workspace resolution preserves arg launch, prompts interactively wh
     await assert.rejects(
       resolveWorkspaceDirectory(undefined,{input:{isTTY:false},output:sink}),
       /未指定工作目录/);
-    // 交互式无参数启动：依次拒绝空输入、不存在目录、普通文件，最终接受带引号的真实目录
+    // W05/W06 交互式无参数启动：提示输入工作目录，依次拒绝空输入、不存在目录、普通文件，最终接受带引号的真实目录
+    outputText='';
     const chosen=await resolveWorkspaceDirectory(undefined,{
       output:sink,
       questions:['',join(root,'missing'),filePath,`"${root}"`],
     });
     assert.equal(chosen,resolve(root));
+    assert.match(outputText,/未传入工作目录参数/);
+    assert.match(outputText,/工作目录不存在或不是文件夹/);
     // 支持 browse 调用系统目录选择框（取消后回退继续输入，选中有效目录后通过）
     let calls=0;
     const browsed=await resolveWorkspaceDirectory(undefined,{
@@ -136,17 +140,19 @@ test('R18-23 workspace resolution preserves arg launch, prompts interactively wh
       browseDirectory:()=>++calls===1?'':root,
     });
     assert.equal(browsed,resolve(root));
-    // 输入 q 取消启动，绝不回退默认目录
+    // W07 输入 q 取消启动，绝不回退默认目录
     await assert.rejects(
       resolveWorkspaceDirectory(undefined,{output:sink,questions:['q']}),
       /已取消启动/);
-    // 检查 start-chat.cmd 保留带参数路径且无参数时进入交互式启动而非直接 exit 2
+    // R18-24 检查 start-chat.cmd 在 pushd 之前解析调用方相对路径，且无参数时进入交互式启动
     const cmdPath=fileURLToPath(new URL('../../start-chat.cmd',import.meta.url));
     const cmdText=await readFile(cmdPath,'utf8');
+    const setIdx=cmdText.indexOf('set "projectDir=%~f1"');
+    const pushdIdx=cmdText.indexOf('pushd "%~dp0"');
+    assert.ok(setIdx>=0&&pushdIdx>=0&&setIdx<pushdIdx,'set "projectDir=%~f1" 必须在 pushd "%~dp0" 之前执行');
     assert.match(cmdText,/if "%~1"=="" goto :prompt_workspace/i);
-    assert.match(cmdText,/set "projectDir=%~f1"/i);
     assert.match(cmdText,/node --experimental-strip-types scripts\/launch-workbench\.mjs "%projectDir%\\\."/i);
-    assert.match(cmdText,/:prompt_workspace[\r\n]+node --experimental-strip-types scripts\/launch-workbench\.mjs/i);
+    assert.match(cmdText,/:prompt_workspace[\r\n]+pushd "%~dp0" \|\| exit \/b 1[\r\n]+node --experimental-strip-types scripts\/launch-workbench\.mjs/i);
   }finally{
     await rm(root,{recursive:true,force:true});
   }

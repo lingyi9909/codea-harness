@@ -46,9 +46,9 @@ jobs:
       - name: Verify UI refresh control tests
         working-directory: web-workbench
         run: node --experimental-strip-types --test tests/ui/refresh-control.test.ts
-      - name: Verify standalone defaults, LAN access, and Windows launch menu
+      - name: Verify standalone defaults, LAN access, Windows launch menu, and CMD path resolution
         working-directory: web-workbench
-        run: node --experimental-strip-types --test tests/api/institution-defaults.test.ts tests/api/lan-access.test.ts tests/api/windows-launch-menu.test.mjs
+        run: node --experimental-strip-types --test tests/api/institution-defaults.test.ts tests/api/lan-access.test.ts tests/api/windows-launch-menu.test.mjs tests/api/local-session.test.ts
       - name: Verify SQLite regression tests
         working-directory: web-workbench
         run: npm run test:sqlite
@@ -81,7 +81,7 @@ jobs:
             "import {appendFileSync} from 'node:fs';\nappendFileSync('markers.log','CLEANUP\\n');\nconsole.log('{\"success\":true}');\n");
           const text = 'node query.mjs\r\nnode cleanup.mjs\r\n';
           writeFileSync(join(dir, 'crlf.cmd'), '@echo off\r\n' + text, 'ascii');
-          const expected = '{"success":false}\n{"success":true}';
+          const expected = '{"success\":false}\n{"success\":true}';
           const expectedMarkers = 'QUERY\nCLEANUP';
           for (const [name, args] of [
             ['PowerShell', ['powershell.exe', '-NoProfile', '-Command', text]],
@@ -178,20 +178,21 @@ jobs:
           智能工作台：Windows 离线运行包
           版本：$env:GITHUB_SHA
           已包含 Windows 运行依赖 node_modules 和前端 apps/web/dist。
-          解压后进入 web-workbench，运行：
-          .\启动工作台.cmd "D:\teamai"
-          将 D:\teamai 替换为唯一业务工作目录。
+          解压后进入 web-workbench，支持以下两种启动方式：
+          1）带参数启动：.\启动工作台.cmd "D:\teamai"（支持绝对路径、相对路径及含空格/中文路径，将 D:\teamai 替换为唯一业务工作目录）。
+          2）直接双击 启动工作台.cmd：按提示输入/拖入业务工作目录或输入 browse 打开文件夹选择框，校验目录存在后继续启动（不擅自指定默认目录）。
           交互式运行时直接选择本机/局域网、网卡 IP、服务端口（4176/4177/8080/自定义）、机构 Shell 受限/开放。
           同时选择局域网和高权限 Shell 时会要求额外确认。
           默认工作台：http://127.0.0.1:4176/
           默认场景配置：http://127.0.0.1:4176/config
           默认机构报文：http://127.0.0.1:4176/embed/institution-message
+          管理员任务管理：http://127.0.0.1:4176/institution-tasks
           自定义端口时按启动终端输出的地址访问。
-          三个地址来自同一个服务，共用工作目录中的 .workbench/scenarios.json。
+          所有地址来自同一个服务，共用工作目录中的 .workbench/scenarios.json。
           不需要 npm ci，不需要 npm run web:build，不需要安装 MySQL。
+          默认无需配置查询脚本环境变量，现有业务 Python 脚本无需调整输出格式。
           Node 和一个现有 OpenCode 服务沿用已有环境，不包含在此 ZIP 中。
-          机构页直接提交绑定执行入口，不依赖单独业务查询适配接口；Shell 默认受限，可经启动菜单显式放行，MCP 规则不变。真实业务查询需内网验证。
-          B 平台机构接口默认兼容模式，沿用原 IP+端口直连并提示共享端口尚未隔离；如需独立受限端口，请按 docs/institution-b2b-api-v1.md 第 13 节配置 HARNESS_INSTITUTION_API_PORT_MODE=restricted、HARNESS_INSTITUTION_API_PORT 与 HARNESS_INSTITUTION_API_ALLOWED_IPS，并用 Windows 防火墙仅放行授权 B 来源。
+          B 平台机构接口默认兼容模式，沿用原 IP+端口直连并提示共享端口尚未隔离；如需独立受限端口，请按 docs/validation/phase1-intranet-runbook.md 配置 HARNESS_INSTITUTION_API_PORT_MODE=restricted、HARNESS_INSTITUTION_API_PORT 与 HARNESS_INSTITUTION_API_ALLOWED_IPS，并用 Windows 防火墙仅放行授权 B 来源。
           OFFLINE-MANIFEST.json 记录本包文件大小和 SHA256。
           "@ | Set-Content -LiteralPath (Join-Path $base '离线运行说明.txt') -Encoding utf8
           $stage='manifest-scan'

@@ -48,7 +48,7 @@ R18 将**工具执行事实**、**严格查询证据（用于诊断）**与**任
 - **R18-18 / R18-21（OpenCode `input.workdir`、`cd /d` 与路径统一规范化）**：读取 OpenCode 2.4.2 原生 `shell.input.workdir`（回退会话/子会话工作目录），串联命令内 `cd`/`cd /d`/`chdir`/`pushd`/`Set-Location`，通过统一 `resolveNormalizedPath` 规范化 Windows 盘符、UNC、POSIX、大小写、斜杠与相对/绝对路径。同一脚本以 `workdir` + 相对路径失败后改用绝对路径成功可正常恢复，不同目录同名脚本严格隔离；路径仅用于内存判定，绝不落库。
 - **R18-19（任务判定与诊断展示统一）**：默认零配置业务脚本被采纳时，单次调用明细 `verdict` 记录为 `BUSINESS_EXECUTION_ACCEPTED`、`diagnostics.rejectionReason` 置为 `NONE`、`QUERY_EVIDENCE_DIAGNOSTIC` 以 `INFO` 级别落库；管理页明确区分「业务执行已确认」与「严格查询证据已识别」，同一调用行绝不同时展示“采纳：是”与“不采纳”，也不在 `SUCCEEDED` 任务上把严格证据为 0 展示成失败原因。
 - **R18-20（OMITTED 占位记录测试修复）**：`tests/api/institution-r18-default-compat.test.ts` 排除压缩占位行 `status === 'OMITTED'` 后校验至少存在 1 条真实调用且全部 `adopted === false`。
-- **R18-23（Windows 原始启动文件双击体验完善）**：保留 `启动工作台.cmd "D:\teamai"` / `start-chat.cmd "D:\teamai"` 带参数启动及多参数报错行为；无参数双击启动进入交互式目录输入/拖入（支持输入 `browse` 调用 Windows 原生文件夹选择框），校验目录存在后再继续原有启动菜单，绝不擅自指定默认工作目录，不新增任何启动配置文件。
+- **R18-23 / R18-24（Windows 原始启动文件双击体验与相对路径修复）**：`start-chat.cmd` 先基于调用方当前目录完成 `%~f1` 绝对路径解析，再 `pushd "%~dp0"` 切换至程序目录，修复相对路径与跨目录调用偏差；保留带参数启动及多参数报错行为，无参数双击启动进入交互式目录输入/拖入/`browse`/取消流程，绝不擅自指定默认目录或新增配置文件，并将真实 Windows CMD 专项（W01–W08）纳入 Windows 离线包 CI。
 
 ## 5. 协议边界、独立辅助脚本与 Windows 双击启动复核
 
@@ -63,9 +63,11 @@ OpenCode 当前 `shell` 工具协议仅提供 `{command, exitCode, stdout}`，�
   2. 对需要严格限定可信查询脚本范围的现场，可按需配置 `HARNESS_INSTITUTION_QUERY_SCRIPTS`（白名单开启后未配置辅助脚本立即拦截）；
   3. 后续如需在零配置下严格区分脚本角色，建议在 Skill 或 OpenCode 工具扩展元数据中提供可选的脚本角色声明，由工作台直接读取。
 
-### 5.2 Windows 双击启动体验（R18-23）
+### 5.2 Windows 双击启动体验与相对路径兼容（R18-23 / R18-24）
 
-`启动工作台.cmd` 与 `start-chat.cmd` 已在保留原有带参数启动方式的基础上补齐无参数双击交互能力：无参数启动时由 `scripts/launch-workbench.mjs` 的 `resolveWorkspaceDirectory()` 提示用户输入/拖入目录路径或输入 `browse` 打开文件夹选择框，校验目录存在后再继续原有启动流程；非交互环境无参数启动仍直接报错退出，绝不擅自回退默认目录，也不新增启动配置文件。
+`启动工作台.cmd` 与 `start-chat.cmd` 在保留原有带参数启动方式的基础上完成了两项兼容性加固：
+1. 带参数启动时先在调用方目录完成 `%~f1` 绝对路径解析，再 `pushd "%~dp0"` 切换至工作台目录，保证相对路径、跨目录调用与含空格/中文路径正确解析；
+2. 无参数双击启动时由 `scripts/launch-workbench.mjs` 的 `resolveWorkspaceDirectory()` 提示用户输入/拖入目录路径或输入 `browse` 打开文件夹选择框，校验目录存在后再继续原有启动流程；非交互环境无参数启动直接报错退出（退出码 2），绝不擅自回退默认目录，也不新增启动配置文件。相关 W01–W08 场景已纳入 `tests/api/local-session.test.ts` 与 Windows 离线包 CI。
 
 ## 6. 与新设计直接冲突的旧测试调整说明
 
