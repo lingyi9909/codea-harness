@@ -74,14 +74,39 @@
 
 ## 3. B 平台机构报文排查接口调用说明
 
+> 接口契约与字段校验细则以 [`web-workbench/docs/institution-b2b-api-v1.md`](../institution-b2b-api-v1.md) 为准，本节保持完全一致。
+
 ### 3.1 核心端点（保持 V1 契约兼容）
 
-- **创建排查任务**：`POST /api/v1/integrations/institution/investigations`
-  - 请求头：`X-Workbench-User-Id`（业务用户标识，用于按用户隔离与幂等键计算）
-  - 核心请求体字段：`requestId`、`day`（排查日期）、`msgSn`（报文编号）、`gatewayServiceName`（网管服务名）
-  - 成功受理返回 HTTP `202` 与 `taskId`（排队/执行受最大并发档位控制，支持 `3/5/10/15`）。
-- **查询任务状态与结果**：`GET /api/v1/integrations/institution/investigations/{taskId}`
-  - 只读查询，不触发数据库全局清理或写锁（API01）。
+**创建任务与查询任务均必须携带 `X-Workbench-User-Id` 请求头**（用于按业务用户隔离任务归属与计算幂等键；使用不同 `X-Workbench-User-Id` 查询他人任务返回 HTTP `404`）。
+
+1. **创建排查任务**：`POST /api/v1/integrations/institution/investigations`
+   - 必填请求头：`Content-Type: application/json`、`X-Workbench-User-Id`
+   - 必填请求体字段（缺失或格式非法返回 HTTP `400`）：
+     - `requestId`：调用方幂等请求号（1–128 位）；
+     - `date`：排查日期，严格格式 `yyyy-MM-dd`（按 `Asia/Shanghai UTC+08:00` 计算全天 `[00:00:00, 次日 00:00:00)`）；
+     - `msgSn`：报文编号（1–256 位，保留前导 0）；
+     - `gatewayServiceName`：网管服务名（1–256 字符，自动去除首尾空格，不允许空白或控制字符）。
+   - 响应状态码：新任务受理返回 HTTP `202` 与 `taskId`；相同幂等键与相同参数重复提交返回 HTTP `200` 与原任务；排队/执行受最大并发档位控制（支持 `3/5/10/15`）。
+   ```http
+   POST http://<C内网IP>:<端口>/api/v1/integrations/institution/investigations
+   Content-Type: application/json
+   X-Workbench-User-Id: customer-001
+
+   {
+     "requestId": "B-20261122-001",
+     "date": "2026-11-22",
+     "msgSn": "000012345678",
+     "gatewayServiceName": "institution-gateway-service"
+   }
+   ```
+2. **查询任务状态与最终结果**：`GET /api/v1/integrations/institution/investigations/{taskId}`
+   - 必填请求头：`X-Workbench-User-Id`（须与创建任务时一致，否则返回 HTTP `404`）。
+   - 纯只读查询，不触发数据库全局清理或写锁（API01）。
+   ```http
+   GET http://<C内网IP>:<端口>/api/v1/integrations/institution/investigations/{taskId}
+   X-Workbench-User-Id: customer-001
+   ```
 
 ### 3.2 幂等与重试约束
 
@@ -132,24 +157,44 @@
 
 ## 5. 版本升级、数据保留与回退方法
 
-### 5.1 版本升级步骤
+### 5.1 数据库路径、备份范围与多实例隔离
 
-1. 停止正在运行的旧版智能工作台窗口/进程（服务正常关闭会保留任务阶段状态）。
-2. **保留原有业务工作目录**（含 `.workbench/scenarios.json` 与 `.workbench/config-access.json`），并备份现有 SQLite 数据库文件（如 `embedded.sqlite` 及同名 `-wal`/`-shm` 文件）。
-3. 将新版 Windows 离线包解压至独立新目录（避免与旧版 `node_modules` 混放），核对 `OFFLINE-MANIFEST.json`。
-4. 不修改现有业务工作目录、场景配置、Skill 与 Python 脚本，按原方式启动新版 `启动工作台.cmd "D:\teamai"`（或双击后选择原业务工作目录）。
-5. 启动后核验 `/api/v1/health`、`/api/v1/institution-startup-health` 与 `/institution-tasks`，确认历史任务与结果完整保留，再发起一条**使用新 `requestId`** 的机构报文排查联调验证。
+- **Windows 默认数据库目录**：
+  ```text
+  %LOCALAPPDATA%\.smart-workbench\state\
+  ```
+- **需要同时备份的两个 SQLite 数据库**：
+  1. `embedded.sqlite`（工作台主嵌入式数据库）；
+  2. `institution-api.sqlite`（机构报文排查 API 任务、幂等与执行诊断数据库）。
+- **自定义数据库路径环境变量**（如部署时覆盖了默认位置，按实际配置路径备份与恢复）：
+  - `HARNESS_SQLITE_PATH`：自定义 `embedded.sqlite` 文件绝对路径；
+  - `HARNESS_INSTITUTION_API_DB_PATH`：自定义 `institution-api.sqlite` 文件绝对路径（须位于业务工作目录之外）。
+- **多实例部署的数据库隔离要求**：
+  - 同一台 Windows 主机使用不同业务工作目录启动多个实例时，**不同工作目录严禁共用同一个机构任务数据库（`institution-api.sqlite`）**；
+  - 多个启用机构 API 的实例必须各自配置独立的 `HARNESS_INSTITUTION_API_DB_PATH`（以及独立的 `HARNESS_SQLITE_PATH` 与监听端口）；启动检查若发现租约被其他实例占用或数据库与工作目录不匹配，会显式报错并隔离该机构 API 模块（API07）；
+  - 仅用于普通页面、不需要机构 API 的同机实例应配置 `HARNESS_INSTITUTION_API_ENABLED=0`，避免抢占机构任务数据库租约。
 
-### 5.2 数据保留与自动维护
+### 5.2 版本升级步骤
 
-- SQLite 兼容既有库结构自动升级（新增 `created_at` 独立索引、`delivery_stage`、`fingerprint`、`prompt_sent_at` 等字段），**历史任务记录与结论全部保留**。
-- 过期数据保持 **7 天有效期**：仅在服务启动与每 15 分钟定时任务中按 200 行分批清理，并保留待回收 Session 关联记录；高频 `GET` 查询不再触发 `DELETE`。
+1. **停止旧版服务**：停止正在运行的旧版智能工作台窗口/进程（正常关闭会持久化当前任务阶段状态，且确保 SQLite 停止写入）。
+2. **保留原有配置并完成同一批次完整备份**：
+   - 保留原有业务工作目录及其 `.workbench` 配置（`.workbench/scenarios.json`、`.workbench/config-access.json`）；
+   - 停止工作台后，将 `%LOCALAPPDATA%\.smart-workbench\state\`（或 `HARNESS_SQLITE_PATH` / `HARNESS_INSTITUTION_API_DB_PATH` 指向路径）下的 `embedded.sqlite`、`institution-api.sqlite` **以及同目录对应的 `-wal`、`-shm` 文件（若存在）**完整复制到同一批次的带时间戳备份目录（例如 `backup-YYYYMMDD-HHMMSS`）。
+3. **部署新版离线包**：将新版 Windows 离线包解压至独立新目录（避免与旧版 `node_modules` 混放），按 `OFFLINE-MANIFEST.json` 核验完整性。
+4. **原方式启动**：不修改现有业务工作目录、场景配置、Skill 与 Python 脚本，按原方式启动新版 `启动工作台.cmd "D:\teamai"`（或双击后选择原业务工作目录）。
+5. **升级后核验**：检查 `/api/v1/health`、`/api/v1/institution-startup-health` 与 `/institution-tasks`，确认历史任务与结果可见，再使用**新的 `requestId`** 发起一次机构报文排查联调验证。
 
-### 5.3 回退方法
+### 5.3 数据保留与自动维护
 
-1. 停止新版工作台服务进程。
-2. 如需恢复至升级前状态，用步骤 5.1 备份的 SQLite 文件覆盖当前数据库文件（业务工作目录与 `.workbench` 配置无需改动）。
-3. 切回旧版离线包目录，按原命令重新启动旧版 `启动工作台.cmd` 并验证健康检查与历史记录可见。
+- SQLite 兼容既有库结构自动升级（新增 `created_at` 独立索引、`delivery_stage`、`fingerprint`、`prompt_sent_at` 等字段），**历史任务记录与排查结果完整保留，同时仍受现有 7 天保留策略约束**。
+- 超过 **7 天**有效期的过期任务在查询侧不可见，并仅在服务启动与每 15 分钟定时任务中按 200 行分批清理（同时保留待回收 Session 关联记录）；高频 `GET` 查询不触发 `DELETE`。
+
+### 5.4 回退方法
+
+1. **停止新版服务**：先停止正在运行的新版工作台服务进程。
+2. **回退前先备份当前数据**：将当前目录中的 `embedded.sqlite`、`institution-api.sqlite` 及对应存在的 `-wal`、`-shm` 文件另存为独立备份目录（如 `pre-rollback-YYYYMMDD-HHMMSS`），**避免回退直接覆盖升级后新增的任务记录**。
+3. **使用同一批次完整备份恢复**：清理当前数据库目录中残留的旧 `-wal`/`-shm` 文件后，将升级前**同一批次**备份的 `embedded.sqlite`、`institution-api.sqlite` 及其配套 `-wal`/`-shm` 文件（若备份时存在）整体恢复回原路径；原有业务工作目录与 `.workbench` 配置无需改动。
+4. **启动旧版验证**：切回旧版离线包目录，按原方式启动旧版 `启动工作台.cmd` 并核验健康检查与历史任务记录。
 
 ---
 
